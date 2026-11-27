@@ -172,3 +172,55 @@ func TestRecorderConcurrentWritesAndReads(t *testing.T) {
 		}
 	}
 }
+
+func TestRecorderPopMovesAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	rec, err := NewRecorder(dir)
+	if err != nil {
+		t.Fatalf("NewRecorder error = %v", err)
+	}
+
+	const matchID = "M-UNDO-001"
+	if err := rec.StartGame(StartGameParams{
+		MatchID:     matchID,
+		RoomID:      "PVE-0001",
+		IsPvE:       true,
+		StartedAtMs: 1700000000000,
+	}); err != nil {
+		t.Fatalf("StartGame error = %v", err)
+	}
+
+	for i := 0; i < 3; i++ {
+		if err := rec.RecordMove(matchID, MoveParams{
+			Side:              rpc.SideRed,
+			ActorUID:          101,
+			Move:              rpc.Move{From: rpc.Position{Row: 6, Col: int32(i * 2)}, To: rpc.Position{Row: 5, Col: int32(i * 2)}},
+			Captured:          i == 2,
+			CapturedPiece:     rpc.PieceHorse,
+			CapturedWasHidden: i == 2,
+		}); err != nil {
+			t.Fatalf("RecordMove %d error = %v", i, err)
+		}
+	}
+
+	if err := rec.PopMoves(matchID, 2); err != nil {
+		t.Fatalf("PopMoves(2) error = %v", err)
+	}
+
+	reloaded, err := NewRecorder(dir)
+	if err != nil {
+		t.Fatalf("reload NewRecorder error = %v", err)
+	}
+	got, ok := reloaded.Get(matchID)
+	if !ok || len(got.Moves) != 1 || got.Moves[0].Ply != 1 {
+		t.Fatalf("after PopMoves(2) moves = %+v, want 1 move", got)
+	}
+
+	if err := rec.PopMoves(matchID, 5); err != nil {
+		t.Fatalf("PopMoves(5) error = %v", err)
+	}
+	got, _ = rec.Get(matchID)
+	if len(got.Moves) != 0 {
+		t.Fatalf("after PopMoves(5) len(Moves) = %d, want 0", len(got.Moves))
+	}
+}

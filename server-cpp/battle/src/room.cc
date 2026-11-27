@@ -234,6 +234,42 @@ MoveResult Room::SubmitMove(int64_t uid, const Move& move) {
   return res;
 }
 
+bool Room::UndoMoves(int steps, std::string* reason) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (state_ != RoomState::kPlaying) {
+    if (reason) *reason = "game is not in playing state";
+    return false;
+  }
+  if (steps < 1) {
+    if (reason) *reason = "steps must be >= 1";
+    return false;
+  }
+
+  int undone = 0;
+  std::string logic_reason;
+  for (int i = 0; i < steps; ++i) {
+    if (!logic_->UndoLastMove(&logic_reason)) {
+      break;
+    }
+    ++undone;
+  }
+  if (undone == 0) {
+    if (reason) {
+      *reason = logic_reason.empty() ? "no moves to undo" : logic_reason;
+    }
+    return false;
+  }
+
+  CancelStepTimerLocked();
+  turn_started_at_ = Clock::now();
+  if (!IsUnlimitedTime()) {
+    RoomPlayer& active = PlayerBySideLocked(logic_->CurrentTurn());
+    active.step_left_ms = static_cast<int64_t>(config_.step_timeout_ms);
+  }
+  ArmStepTimerLocked();
+  return true;
+}
+
 bool Room::Resign(int64_t uid, GameOverInfo* out, std::string* reason) {
   RoomEvent over_event{};
   bool emit_over = false;

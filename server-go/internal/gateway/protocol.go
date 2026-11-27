@@ -59,6 +59,8 @@ const (
 	CmdGameOverNotify uint32 = 308
 	// CmdRoomSnapshotReq 主动拉取房间最新脱敏快照。
 	CmdRoomSnapshotReq uint32 = 309
+	// CmdUndoReq 请求在人机对局中悔棋。
+	CmdUndoReq uint32 = 310
 
 	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
 	CmdShopListReq uint32 = 401
@@ -263,19 +265,25 @@ type MoveReq struct {
 
 // MoveBroadcast 表示合法走子广播。
 type MoveBroadcast struct {
-	RoomID        string            `json:"room_id"`
-	ActorUID      int64             `json:"actor_uid"`
-	Move          rpc.Move          `json:"move"`
-	Revealed      bool              `json:"revealed"`
-	RevealedPiece rpc.PieceType     `json:"revealed_piece"`
-	Captured      bool              `json:"captured"`
-	CapturedPiece rpc.PieceType     `json:"captured_piece"`
-	IsCheck       bool              `json:"is_check"`
-	Snapshot      *rpc.RoomSnapshot `json:"snapshot"`
+	RoomID            string            `json:"room_id"`
+	ActorUID          int64             `json:"actor_uid"`
+	Move              rpc.Move          `json:"move"`
+	Revealed          bool              `json:"revealed"`
+	RevealedPiece     rpc.PieceType     `json:"revealed_piece"`
+	Captured          bool              `json:"captured"`
+	CapturedPiece     rpc.PieceType     `json:"captured_piece"`
+	CapturedWasHidden bool              `json:"captured_was_hidden"`
+	IsCheck           bool              `json:"is_check"`
+	Snapshot          *rpc.RoomSnapshot `json:"snapshot"`
 }
 
 // ResignReq 表示认输请求。
 type ResignReq struct {
+	RoomID string `json:"room_id"`
+}
+
+// UndoReq 表示人机悔棋请求。
+type UndoReq struct {
 	RoomID string `json:"room_id"`
 }
 

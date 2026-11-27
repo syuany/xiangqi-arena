@@ -60,9 +60,19 @@ Json BuildSnapshotJson(const xiangqi::RoomSnapshotView& view) {
     red_captured.push_back(static_cast<int>(pt));
   }
 
+  Json red_captured_hidden = Json::array();
+  for (const bool hidden : view.board.red_captured_hidden) {
+    red_captured_hidden.push_back(hidden);
+  }
+
   Json black_captured = Json::array();
   for (const auto pt : view.board.black_captured) {
     black_captured.push_back(static_cast<int>(pt));
+  }
+
+  Json black_captured_hidden = Json::array();
+  for (const bool hidden : view.board.black_captured_hidden) {
+    black_captured_hidden.push_back(hidden);
   }
 
   return Json{
@@ -93,7 +103,9 @@ Json BuildSnapshotJson(const xiangqi::RoomSnapshotView& view) {
        }},
       {"pieces", std::move(pieces)},
       {"red_captured", std::move(red_captured)},
+      {"red_captured_hidden", std::move(red_captured_hidden)},
       {"black_captured", std::move(black_captured)},
+      {"black_captured_hidden", std::move(black_captured_hidden)},
   };
 }
 
@@ -305,10 +317,44 @@ int main() {
           {"revealed_piece", static_cast<int>(res.revealed_piece)},
           {"captured", res.captured},
           {"captured_piece", static_cast<int>(res.captured_piece)},
+          {"captured_was_hidden", res.captured_was_hidden},
           {"is_check", res.is_check},
           {"game_over", res.game_over},
           {"winner", static_cast<int>(res.winner)},
           {"reason", static_cast<int>(res.game_over_reason)},
+          {"snapshot", BuildSnapshotJson(view)},
+      });
+      continue;
+    }
+
+    if (op == "undo_move") {
+      const std::string room_id = GetString(req, "room_id");
+      const int64_t uid = GetInt(req, "uid", 0);
+      const int steps = static_cast<int>(GetInt(req, "steps", 1));
+      auto room = room_manager.FindRoom(room_id);
+      if (!room) {
+        send_err("room not found");
+        continue;
+      }
+      if (uid != 0) {
+        const auto pre = room->FullSnapshotFor(uid);
+        if (uid != pre.red_player.uid && uid != pre.black_player.uid) {
+          send_err("player not in room");
+          continue;
+        }
+      }
+
+      std::string reason;
+      if (!room->UndoMoves(steps, &reason)) {
+        send_err(reason);
+        continue;
+      }
+
+      const auto view = room->FullSnapshotFor(uid);
+      write_json(Json{
+          {"type", "resp"},
+          {"req_id", req_id},
+          {"ok", true},
           {"snapshot", BuildSnapshotJson(view)},
       });
       continue;

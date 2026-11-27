@@ -34,21 +34,22 @@ type PlayerInfo struct {
 
 // MoveEntry captures a single half-move (ply) in an AI- and Pikafish-friendly format.
 type MoveEntry struct {
-	Ply           int32        `json:"ply"`
-	Side          string       `json:"side"`
-	ActorUID      int64        `json:"actor_uid"`
-	UCI           string       `json:"uci"`
-	From          rpc.Position `json:"from"`
-	To            rpc.Position `json:"to"`
-	FENBefore     string       `json:"fen_before"`
-	FENAfter      string       `json:"fen_after"`
-	Revealed      bool         `json:"revealed"`
-	RevealedPiece string       `json:"revealed_piece,omitempty"`
-	Captured      bool         `json:"captured"`
-	CapturedPiece string       `json:"captured_piece,omitempty"`
-	IsCheck       bool         `json:"is_check"`
-	ElapsedMs     int64        `json:"elapsed_ms"`
-	TimestampMs   int64        `json:"timestamp_ms"`
+	Ply               int32        `json:"ply"`
+	Side              string       `json:"side"`
+	ActorUID          int64        `json:"actor_uid"`
+	UCI               string       `json:"uci"`
+	From              rpc.Position `json:"from"`
+	To                rpc.Position `json:"to"`
+	FENBefore         string       `json:"fen_before"`
+	FENAfter          string       `json:"fen_after"`
+	Revealed          bool         `json:"revealed"`
+	RevealedPiece     string       `json:"revealed_piece,omitempty"`
+	Captured          bool         `json:"captured"`
+	CapturedPiece     string       `json:"captured_piece,omitempty"`
+	CapturedWasHidden bool         `json:"captured_was_hidden,omitempty"`
+	IsCheck           bool         `json:"is_check"`
+	ElapsedMs         int64        `json:"elapsed_ms"`
+	TimestampMs       int64        `json:"timestamp_ms"`
 }
 
 // GameRecord is the complete structured JSON record of one match, directly
@@ -110,18 +111,19 @@ type StartGameParams struct {
 
 // MoveParams supplies per-ply details for RecordMove.
 type MoveParams struct {
-	Side          rpc.Side
-	ActorUID      int64
-	Move          rpc.Move
-	FENBefore     string
-	FENAfter      string
-	Revealed      bool
-	RevealedPiece rpc.PieceType
-	Captured      bool
-	CapturedPiece rpc.PieceType
-	IsCheck       bool
-	ElapsedMs     int64
-	TimestampMs   int64
+	Side              rpc.Side
+	ActorUID          int64
+	Move              rpc.Move
+	FENBefore         string
+	FENAfter          string
+	Revealed          bool
+	RevealedPiece     rpc.PieceType
+	Captured          bool
+	CapturedPiece     rpc.PieceType
+	CapturedWasHidden bool
+	IsCheck           bool
+	ElapsedMs         int64
+	TimestampMs       int64
 }
 
 // FinishGameParams supplies game-over outcome details for FinishGame.
@@ -248,23 +250,54 @@ func (r *Recorder) RecordMove(matchID string, p MoveParams) error {
 		return fmt.Errorf("match %q not started", matchID)
 	}
 	entry := MoveEntry{
-		Ply:           int32(len(rec.Moves) + 1),
-		Side:          sideName(p.Side),
-		ActorUID:      p.ActorUID,
-		UCI:           rpc.MoveToUCI(p.Move),
-		From:          p.Move.From,
-		To:            p.Move.To,
-		FENBefore:     p.FENBefore,
-		FENAfter:      p.FENAfter,
-		Revealed:      p.Revealed,
-		RevealedPiece: pieceTypeName(p.RevealedPiece),
-		Captured:      p.Captured,
-		CapturedPiece: pieceTypeName(p.CapturedPiece),
-		IsCheck:       p.IsCheck,
-		ElapsedMs:     elapsed,
-		TimestampMs:   ts,
+		Ply:               int32(len(rec.Moves) + 1),
+		Side:              sideName(p.Side),
+		ActorUID:          p.ActorUID,
+		UCI:               rpc.MoveToUCI(p.Move),
+		From:              p.Move.From,
+		To:                p.Move.To,
+		FENBefore:         p.FENBefore,
+		FENAfter:          p.FENAfter,
+		Revealed:          p.Revealed,
+		RevealedPiece:     pieceTypeName(p.RevealedPiece),
+		Captured:          p.Captured,
+		CapturedPiece:     pieceTypeName(p.CapturedPiece),
+		CapturedWasHidden: p.CapturedWasHidden,
+		IsCheck:           p.IsCheck,
+		ElapsedMs:         elapsed,
+		TimestampMs:       ts,
 	}
 	rec.Moves = append(rec.Moves, entry)
+	snapshot := cloneRecord(rec)
+	r.mu.Unlock()
+
+	return r.persist(snapshot)
+}
+
+// PopMoves removes up to count most recent ply entries from matchID (e.g. after
+// PvE undo) and persists the updated record if disk persistence is enabled.
+func (r *Recorder) PopMoves(matchID string, count int) error {
+	if err := ValidateMatchID(matchID); err != nil {
+		return err
+	}
+	if count <= 0 {
+		return nil
+	}
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+
+	r.mu.Lock()
+	rec, ok := r.records[matchID]
+	if !ok {
+		r.mu.Unlock()
+		return fmt.Errorf("match %q not started", matchID)
+	}
+	if count >= len(rec.Moves) {
+		rec.Moves = rec.Moves[:0]
+	} else {
+		rec.Moves = rec.Moves[:len(rec.Moves)-count]
+	}
 	snapshot := cloneRecord(rec)
 	r.mu.Unlock()
 

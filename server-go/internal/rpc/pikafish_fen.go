@@ -80,8 +80,10 @@ func RoomSnapshotToPikafishFEN(snap *RoomSnapshot, sideToMove Side) string {
 	}
 
 	// RedCaptured holds Black pieces captured by Red; BlackCaptured holds Red
-	// pieces captured by Black. Captured hidden pieces remain PieceHidden and
-	// are intentionally NOT subtracted from the unknown pool.
+	// pieces captured by Black. Captured hidden pieces now reveal their real
+	// piece type in the captured tray and are deducted from the unknown pool
+	// (with non-negative clamping via `rem > 0` below). Legacy PieceHidden
+	// entries remain safely ignored.
 	for _, pt := range snap.RedCaptured {
 		if pt != PieceNone && pt != PieceHidden && pt != PieceGeneral {
 			blackRevealed[pt]++

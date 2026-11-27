@@ -31,6 +31,8 @@ message RoomSnapshotNotify {
   PlayerClock black_clock = 11;
   int32 move_count = 12;
   string match_id = 13;
+  repeated bool red_captured_hidden = 14;   // 与 red_captured 等长，标记对应被吃黑子吃子前是否为未翻暗子
+  repeated bool black_captured_hidden = 15; // 与 black_captured 等长，标记对应被吃红子吃子前是否为未翻暗子
 }
 
 message MoveReq {
@@ -47,11 +49,16 @@ message MoveBroadcast {
   bool revealed = 5;
   xiangqi.common.PieceType revealed_piece = 6; // 仅 revealed=true 时有效
   bool captured = 7;
-  xiangqi.common.PieceType captured_piece = 8; // 若吃掉对方暗子，按规则是否翻明由服务端控制
+  xiangqi.common.PieceType captured_piece = 8; // 若吃掉对方暗子，移出棋盘后在吃子栏显示真实子力
   bool is_check = 9;
   xiangqi.common.Side next_turn = 10;
   PlayerClock red_clock = 11;
   PlayerClock black_clock = 12;
+  bool captured_was_hidden = 13; // 被吃棋子吃子前是否为未翻暗子
+}
+
+message UndoReq {
+  string room_id = 1;
 }
 
 message ResignReq {

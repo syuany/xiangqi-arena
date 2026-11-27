@@ -35,6 +35,7 @@ class JieqiLogic final : public GameLogic {
   JieqiLogic();
 
   using GameLogic::IsGameOver;
+  using GameLogic::UndoLastMove;
   using GameLogic::ValidateMove;
 
   GameMode Mode() const override { return GameMode::kJieqi; }
@@ -42,6 +43,7 @@ class JieqiLogic final : public GameLogic {
   bool ValidateMove(Side actor, const Move& move,
                     std::string* reason) const override;
   MoveResult ApplyMove(Side actor, const Move& move) override;
+  bool UndoLastMove(std::string* reason) override;
   Side CurrentTurn() const override { return current_turn_; }
   bool IsGameOver(Side* winner) const override;
   BoardSnapshot BuildSnapshot(Side viewer) const override;
@@ -62,6 +64,20 @@ class JieqiLogic final : public GameLogic {
     // Movement rule applied while is_hidden is true.
     PieceType initial_slot_type = PieceType::kNone;
     bool is_hidden = false;
+  };
+
+  struct MoveHistoryEntry {
+    Position from;
+    Position to;
+    InternalPiece prev_src{};
+    InternalPiece prev_dst{};
+    Side actor = Side::kNone;
+    bool captured = false;
+    Side prev_turn = Side::kRed;
+    uint32_t prev_seq_version = 0;
+    int32_t prev_move_count = 0;
+    bool prev_game_over = false;
+    Side prev_winner = Side::kNone;
   };
 
   static constexpr int kRows = 10;
@@ -92,7 +108,10 @@ class JieqiLogic final : public GameLogic {
   Side winner_ = Side::kNone;
 
   std::vector<PieceType> red_captured_;
+  std::vector<bool> red_captured_hidden_;
   std::vector<PieceType> black_captured_;
+  std::vector<bool> black_captured_hidden_;
+  std::vector<MoveHistoryEntry> history_;
 };
 
 }  // namespace xiangqi

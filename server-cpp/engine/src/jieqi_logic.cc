@@ -88,7 +88,10 @@ void JieqiLogic::InitBoard() {
   game_over_ = false;
   winner_ = Side::kNone;
   red_captured_.clear();
+  red_captured_hidden_.clear();
   black_captured_.clear();
+  black_captured_hidden_.clear();
+  history_.clear();
 
   std::mt19937_64 rng = CreateSecureRng();
 
@@ -137,7 +140,10 @@ void JieqiLogic::LoadCustomBoard(const std::vector<PieceSpec>& pieces,
   game_over_ = false;
   winner_ = Side::kNone;
   red_captured_.clear();
+  red_captured_hidden_.clear();
   black_captured_.clear();
+  black_captured_hidden_.clear();
+  history_.clear();
 
   int32_t auto_id = 1;
   for (const auto& spec : pieces) {
@@ -517,14 +523,32 @@ MoveResult JieqiLogic::ApplyMove(Side actor, const Move& move) {
   auto& src = board_[Index(move.from.row, move.from.col)];
   auto& dst = board_[Index(move.to.row, move.to.col)];
 
+  const MoveHistoryEntry history_entry{
+      .from = move.from,
+      .to = move.to,
+      .prev_src = src,
+      .prev_dst = dst,
+      .actor = actor,
+      .captured = (dst.side != Side::kNone),
+      .prev_turn = current_turn_,
+      .prev_seq_version = seq_version_,
+      .prev_move_count = move_count_,
+      .prev_game_over = game_over_,
+      .prev_winner = winner_,
+  };
+
   if (dst.side != Side::kNone) {
     res.captured = true;
-    // 防透视：被吃掉的未翻暗子不泄露真实身份
-    res.captured_piece = dst.is_hidden ? PieceType::kHidden : dst.real_type;
+    // 按揭棋规则：被吃掉移出棋盘的暗子在吃子栏展示真实子力，并通过
+    // captured_was_hidden 区分明吃与暗吃；棋盘上未吃暗子仍严格保密。
+    res.captured_piece = dst.real_type;
+    res.captured_was_hidden = dst.is_hidden;
     if (actor == Side::kRed) {
-      red_captured_.push_back(res.captured_piece);
+      red_captured_.push_back(dst.real_type);
+      red_captured_hidden_.push_back(dst.is_hidden);
     } else {
-      black_captured_.push_back(res.captured_piece);
+      black_captured_.push_back(dst.real_type);
+      black_captured_hidden_.push_back(dst.is_hidden);
     }
     if (!dst.is_hidden && dst.real_type == PieceType::kGeneral) {
       game_over_ = true;
@@ -557,10 +581,41 @@ MoveResult JieqiLogic::ApplyMove(Side actor, const Move& move) {
     }
   }
 
+  history_.push_back(history_entry);
+
   res.ok = true;
   res.game_over = game_over_;
   res.winner = winner_;
   return res;
+}
+
+bool JieqiLogic::UndoLastMove(std::string* reason) {
+  if (history_.empty()) {
+    SetReason(reason, "no moves to undo");
+    return false;
+  }
+
+  const MoveHistoryEntry entry = history_.back();
+  history_.pop_back();
+
+  board_[Index(entry.from.row, entry.from.col)] = entry.prev_src;
+  board_[Index(entry.to.row, entry.to.col)] = entry.prev_dst;
+  if (entry.captured) {
+    if (entry.actor == Side::kRed) {
+      if (!red_captured_.empty()) red_captured_.pop_back();
+      if (!red_captured_hidden_.empty()) red_captured_hidden_.pop_back();
+    } else if (entry.actor == Side::kBlack) {
+      if (!black_captured_.empty()) black_captured_.pop_back();
+      if (!black_captured_hidden_.empty()) black_captured_hidden_.pop_back();
+    }
+  }
+
+  seq_version_ = entry.prev_seq_version;
+  move_count_ = entry.prev_move_count;
+  current_turn_ = entry.prev_turn;
+  game_over_ = entry.prev_game_over;
+  winner_ = entry.prev_winner;
+  return true;
 }
 
 bool JieqiLogic::IsGameOver(Side* winner) const {
@@ -575,7 +630,9 @@ BoardSnapshot JieqiLogic::BuildSnapshot(Side /*viewer*/) const {
   snap.current_turn = current_turn_;
   snap.move_count = move_count_;
   snap.red_captured = red_captured_;
+  snap.red_captured_hidden = red_captured_hidden_;
   snap.black_captured = black_captured_;
+  snap.black_captured_hidden = black_captured_hidden_;
   snap.pieces.reserve(32);
 
   for (int r = 0; r < kRows; ++r) {

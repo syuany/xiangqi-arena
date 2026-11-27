@@ -12,6 +12,7 @@ namespace xiangqi {
 class BanqiLogic final : public GameLogic {
  public:
   using GameLogic::IsGameOver;
+  using GameLogic::UndoLastMove;
   using GameLogic::ValidateMove;
 
   GameMode Mode() const override { return GameMode::kBanqi; }
@@ -28,6 +29,10 @@ class BanqiLogic final : public GameLogic {
     result.ok = false;
     result.error_message = "not implemented";
     return result;
+  }
+  bool UndoLastMove(std::string* reason) override {
+    if (reason != nullptr) *reason = "BanqiLogic undo not supported";
+    return false;
   }
   Side CurrentTurn() const override { return Side::kRed; }
   bool IsGameOver(Side* /*winner*/) const override { return false; }

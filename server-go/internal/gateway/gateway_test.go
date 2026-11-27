@@ -145,6 +145,7 @@ func TestRouterDispatchAndUnknownCmd(t *testing.T) {
 type mockBattleBackend struct {
 	mu          sync.Mutex
 	rooms       map[string]*rpc.RoomSnapshot
+	history     map[string][]*rpc.RoomSnapshot
 	presenceLog []string
 	eventsCh    chan rpc.RoomEvent
 }
@@ -152,6 +153,7 @@ type mockBattleBackend struct {
 func newMockBattleBackend() *mockBattleBackend {
 	return &mockBattleBackend{
 		rooms:    make(map[string]*rpc.RoomSnapshot),
+		history:  make(map[string][]*rpc.RoomSnapshot),
 		eventsCh: make(chan rpc.RoomEvent, 16),
 	}
 }
@@ -198,10 +200,13 @@ func (m *mockBattleBackend) CreateRoom(_ context.Context, p rpc.CreateRoomParams
 			{PieceID: 3, Side: rpc.SideRed, Type: rpc.PieceHidden, IsHidden: true, Row: 6, Col: 0},
 			{PieceID: 4, Side: rpc.SideBlack, Type: rpc.PieceHidden, IsHidden: true, Row: 3, Col: 0},
 		},
-		RedCaptured:   []rpc.PieceType{},
-		BlackCaptured: []rpc.PieceType{},
+		RedCaptured:         []rpc.PieceType{},
+		RedCapturedHidden:   []bool{},
+		BlackCaptured:       []rpc.PieceType{},
+		BlackCapturedHidden: []bool{},
 	}
 	m.rooms[p.RoomID] = snap
+	m.history[p.RoomID] = nil
 	return cloneSnapshot(snap), nil
 }
 
@@ -237,6 +242,8 @@ func (m *mockBattleBackend) SubmitMove(_ context.Context, roomID string, _ int64
 	if !ok {
 		return nil, errors.New("room not found")
 	}
+	m.history[roomID] = append(m.history[roomID], cloneSnapshot(snap))
+	actor := snap.CurrentTurn
 	snap.SeqVersion++
 	snap.MoveCount++
 	if snap.CurrentTurn == rpc.SideRed {
@@ -244,19 +251,72 @@ func (m *mockBattleBackend) SubmitMove(_ context.Context, roomID string, _ int64
 	} else {
 		snap.CurrentTurn = rpc.SideRed
 	}
+	var (
+		captured          bool
+		capturedPiece     rpc.PieceType
+		capturedWasHidden bool
+	)
+	dstIdx := -1
+	for i := range snap.Pieces {
+		if snap.Pieces[i].Row == move.To.Row && snap.Pieces[i].Col == move.To.Col {
+			dstIdx = i
+			break
+		}
+	}
+	if dstIdx >= 0 {
+		dst := snap.Pieces[dstIdx]
+		captured = true
+		capturedWasHidden = dst.IsHidden
+		capturedPiece = dst.Type
+		if dst.IsHidden {
+			capturedPiece = rpc.PieceHorse
+		}
+		if actor == rpc.SideRed {
+			snap.RedCaptured = append(snap.RedCaptured, capturedPiece)
+			snap.RedCapturedHidden = append(snap.RedCapturedHidden, capturedWasHidden)
+		} else {
+			snap.BlackCaptured = append(snap.BlackCaptured, capturedPiece)
+			snap.BlackCapturedHidden = append(snap.BlackCapturedHidden, capturedWasHidden)
+		}
+		snap.Pieces = append(snap.Pieces[:dstIdx], snap.Pieces[dstIdx+1:]...)
+	}
 	for i := range snap.Pieces {
 		if snap.Pieces[i].Row == move.From.Row && snap.Pieces[i].Col == move.From.Col {
 			snap.Pieces[i].Row = move.To.Row
 			snap.Pieces[i].Col = move.To.Col
 			snap.Pieces[i].IsHidden = false
 			snap.Pieces[i].Type = rpc.PieceChariot
+			break
 		}
 	}
 	return &rpc.MoveOutcome{
-		Revealed:      true,
-		RevealedPiece: rpc.PieceChariot,
-		Snapshot:      cloneSnapshot(snap),
+		Revealed:          true,
+		RevealedPiece:     rpc.PieceChariot,
+		Captured:          captured,
+		CapturedPiece:     capturedPiece,
+		CapturedWasHidden: capturedWasHidden,
+		Snapshot:          cloneSnapshot(snap),
 	}, nil
+}
+
+func (m *mockBattleBackend) UndoMove(_ context.Context, roomID string, _ int64, steps int32) (*rpc.RoomSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.rooms[roomID]; !ok {
+		return nil, errors.New("room not found")
+	}
+	hist := m.history[roomID]
+	if len(hist) == 0 || steps < 1 {
+		return nil, errors.New("no moves to undo")
+	}
+	n := int(steps)
+	if n > len(hist) {
+		n = len(hist)
+	}
+	restored := cloneSnapshot(hist[len(hist)-n])
+	m.history[roomID] = hist[:len(hist)-n]
+	m.rooms[roomID] = restored
+	return cloneSnapshot(restored), nil
 }
 
 func (m *mockBattleBackend) Resign(_ context.Context, roomID string, uid int64) (*rpc.GameOverInfo, error) {
@@ -306,7 +366,9 @@ func cloneSnapshot(s *rpc.RoomSnapshot) *rpc.RoomSnapshot {
 	cp := *s
 	cp.Pieces = append([]rpc.VisiblePiece(nil), s.Pieces...)
 	cp.RedCaptured = append([]rpc.PieceType(nil), s.RedCaptured...)
+	cp.RedCapturedHidden = append([]bool(nil), s.RedCapturedHidden...)
 	cp.BlackCaptured = append([]rpc.PieceType(nil), s.BlackCaptured...)
+	cp.BlackCapturedHidden = append([]bool(nil), s.BlackCapturedHidden...)
 	return &cp
 }
 
@@ -1473,5 +1535,225 @@ func TestGatewayMetricsEndpoint(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("/metrics missing expected line %q\nbody:\n%s", want, body)
 		}
+	}
+}
+
+type blockingAIBackend struct {
+	startedCh chan struct{}
+	releaseCh chan struct{}
+	calls     atomic.Int32
+}
+
+func (b *blockingAIBackend) Target() string { return "mock://blocking-ai" }
+func (b *blockingAIBackend) Close() error   { return nil }
+
+func (b *blockingAIBackend) ComputeAIMove(ctx context.Context, _ rpc.AIMoveRequest) (*rpc.AIMoveResult, error) {
+	callNum := b.calls.Add(1)
+	if callNum == 1 {
+		select {
+		case b.startedCh <- struct{}{}:
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-b.releaseCh:
+		}
+	}
+	return &rpc.AIMoveResult{
+		BestMove: rpc.Move{
+			From: rpc.Position{Row: 3, Col: 0},
+			To:   rpc.Position{Row: 4, Col: 0},
+		},
+		WinrateEstimate: 0.5,
+		SearchDepth:     2,
+		NodesSearched:   64,
+		ElapsedMs:       5,
+	}, nil
+}
+
+func TestGatewayPvEUndoAndNicknameAndCapturedHidden(t *testing.T) {
+	rec, err := replay.NewRecorder(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	aiMock := &mockAIBackend{}
+	_, _, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(aiMock),
+		WithReplayRecorder(rec),
+		WithBotThinkDelay(10*time.Millisecond, 15*time.Millisecond),
+	)
+	defer cleanup()
+
+	// 1. PvP 房间禁止悔棋
+	pvpRed, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pvp red: %v", err)
+	}
+	defer pvpRed.Close()
+	pvpBlack, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pvp black: %v", err)
+	}
+	defer pvpBlack.Close()
+
+	_ = wsSendAndRead(t, pvpRed, CmdLoginReq, 1, LoginReq{Nickname: "PVP红"})
+	_ = wsSendAndRead(t, pvpBlack, CmdLoginReq, 1, LoginReq{Nickname: "PVP黑"})
+	_ = wsSendAndRead(t, pvpRed, CmdRoomCreateReq, 2, RoomCreateReq{RoomID: "PVP-UNDO-1"})
+	_ = wsSendAndRead(t, pvpBlack, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "PVP-UNDO-1"})
+	_ = wsReadEnv(t, pvpRed)
+
+	pvpUndo := wsSendAndRead(t, pvpRed, CmdUndoReq, 3, UndoReq{RoomID: "PVP-UNDO-1"})
+	if pvpUndo.Code != ErrInvalidParam {
+		t.Fatalf("expected ErrInvalidParam for PvP undo, got %+v", pvpUndo)
+	}
+
+	// 2. PvE 房间校验精简 AI 昵称（进阶）、吃暗子透传 captured_was_hidden / red_captured_hidden 及 2 步悔棋 + 复盘弹出
+	pveConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pve: %v", err)
+	}
+	defer pveConn.Close()
+
+	_ = wsSendAndRead(t, pveConn, CmdLoginReq, 1, LoginReq{Nickname: "悔棋棋手"})
+	_ = wsSendAndRead(t, pveConn, CmdMatchStartReq, 2, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyMedium,
+	})
+	foundEnv := wsReadEnv(t, pveConn)
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(foundEnv.Payload, &mf)
+	if mf.Opponent.Nickname != "进阶" {
+		t.Fatalf("PvE medium AI nickname = %q, want %q", mf.Opponent.Nickname, "进阶")
+	}
+	_ = wsReadEnv(t, pveConn) // initial snapshot
+
+	// 红暗子 (6,0) 吃掉黑暗子 (3,0)（mock 后端放行），校验 captured_was_hidden 与 red_captured_hidden 透传
+	capMoveEnv := wsSendAndRead(t, pveConn, CmdMoveReq, 3, MoveReq{
+		RoomID: mf.RoomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 3, Col: 0},
+	})
+	if capMoveEnv.Code != ErrOK {
+		t.Fatalf("capture move failed: %+v", capMoveEnv)
+	}
+	var capBC MoveBroadcast
+	_ = json.Unmarshal(capMoveEnv.Payload, &capBC)
+	if !capBC.Captured || capBC.CapturedPiece != rpc.PieceHorse || !capBC.CapturedWasHidden {
+		t.Fatalf("expected captured hidden horse broadcast, got %+v", capBC)
+	}
+	if capBC.Snapshot == nil || len(capBC.Snapshot.RedCaptured) != 1 || len(capBC.Snapshot.RedCapturedHidden) != 1 ||
+		capBC.Snapshot.RedCaptured[0] != rpc.PieceHorse || !capBC.Snapshot.RedCapturedHidden[0] {
+		t.Fatalf("expected snapshot red_captured=[horse] hidden=[true], got %+v", capBC.Snapshot)
+	}
+
+	// 等待 AI 走完第 2 步
+	aiMoveEnv := wsReadEnv(t, pveConn)
+	if aiMoveEnv.Cmd != CmdMoveBroadcast || aiMoveEnv.Code != ErrOK {
+		t.Fatalf("expected AI MoveBroadcast, got %+v", aiMoveEnv)
+	}
+	if gotRec, ok := rec.Get(mf.MatchID); !ok || len(gotRec.Moves) != 2 {
+		t.Fatalf("replay moves before undo = %+v, want 2", gotRec)
+	}
+
+	// 轮到玩家时悔棋：撤销 AI 与玩家共 2 步，吃子栏清空、步数归 0、复盘同步清空
+	undoEnv := wsSendAndRead(t, pveConn, CmdUndoReq, 4, UndoReq{RoomID: mf.RoomID})
+	if undoEnv.Cmd != CmdRoomSnapshotNotify || undoEnv.Code != ErrOK {
+		t.Fatalf("PvE undo failed: %+v", undoEnv)
+	}
+	var undoneSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(undoEnv.Payload, &undoneSnap)
+	if undoneSnap.MoveCount != 0 || undoneSnap.CurrentTurn != rpc.SideRed ||
+		len(undoneSnap.RedCaptured) != 0 || len(undoneSnap.RedCapturedHidden) != 0 {
+		t.Fatalf("unexpected snapshot after 2-step undo: %+v", undoneSnap)
+	}
+	if gotRec, ok := rec.Get(mf.MatchID); !ok || len(gotRec.Moves) != 0 {
+		t.Fatalf("replay moves after undo = %+v, want 0", gotRec)
+	}
+}
+
+func TestGatewayPvEUndoWhileBotThinkingPreventsStaleMove(t *testing.T) {
+	blockAI := &blockingAIBackend{
+		startedCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+	}
+	defer close(blockAI.releaseCh)
+
+	_, backend, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(blockAI),
+		WithBotThinkDelay(5*time.Millisecond, 10*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pve: %v", err)
+	}
+	defer conn.Close()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "并发悔棋棋手"})
+	_ = wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyEasy,
+	})
+	foundEnv := wsReadEnv(t, conn)
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(foundEnv.Payload, &mf)
+	if mf.Opponent.Nickname != "入门" {
+		t.Fatalf("PvE easy AI nickname = %q, want %q", mf.Opponent.Nickname, "入门")
+	}
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	// 玩家落子，等待 AI 进入思考中
+	mvEnv := wsSendAndRead(t, conn, CmdMoveReq, 3, MoveReq{
+		RoomID: mf.RoomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	if mvEnv.Code != ErrOK {
+		t.Fatalf("human move failed: %+v", mvEnv)
+	}
+
+	select {
+	case <-blockAI.startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("blocking AI did not start thinking")
+	}
+
+	// AI 正在思考时玩家立刻悔棋：取消旧 AI 思考、仅撤 1 步把回合还给玩家
+	undoEnv := wsSendAndRead(t, conn, CmdUndoReq, 4, UndoReq{RoomID: mf.RoomID})
+	if undoEnv.Cmd != CmdRoomSnapshotNotify || undoEnv.Code != ErrOK {
+		t.Fatalf("undo while AI thinking failed: %+v", undoEnv)
+	}
+	var undoneSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(undoEnv.Payload, &undoneSnap)
+	if undoneSnap.MoveCount != 0 || undoneSnap.CurrentTurn != rpc.SideRed {
+		t.Fatalf("after mid-think undo: move_count=%d turn=%d, want 0/Red", undoneSnap.MoveCount, undoneSnap.CurrentTurn)
+	}
+
+	// 等待片刻确认 AI 不会在悔棋后落盘旧走法
+	time.Sleep(60 * time.Millisecond)
+	curSnap, snapErr := backend.GetSnapshot(context.Background(), mf.RoomID, 0)
+	if snapErr != nil {
+		t.Fatalf("GetSnapshot failed: %v", snapErr)
+	}
+	if curSnap.MoveCount != 0 || curSnap.CurrentTurn != rpc.SideRed {
+		t.Fatalf("stale AI move leaked after undo! move_count=%d turn=%d", curSnap.MoveCount, curSnap.CurrentTurn)
+	}
+
+	// 玩家重新落子后，Bot 必须恢复正常思考并落子
+	mv2 := wsSendAndRead(t, conn, CmdMoveReq, 5, MoveReq{
+		RoomID: mf.RoomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	if mv2.Code != ErrOK {
+		t.Fatalf("second human move failed: %+v", mv2)
+	}
+	aiMove := wsReadEnv(t, conn)
+	if aiMove.Cmd != CmdMoveBroadcast || aiMove.Code != ErrOK {
+		t.Fatalf("expected clean AI MoveBroadcast after re-move, got %+v", aiMove)
 	}
 }

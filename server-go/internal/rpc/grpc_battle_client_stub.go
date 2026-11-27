@@ -56,6 +56,11 @@ func (c *GRPCBattleClient) SubmitMove(ctx context.Context, roomID string, uid in
 	return nil, errGRPCProtoDisabled
 }
 
+func (c *GRPCBattleClient) UndoMove(ctx context.Context, roomID string, uid int64, steps int32) (*RoomSnapshot, error) {
+	_, _, _, _ = ctx, roomID, uid, steps
+	return nil, errGRPCProtoDisabled
+}
+
 func (c *GRPCBattleClient) Resign(ctx context.Context, roomID string, uid int64) (*GameOverInfo, error) {
 	_, _, _ = ctx, roomID, uid
 	return nil, errGRPCProtoDisabled

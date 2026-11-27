@@ -30,6 +30,11 @@ class GameLogic {
   // Authoritatively applies a move (reveal, capture, check/checkmate).
   virtual MoveResult ApplyMove(Side actor, const Move& move) = 0;
 
+  // Reverts the most recently applied move, restoring board, hidden state,
+  // captured trays, turn, and game-over state.
+  virtual bool UndoLastMove(std::string* reason) = 0;
+  bool UndoLastMove() { return UndoLastMove(nullptr); }
+
   // Returns the side whose turn it is to move.
   virtual Side CurrentTurn() const = 0;
 

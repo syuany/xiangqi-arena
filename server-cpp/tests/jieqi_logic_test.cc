@@ -86,6 +86,11 @@ TEST(JieqiLogicTest, HiddenRevealAndSwitchToRealType) {
            .initial_slot_type = PieceType::kSoldier,
            .is_hidden = true,
            .pos = {5, 2}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kCannon,
+           .initial_slot_type = PieceType::kSoldier,
+           .is_hidden = true,
+           .pos = {3, 4}},
       },
       Side::kRed);
 
@@ -103,12 +108,31 @@ TEST(JieqiLogicTest, HiddenRevealAndSwitchToRealType) {
   auto b1 = logic.ApplyMove(Side::kBlack, Move{{0, 3}, {1, 3}});
   ASSERT_TRUE(b1.ok);
 
-  // 翻明后按真实身份(车)走子，吃掉 (5,2) 黑暗子，吃子结果不泄露对方暗子身份
+  // 翻明后按真实身份(车)走子，吃掉 (5,2) 黑暗子：吃子栏展示真实子力并标记暗吃
   auto r2 = logic.ApplyMove(Side::kRed, Move{{5, 0}, {5, 2}});
   ASSERT_TRUE(r2.ok);
   EXPECT_FALSE(r2.revealed);
   EXPECT_TRUE(r2.captured);
-  EXPECT_EQ(r2.captured_piece, PieceType::kHidden);
+  EXPECT_EQ(r2.captured_piece, PieceType::kHorse);
+  EXPECT_TRUE(r2.captured_was_hidden);
+
+  // 棋盘上其余未吃暗子仍 100% 严格保密为
+  // kHidden，吃子栏同步记录真实子力与暗吃标志
+  auto snap = logic.BuildSnapshot(Side::kRed);
+  ASSERT_EQ(snap.red_captured.size(), 1U);
+  ASSERT_EQ(snap.red_captured_hidden.size(), 1U);
+  EXPECT_EQ(snap.red_captured[0], PieceType::kHorse);
+  EXPECT_TRUE(snap.red_captured_hidden[0]);
+
+  bool found_remaining_hidden = false;
+  for (const auto& p : snap.pieces) {
+    if (p.pos == Position{3, 4}) {
+      EXPECT_TRUE(p.is_hidden);
+      EXPECT_EQ(p.visible_type, PieceType::kHidden);
+      found_remaining_hidden = true;
+    }
+  }
+  EXPECT_TRUE(found_remaining_hidden);
 }
 
 TEST(JieqiLogicTest, GeneralAndFlyingGeneral) {
@@ -380,6 +404,114 @@ TEST(JieqiLogicTest, StalemateWin) {
   EXPECT_TRUE(res.game_over);
   EXPECT_EQ(res.winner, Side::kRed);
   EXPECT_EQ(res.game_over_reason, GameOverReason::kStalemate);
+}
+
+TEST(JieqiLogicTest, UndoMultiStepRestoresHiddenAndCaptured) {
+  JieqiLogic logic;
+  logic.LoadCustomBoard(
+      {
+          {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
+          {.side = Side::kRed,
+           .real_type = PieceType::kChariot,
+           .initial_slot_type = PieceType::kSoldier,
+           .is_hidden = true,
+           .pos = {6, 0}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kAdvisor,
+           .initial_slot_type = PieceType::kSoldier,
+           .is_hidden = true,
+           .pos = {5, 2}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kElephant,
+           .is_hidden = false,
+           .pos = {5, 5}},
+      },
+      Side::kRed);
+
+  // 无历史步时悔棋必须失败
+  std::string reason;
+  EXPECT_FALSE(logic.UndoLastMove(&reason));
+  EXPECT_FALSE(reason.empty());
+
+  const auto snap0 = logic.BuildSnapshot(Side::kRed);
+
+  // 步 1：红暗兵进一翻明为车
+  auto m1 = logic.ApplyMove(Side::kRed, Move{{6, 0}, {5, 0}});
+  ASSERT_TRUE(m1.ok);
+  EXPECT_TRUE(m1.revealed);
+
+  // 步 2：黑将移一步
+  auto m2 = logic.ApplyMove(Side::kBlack, Move{{0, 3}, {1, 3}});
+  ASSERT_TRUE(m2.ok);
+
+  // 步 3：红车吃掉 (5,2) 黑暗子（真实身份士）
+  auto m3 = logic.ApplyMove(Side::kRed, Move{{5, 0}, {5, 2}});
+  ASSERT_TRUE(m3.ok);
+  EXPECT_TRUE(m3.captured);
+  EXPECT_EQ(m3.captured_piece, PieceType::kAdvisor);
+  EXPECT_TRUE(m3.captured_was_hidden);
+
+  // 步 4：黑将移回
+  auto m4 = logic.ApplyMove(Side::kBlack, Move{{1, 3}, {0, 3}});
+  ASSERT_TRUE(m4.ok);
+
+  // 步 5：红车再吃掉 (5,5) 黑明象
+  auto m5 = logic.ApplyMove(Side::kRed, Move{{5, 2}, {5, 5}});
+  ASSERT_TRUE(m5.ok);
+  EXPECT_TRUE(m5.captured);
+  EXPECT_EQ(m5.captured_piece, PieceType::kElephant);
+  EXPECT_FALSE(m5.captured_was_hidden);
+
+  auto snap5 = logic.BuildSnapshot(Side::kRed);
+  ASSERT_EQ(snap5.red_captured.size(), 2U);
+  ASSERT_EQ(snap5.red_captured_hidden.size(), 2U);
+  EXPECT_EQ(snap5.red_captured[0], PieceType::kAdvisor);
+  EXPECT_TRUE(snap5.red_captured_hidden[0]);
+  EXPECT_EQ(snap5.red_captured[1], PieceType::kElephant);
+  EXPECT_FALSE(snap5.red_captured_hidden[1]);
+
+  // 撤销步 5、步 4、步 3 -> 黑明象与黑暗子均回到原位且吃子池清空
+  ASSERT_TRUE(logic.UndoLastMove());
+  ASSERT_TRUE(logic.UndoLastMove());
+  ASSERT_TRUE(logic.UndoLastMove());
+  auto snap2 = logic.BuildSnapshot(Side::kRed);
+  EXPECT_EQ(snap2.move_count, 2);
+  EXPECT_EQ(snap2.seq_version, 3U);
+  EXPECT_EQ(snap2.current_turn, Side::kRed);
+  EXPECT_TRUE(snap2.red_captured.empty());
+  EXPECT_TRUE(snap2.red_captured_hidden.empty());
+
+  bool found_restored_hidden = false;
+  for (const auto& p : snap2.pieces) {
+    if (p.pos == Position{5, 2}) {
+      EXPECT_TRUE(p.is_hidden);
+      EXPECT_EQ(p.visible_type, PieceType::kHidden);
+      found_restored_hidden = true;
+    }
+  }
+  EXPECT_TRUE(found_restored_hidden);
+
+  // 再撤销步 2、步 1 -> 完整回到开局，红车恢复为未翻暗兵
+  ASSERT_TRUE(logic.UndoLastMove());
+  ASSERT_TRUE(logic.UndoLastMove());
+  auto snap_restored = logic.BuildSnapshot(Side::kRed);
+  EXPECT_EQ(snap_restored.move_count, snap0.move_count);
+  EXPECT_EQ(snap_restored.seq_version, snap0.seq_version);
+  EXPECT_EQ(snap_restored.current_turn, snap0.current_turn);
+  EXPECT_EQ(snap_restored.pieces.size(), snap0.pieces.size());
+  for (const auto& p : snap_restored.pieces) {
+    if (p.pos == Position{6, 0}) {
+      EXPECT_TRUE(p.is_hidden);
+      EXPECT_EQ(p.visible_type, PieceType::kHidden);
+    }
+  }
+  // 恢复后按暗兵规则：仍禁止横走或像车直冲
+  EXPECT_FALSE(logic.ValidateMove(Side::kRed, Move{{6, 0}, {3, 0}}));
+  EXPECT_TRUE(logic.ValidateMove(Side::kRed, Move{{6, 0}, {5, 0}}));
+  EXPECT_FALSE(logic.UndoLastMove());
 }
 
 }  // namespace

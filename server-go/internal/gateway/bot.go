@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"math/rand/v2"
+	"sync"
 	"time"
 
 	"xiangqi-arena/internal/rpc"
@@ -19,6 +20,63 @@ const (
 type botRunner struct {
 	cancel context.CancelFunc
 	wakeCh chan struct{}
+
+	mu         sync.Mutex
+	gen        uint64
+	turnCancel context.CancelFunc
+
+	opMu sync.Mutex
+}
+
+func (r *botRunner) currentGen() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gen
+}
+
+func (r *botRunner) startTurn(parent context.Context) (uint64, context.Context, context.CancelFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.turnCancel != nil {
+		r.turnCancel()
+	}
+	turnCtx, turnCancel := context.WithCancel(parent)
+	r.turnCancel = turnCancel
+	return r.gen, turnCtx, turnCancel
+}
+
+func (r *botRunner) endTurn(turnCancel context.CancelFunc) {
+	turnCancel()
+	r.mu.Lock()
+	r.turnCancel = nil
+	r.mu.Unlock()
+}
+
+func (r *botRunner) invalidateTurn() {
+	r.mu.Lock()
+	r.gen++
+	cancel := r.turnCancel
+	r.turnCancel = nil
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// beginBotUndo 递增当前房间 Bot 代际并立刻中断进行中的 AI 思考，同时持有 opMu
+// 串行化悔棋与 AI 最终 SubmitMove，彻底防止 AI 旧思考结果在悔棋后脏落子。
+func (s *Server) beginBotUndo(roomID string) func() {
+	s.botMu.Lock()
+	runner := s.bots[roomID]
+	s.botMu.Unlock()
+	if runner == nil {
+		return func() {}
+	}
+	runner.invalidateTurn()
+	runner.opMu.Lock()
+	return func() {
+		runner.opMu.Unlock()
+	}
 }
 
 // startBotForRoom 为拟人化兜底 Bot 或 PvE 人机对局启动独立协程，并在终局或停机时严格回收。
@@ -46,7 +104,7 @@ func (s *Server) startBotForRoom(roomID string, botUID int64, botSide rpc.Side, 
 	go func() {
 		defer s.wg.Done()
 		defer s.cleanupBotEntry(roomID, runner)
-		s.runBotLoop(botCtx, roomID, botUID, botSide, difficulty, wakeCh)
+		s.runBotLoop(botCtx, runner, roomID, botUID, botSide, difficulty)
 	}()
 
 	// 初始唤醒一次，防止首步若轮到 Bot 时遗漏。
@@ -88,21 +146,31 @@ func (s *Server) cleanupBotEntry(roomID string, runner *botRunner) {
 	s.botMu.Unlock()
 }
 
-func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, botSide rpc.Side, difficulty rpc.AIDifficulty, wakeCh <-chan struct{}) {
+func (s *Server) runBotLoop(ctx context.Context, runner *botRunner, roomID string, botUID int64, botSide rpc.Side, difficulty rpc.AIDifficulty) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-wakeCh:
+		case <-runner.wakeCh:
 		}
 
-		reqCtx, reqCancel := context.WithTimeout(ctx, 3*time.Second)
+		startGen, turnCtx, turnCancel := runner.startTurn(ctx)
+
+		reqCtx, reqCancel := context.WithTimeout(turnCtx, 3*time.Second)
 		snap, err := s.battle.GetSnapshot(reqCtx, roomID, botUID)
 		reqCancel()
 		if err != nil || snap == nil || snap.State != rpc.RoomStatePlaying {
+			runner.endTurn(turnCancel)
+			if ctx.Err() != nil {
+				return
+			}
+			if turnCtx.Err() != nil {
+				continue
+			}
 			return
 		}
 		if snap.CurrentTurn != botSide {
+			runner.endTurn(turnCancel)
 			continue
 		}
 
@@ -114,7 +182,7 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 		if s.ai != nil {
 			budgetMs, workers := s.aiSearchParams(difficulty)
 			aiTimeout := time.Duration(budgetMs)*time.Millisecond + 3*time.Second
-			aiCtx, aiCancel := context.WithTimeout(ctx, aiTimeout)
+			aiCtx, aiCancel := context.WithTimeout(turnCtx, aiTimeout)
 			aiRes, aiErr := s.ai.ComputeAIMove(aiCtx, rpc.AIMoveRequest{
 				RoomID:        roomID,
 				Snapshot:      snap,
@@ -129,97 +197,137 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 			}
 		}
 
-		// 补足拟人化思考延迟（默认 1.0s ~ 2.0s），响应退出信号不阻塞关服。
-		if remaining := targetDelay - time.Since(thinkStart); remaining > 0 {
-			timer := time.NewTimer(remaining)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
+		// 补足拟人化思考延迟（默认 1.0s ~ 2.0s），响应退出或悔棋中断信号不阻塞关服。
+		if turnCtx.Err() == nil {
+			if remaining := targetDelay - time.Since(thinkStart); remaining > 0 {
+				timer := time.NewTimer(remaining)
+				select {
+				case <-turnCtx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
 			}
 		}
 
-		// 思考结束后重新拉取脱敏快照，确保房间仍在进行且仍轮到 AI。
-		snapCtx, snapCancel := context.WithTimeout(ctx, 3*time.Second)
-		latest, snapErr := s.battle.GetSnapshot(snapCtx, roomID, botUID)
-		snapCancel()
-		if snapErr != nil || latest == nil || latest.State != rpc.RoomStatePlaying {
+		aborted := turnCtx.Err() != nil
+		runner.endTurn(turnCancel)
+		if ctx.Err() != nil {
 			return
 		}
-		if latest.CurrentTurn != botSide {
+		if aborted || runner.currentGen() != startGen {
 			continue
 		}
 
-		candidates = append(candidates, generateBotCandidateMoves(latest, botSide)...)
-		moved := false
-		for _, mv := range candidates {
+		var (
+			gameOverInfo *rpc.GameOverInfo
+			stopLoop     bool
+		)
+		func() {
+			runner.opMu.Lock()
+			defer runner.opMu.Unlock()
+
 			if ctx.Err() != nil {
+				stopLoop = true
 				return
 			}
-			mvCtx, mvCancel := context.WithTimeout(ctx, 3*time.Second)
-			moveStart := time.Now()
-			outcome, mvErr := s.battle.SubmitMove(mvCtx, roomID, botUID, mv)
-			mvCancel()
-			s.observeMoveMetric(roomID, latest.Mode, time.Since(moveStart), mvErr == nil)
-			if mvErr != nil {
-				// C++ 权威引擎拒绝（如送将/将帅对面）时自动尝试下一候选走法。
-				continue
+			if runner.currentGen() != startGen {
+				return
 			}
 
-			moved = true
-			s.attachSnapshotSkins(ctx, outcome.Snapshot)
-			s.recordReplayMove(roomID, botUID, botSide, mv, outcome)
-			bc := MoveBroadcast{
-				RoomID:        roomID,
-				ActorUID:      botUID,
-				Move:          mv,
-				Revealed:      outcome.Revealed,
-				RevealedPiece: outcome.RevealedPiece,
-				Captured:      outcome.Captured,
-				CapturedPiece: outcome.CapturedPiece,
-				IsCheck:       outcome.IsCheck,
-				Snapshot:      outcome.Snapshot,
+			// 思考结束后重新拉取脱敏快照，确保房间仍在进行且仍轮到 AI。
+			snapCtx, snapCancel := context.WithTimeout(ctx, 3*time.Second)
+			latest, snapErr := s.battle.GetSnapshot(snapCtx, roomID, botUID)
+			snapCancel()
+			if snapErr != nil || latest == nil || latest.State != rpc.RoomStatePlaying {
+				stopLoop = true
+				return
 			}
-			if frame, mErr := MarshalEnvelope(CmdMoveBroadcast, 0, ErrOK, "", bc); mErr == nil {
-				s.broadcastToRoom(roomID, frame)
+			if latest.CurrentTurn != botSide {
+				return
 			}
 
-			if outcome.GameOver {
-				redUID, blackUID := s.playersOfRoom(roomID)
-				matchID := latest.MatchID
-				if outcome.Snapshot != nil {
-					if outcome.Snapshot.MatchID != "" {
-						matchID = outcome.Snapshot.MatchID
+			allCandidates := append(candidates, generateBotCandidateMoves(latest, botSide)...)
+			moved := false
+			for _, mv := range allCandidates {
+				if ctx.Err() != nil {
+					stopLoop = true
+					return
+				}
+				if runner.currentGen() != startGen {
+					return
+				}
+				mvCtx, mvCancel := context.WithTimeout(ctx, 3*time.Second)
+				moveStart := time.Now()
+				outcome, mvErr := s.battle.SubmitMove(mvCtx, roomID, botUID, mv)
+				mvCancel()
+				s.observeMoveMetric(roomID, latest.Mode, time.Since(moveStart), mvErr == nil)
+				if mvErr != nil {
+					// C++ 权威引擎拒绝（如送将/将帅对面）时自动尝试下一候选走法。
+					continue
+				}
+
+				moved = true
+				s.attachSnapshotSkins(ctx, outcome.Snapshot)
+				s.recordReplayMove(roomID, botUID, botSide, mv, outcome)
+				bc := MoveBroadcast{
+					RoomID:            roomID,
+					ActorUID:          botUID,
+					Move:              mv,
+					Revealed:          outcome.Revealed,
+					RevealedPiece:     outcome.RevealedPiece,
+					Captured:          outcome.Captured,
+					CapturedPiece:     outcome.CapturedPiece,
+					CapturedWasHidden: outcome.CapturedWasHidden,
+					IsCheck:           outcome.IsCheck,
+					Snapshot:          outcome.Snapshot,
+				}
+				if frame, mErr := MarshalEnvelope(CmdMoveBroadcast, 0, ErrOK, "", bc); mErr == nil {
+					s.broadcastToRoom(roomID, frame)
+				}
+
+				if outcome.GameOver {
+					redUID, blackUID := s.playersOfRoom(roomID)
+					matchID := latest.MatchID
+					if outcome.Snapshot != nil {
+						if outcome.Snapshot.MatchID != "" {
+							matchID = outcome.Snapshot.MatchID
+						}
+						if redUID == 0 {
+							redUID = outcome.Snapshot.RedPlayer.UID
+						}
+						if blackUID == 0 {
+							blackUID = outcome.Snapshot.BlackPlayer.UID
+						}
 					}
 					if redUID == 0 {
-						redUID = outcome.Snapshot.RedPlayer.UID
+						redUID = latest.RedPlayer.UID
 					}
 					if blackUID == 0 {
-						blackUID = outcome.Snapshot.BlackPlayer.UID
+						blackUID = latest.BlackPlayer.UID
 					}
+					gameOverInfo = &rpc.GameOverInfo{
+						RoomID:   roomID,
+						MatchID:  matchID,
+						RedUID:   redUID,
+						BlackUID: blackUID,
+						Winner:   outcome.Winner,
+						Reason:   outcome.Reason,
+					}
+					stopLoop = true
 				}
-				if redUID == 0 {
-					redUID = latest.RedPlayer.UID
-				}
-				if blackUID == 0 {
-					blackUID = latest.BlackPlayer.UID
-				}
-				s.emitGameOver(rpc.GameOverInfo{
-					RoomID:   roomID,
-					MatchID:  matchID,
-					RedUID:   redUID,
-					BlackUID: blackUID,
-					Winner:   outcome.Winner,
-					Reason:   outcome.Reason,
-				})
-				return
+				break
 			}
-			break
-		}
 
-		if !moved {
-			// 无合法候选步（或对局已结束），退出避免空转。
+			if !moved {
+				// 无合法候选步（或对局已结束），退出避免空转。
+				stopLoop = true
+			}
+		}()
+
+		if gameOverInfo != nil {
+			s.emitGameOver(*gameOverInfo)
+		}
+		if stopLoop {
 			return
 		}
 	}

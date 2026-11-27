@@ -71,7 +71,9 @@ struct BoardSnapshot {
   int32_t move_count = 0;
   std::vector<VisiblePiece> pieces;
   std::vector<PieceType> red_captured;
+  std::vector<bool> red_captured_hidden;
   std::vector<PieceType> black_captured;
+  std::vector<bool> black_captured_hidden;
 };
 
 enum class GameOverReason : uint8_t {
@@ -92,6 +94,7 @@ struct MoveResult {
   PieceType revealed_piece = PieceType::kNone;
   bool captured = false;
   PieceType captured_piece = PieceType::kNone;
+  bool captured_was_hidden = false;
   bool is_check = false;
   bool game_over = false;
   Side winner = Side::kNone;

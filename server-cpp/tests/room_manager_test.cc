@@ -410,4 +410,63 @@ TEST(RoomManagerTest, UnlimitedTimeRoomNeverTimesOut) {
   EXPECT_EQ(events[0].type, RoomEvent::Type::kGameStarted);
 }
 
+TEST(RoomManagerTest, UndoMovesRestoresBoardAndResetsClock) {
+  MockTimerScheduler scheduler;
+  std::vector<RoomEvent> events;
+  RoomManager mgr(&scheduler,
+                  [&events](const RoomEvent& ev) { events.push_back(ev); });
+
+  RoomPlayer red{.uid = 801, .nickname = "Red", .side = Side::kRed};
+  RoomPlayer black{.uid = 802, .nickname = "Black", .side = Side::kBlack};
+  RoomConfig cfg{.step_timeout_ms = 30'000,
+                 .total_timeout_ms = 600'000,
+                 .disconnect_timeout_ms = 60'000};
+  auto room = mgr.CreateRoom("room-undo", "match-undo", GameMode::kJieqi, red,
+                             black, cfg);
+  ASSERT_NE(room, nullptr);
+
+  std::string reason;
+  EXPECT_FALSE(room->UndoMoves(1, &reason));
+  EXPECT_FALSE(reason.empty());
+
+  ASSERT_TRUE(room->SubmitMove(801, Move{{6, 0}, {5, 0}}).ok);
+  ASSERT_TRUE(room->SubmitMove(802, Move{{3, 0}, {4, 0}}).ok);
+  EXPECT_EQ(room->FullSnapshotFor(801).board.move_count, 2);
+
+  // 经过 20s 后悔棋 2 步：恢复 30 枚暗子、步数归零、步时重新计满 30s
+  scheduler.AdvanceMs(20'000);
+  ASSERT_TRUE(room->UndoMoves(2, &reason));
+  auto snap = room->FullSnapshotFor(801);
+  EXPECT_EQ(snap.board.move_count, 0);
+  EXPECT_EQ(snap.board.current_turn, Side::kRed);
+  int hidden = 0;
+  for (const auto& p : snap.board.pieces) {
+    if (p.is_hidden) {
+      EXPECT_EQ(p.visible_type, PieceType::kHidden);
+      ++hidden;
+    }
+  }
+  EXPECT_EQ(hidden, 30);
+
+  // 悔棋后重新计时 30s：推进 20s 仍未超时，再推进 10s 触发步时判负
+  scheduler.AdvanceMs(20'000);
+  EXPECT_EQ(room->State(), RoomState::kPlaying);
+  scheduler.AdvanceMs(10'000);
+  EXPECT_EQ(room->State(), RoomState::kFinished);
+  EXPECT_FALSE(room->UndoMoves(1, &reason));
+
+  // 无限时模式：仅走 1 步时请求撤 2 步按实际可撤步数撤回 1 步，且不挂定时器
+  RoomConfig unlimited_cfg{.step_timeout_ms = 0,
+                           .total_timeout_ms = 0,
+                           .disconnect_timeout_ms = 60'000};
+  auto pve = mgr.CreateRoom("room-undo-pve", "match-undo-pve", GameMode::kJieqi,
+                            red, black, unlimited_cfg);
+  ASSERT_TRUE(pve->SubmitMove(801, Move{{6, 2}, {5, 2}}).ok);
+  EXPECT_EQ(scheduler.PendingCount(), 0U);
+  ASSERT_TRUE(pve->UndoMoves(2, &reason));
+  EXPECT_EQ(pve->FullSnapshotFor(801).board.move_count, 0);
+  EXPECT_EQ(pve->FullSnapshotFor(801).board.current_turn, Side::kRed);
+  EXPECT_EQ(scheduler.PendingCount(), 0U);
+}
+
 }  // namespace

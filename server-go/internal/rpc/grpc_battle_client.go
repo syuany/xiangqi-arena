@@ -215,12 +215,13 @@ func (c *GRPCBattleClient) SubmitMove(ctx context.Context, roomID string, uid in
 	}
 	bc := resp.GetBroadcast()
 	out := &MoveOutcome{
-		Revealed:      bc.GetRevealed(),
-		RevealedPiece: PieceType(bc.GetRevealedPiece()),
-		Captured:      bc.GetCaptured(),
-		CapturedPiece: PieceType(bc.GetCapturedPiece()),
-		IsCheck:       bc.GetIsCheck(),
-		Snapshot:      snap,
+		Revealed:          bc.GetRevealed(),
+		RevealedPiece:     PieceType(bc.GetRevealedPiece()),
+		Captured:          bc.GetCaptured(),
+		CapturedPiece:     PieceType(bc.GetCapturedPiece()),
+		CapturedWasHidden: bc.GetCapturedWasHidden(),
+		IsCheck:           bc.GetIsCheck(),
+		Snapshot:          snap,
 	}
 	if goNotify := resp.GetGameOver(); goNotify != nil {
 		out.GameOver = true
@@ -233,6 +234,25 @@ func (c *GRPCBattleClient) SubmitMove(ctx context.Context, roomID string, uid in
 		}
 	}
 	return out, nil
+}
+
+// UndoMove reverts the latest steps half-moves in roomID via BattleService gRPC.
+func (c *GRPCBattleClient) UndoMove(ctx context.Context, roomID string, uid int64, steps int32) (*RoomSnapshot, error) {
+	if c.client == nil {
+		return nil, errors.New("grpc battle client not connected")
+	}
+	resp, err := c.client.UndoMove(ctx, &internalpb.UndoMoveReq{
+		RoomId: roomID,
+		Uid:    uid,
+		Steps:  steps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.GetCode() != commonpb.ErrorCode_ERR_OK {
+		return nil, errors.New(resp.GetMessage())
+	}
+	return fromProtoSnapshot(resp.GetSnapshot()), nil
 }
 
 func (c *GRPCBattleClient) Resign(ctx context.Context, roomID string, uid int64) (*GameOverInfo, error) {
@@ -321,9 +341,11 @@ func fromProtoSnapshot(s *clientpb.RoomSnapshotNotify) *RoomSnapshot {
 			TotalLeftMs: s.GetBlackClock().GetTotalLeftMs(),
 			StepLeftMs:  s.GetBlackClock().GetStepLeftMs(),
 		},
-		Pieces:        make([]VisiblePiece, 0, len(s.GetPieces())),
-		RedCaptured:   make([]PieceType, 0, len(s.GetRedCaptured())),
-		BlackCaptured: make([]PieceType, 0, len(s.GetBlackCaptured())),
+		Pieces:              make([]VisiblePiece, 0, len(s.GetPieces())),
+		RedCaptured:         make([]PieceType, 0, len(s.GetRedCaptured())),
+		RedCapturedHidden:   make([]bool, 0, len(s.GetRedCapturedHidden())),
+		BlackCaptured:       make([]PieceType, 0, len(s.GetBlackCaptured())),
+		BlackCapturedHidden: make([]bool, 0, len(s.GetBlackCapturedHidden())),
 	}
 	if out.RedPlayer.UID == 0 || out.BlackPlayer.UID == 0 {
 		out.State = RoomStateWaiting
@@ -345,8 +367,10 @@ func fromProtoSnapshot(s *clientpb.RoomSnapshotNotify) *RoomSnapshot {
 	for _, c := range s.GetRedCaptured() {
 		out.RedCaptured = append(out.RedCaptured, PieceType(c))
 	}
+	out.RedCapturedHidden = append(out.RedCapturedHidden, s.GetRedCapturedHidden()...)
 	for _, c := range s.GetBlackCaptured() {
 		out.BlackCaptured = append(out.BlackCaptured, PieceType(c))
 	}
+	out.BlackCapturedHidden = append(out.BlackCapturedHidden, s.GetBlackCapturedHidden()...)
 	return out
 }

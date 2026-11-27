@@ -232,8 +232,9 @@ HiddenPoolInfo InferHiddenPools(const BoardSnapshot& snap) {
   }
 
   // In JieqiLogic, `red_captured` records Black pieces captured by Red, and
-  // `black_captured` records Red pieces captured by Black. Unknown captured
-  // hidden pieces appear as kHidden and are intentionally NOT deducted.
+  // `black_captured` records Red pieces captured by Black. Captured hidden
+  // pieces reveal their true identity in the captured tray and are deducted
+  // from the unknown pool (with non-negative clamping inside `deduct`).
   for (PieceType t : snap.red_captured) {
     deduct(&black_counts, t);
   }

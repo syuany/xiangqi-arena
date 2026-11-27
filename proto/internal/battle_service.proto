@@ -21,6 +21,9 @@ service BattleService {
   // 玩家提交走子（C++ 侧校验合法性、翻开暗子、更新时钟）
   rpc SubmitMove(SubmitMoveReq) returns (SubmitMoveResp);
 
+  // 人机悔棋：撤销最近 steps 步走子并还原棋盘、暗子状态与吃子池
+  rpc UndoMove(UndoMoveReq) returns (UndoMoveResp);
+
   // 认输
   rpc Resign(InternalResignReq) returns (InternalResignResp);
 
@@ -79,6 +82,18 @@ message SubmitMoveResp {
   string message = 2;
   xiangqi.client.MoveBroadcast broadcast = 3;
   xiangqi.client.GameOverNotify game_over = 4; // 非空表示本步后对局结束
+}
+
+message UndoMoveReq {
+  string room_id = 1;
+  int64 uid = 2;
+  int32 steps = 3;
+}
+
+message UndoMoveResp {
+  xiangqi.common.ErrorCode code = 1;
+  string message = 2;
+  xiangqi.client.RoomSnapshotNotify snapshot = 3;
 }
 
 message InternalResignReq {

@@ -106,32 +106,35 @@ type PlayerView struct {
 }
 
 type RoomSnapshot struct {
-	RoomID         string         `json:"room_id"`
-	MatchID        string         `json:"match_id"`
-	State          RoomState      `json:"state"`
-	Mode           GameMode       `json:"mode"`
-	SeqVersion     uint32         `json:"seq_version"`
-	CurrentTurn    Side           `json:"current_turn"`
-	MoveCount      int32          `json:"move_count"`
-	Winner         Side           `json:"winner"`
-	GameOverReason GameOverReason `json:"game_over_reason"`
-	RedPlayer      PlayerView     `json:"red_player"`
-	BlackPlayer    PlayerView     `json:"black_player"`
-	Pieces         []VisiblePiece `json:"pieces"`
-	RedCaptured    []PieceType    `json:"red_captured"`
-	BlackCaptured  []PieceType    `json:"black_captured"`
+	RoomID              string         `json:"room_id"`
+	MatchID             string         `json:"match_id"`
+	State               RoomState      `json:"state"`
+	Mode                GameMode       `json:"mode"`
+	SeqVersion          uint32         `json:"seq_version"`
+	CurrentTurn         Side           `json:"current_turn"`
+	MoveCount           int32          `json:"move_count"`
+	Winner              Side           `json:"winner"`
+	GameOverReason      GameOverReason `json:"game_over_reason"`
+	RedPlayer           PlayerView     `json:"red_player"`
+	BlackPlayer         PlayerView     `json:"black_player"`
+	Pieces              []VisiblePiece `json:"pieces"`
+	RedCaptured         []PieceType    `json:"red_captured"`
+	RedCapturedHidden   []bool         `json:"red_captured_hidden"`
+	BlackCaptured       []PieceType    `json:"black_captured"`
+	BlackCapturedHidden []bool         `json:"black_captured_hidden"`
 }
 
 type MoveOutcome struct {
-	Revealed      bool           `json:"revealed"`
-	RevealedPiece PieceType      `json:"revealed_piece"`
-	Captured      bool           `json:"captured"`
-	CapturedPiece PieceType      `json:"captured_piece"`
-	IsCheck       bool           `json:"is_check"`
-	GameOver      bool           `json:"game_over"`
-	Winner        Side           `json:"winner"`
-	Reason        GameOverReason `json:"reason"`
-	Snapshot      *RoomSnapshot  `json:"snapshot"`
+	Revealed          bool           `json:"revealed"`
+	RevealedPiece     PieceType      `json:"revealed_piece"`
+	Captured          bool           `json:"captured"`
+	CapturedPiece     PieceType      `json:"captured_piece"`
+	CapturedWasHidden bool           `json:"captured_was_hidden"`
+	IsCheck           bool           `json:"is_check"`
+	GameOver          bool           `json:"game_over"`
+	Winner            Side           `json:"winner"`
+	Reason            GameOverReason `json:"reason"`
+	Snapshot          *RoomSnapshot  `json:"snapshot"`
 }
 
 type GameOverInfo struct {
@@ -178,6 +181,7 @@ type BattleBackend interface {
 	JoinRoom(ctx context.Context, roomID string, uid int64, nickname string) (*RoomSnapshot, error)
 	GetSnapshot(ctx context.Context, roomID string, viewerUID int64) (*RoomSnapshot, error)
 	SubmitMove(ctx context.Context, roomID string, uid int64, move Move) (*MoveOutcome, error)
+	UndoMove(ctx context.Context, roomID string, uid int64, steps int32) (*RoomSnapshot, error)
 	Resign(ctx context.Context, roomID string, uid int64) (*GameOverInfo, error)
 	UpdatePresence(ctx context.Context, roomID string, uid int64, online bool) error
 	RemoveRoom(ctx context.Context, roomID string) error
@@ -215,33 +219,34 @@ func DefaultBridgeBinary() string {
 var ErrBridgeClosed = errors.New("battle bridge subprocess closed")
 
 type bridgeRawLine struct {
-	Type            string         `json:"type"`
-	ReqID           int64          `json:"req_id"`
-	OK              bool           `json:"ok"`
-	Error           string         `json:"error"`
-	Pong            bool           `json:"pong"`
-	Event           string         `json:"event"`
-	RoomID          string         `json:"room_id"`
-	MatchID         string         `json:"match_id"`
-	RedUID          int64          `json:"red_uid"`
-	BlackUID        int64          `json:"black_uid"`
-	Revealed        bool           `json:"revealed"`
-	RevealedPiece   PieceType      `json:"revealed_piece"`
-	Captured        bool           `json:"captured"`
-	CapturedPiece   PieceType      `json:"captured_piece"`
-	IsCheck         bool           `json:"is_check"`
-	GameOver        bool           `json:"game_over"`
-	Winner          Side           `json:"winner"`
-	Reason          GameOverReason `json:"reason"`
-	Snapshot        *RoomSnapshot  `json:"snapshot"`
-	FromRow         int32          `json:"from_row"`
-	FromCol         int32          `json:"from_col"`
-	ToRow           int32          `json:"to_row"`
-	ToCol           int32          `json:"to_col"`
-	WinrateEstimate float32        `json:"winrate_estimate"`
-	SearchDepth     int32          `json:"search_depth"`
-	NodesSearched   int64          `json:"nodes_searched"`
-	ElapsedMs       int32          `json:"elapsed_ms"`
+	Type              string         `json:"type"`
+	ReqID             int64          `json:"req_id"`
+	OK                bool           `json:"ok"`
+	Error             string         `json:"error"`
+	Pong              bool           `json:"pong"`
+	Event             string         `json:"event"`
+	RoomID            string         `json:"room_id"`
+	MatchID           string         `json:"match_id"`
+	RedUID            int64          `json:"red_uid"`
+	BlackUID          int64          `json:"black_uid"`
+	Revealed          bool           `json:"revealed"`
+	RevealedPiece     PieceType      `json:"revealed_piece"`
+	Captured          bool           `json:"captured"`
+	CapturedPiece     PieceType      `json:"captured_piece"`
+	CapturedWasHidden bool           `json:"captured_was_hidden"`
+	IsCheck           bool           `json:"is_check"`
+	GameOver          bool           `json:"game_over"`
+	Winner            Side           `json:"winner"`
+	Reason            GameOverReason `json:"reason"`
+	Snapshot          *RoomSnapshot  `json:"snapshot"`
+	FromRow           int32          `json:"from_row"`
+	FromCol           int32          `json:"from_col"`
+	ToRow             int32          `json:"to_row"`
+	ToCol             int32          `json:"to_col"`
+	WinrateEstimate   float32        `json:"winrate_estimate"`
+	SearchDepth       int32          `json:"search_depth"`
+	NodesSearched     int64          `json:"nodes_searched"`
+	ElapsedMs         int32          `json:"elapsed_ms"`
 }
 
 type SubprocessBattleClient struct {
@@ -486,16 +491,31 @@ func (c *SubprocessBattleClient) SubmitMove(ctx context.Context, roomID string, 
 		return nil, err
 	}
 	return &MoveOutcome{
-		Revealed:      resp.Revealed,
-		RevealedPiece: resp.RevealedPiece,
-		Captured:      resp.Captured,
-		CapturedPiece: resp.CapturedPiece,
-		IsCheck:       resp.IsCheck,
-		GameOver:      resp.GameOver,
-		Winner:        resp.Winner,
-		Reason:        resp.Reason,
-		Snapshot:      resp.Snapshot,
+		Revealed:          resp.Revealed,
+		RevealedPiece:     resp.RevealedPiece,
+		Captured:          resp.Captured,
+		CapturedPiece:     resp.CapturedPiece,
+		CapturedWasHidden: resp.CapturedWasHidden,
+		IsCheck:           resp.IsCheck,
+		GameOver:          resp.GameOver,
+		Winner:            resp.Winner,
+		Reason:            resp.Reason,
+		Snapshot:          resp.Snapshot,
 	}, nil
+}
+
+// UndoMove reverts the latest steps half-moves in roomID via battle_bridge.
+func (c *SubprocessBattleClient) UndoMove(ctx context.Context, roomID string, uid int64, steps int32) (*RoomSnapshot, error) {
+	resp, err := c.call(ctx, map[string]any{
+		"op":      "undo_move",
+		"room_id": roomID,
+		"uid":     uid,
+		"steps":   steps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.Snapshot, nil
 }
 
 func (c *SubprocessBattleClient) Resign(ctx context.Context, roomID string, uid int64) (*GameOverInfo, error) {

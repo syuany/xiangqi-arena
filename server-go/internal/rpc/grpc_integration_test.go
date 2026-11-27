@@ -57,6 +57,14 @@ func TestGRPCBattleClientLive(t *testing.T) {
 		t.Fatalf("expected revealed real piece, got %+v", outcome)
 	}
 
+	undoneSnap, err := client.UndoMove(ctx, "grpc-room-1", 301, 1)
+	if err != nil {
+		t.Fatalf("UndoMove via gRPC failed: %v", err)
+	}
+	if undoneSnap.MoveCount != 0 || undoneSnap.CurrentTurn != SideRed {
+		t.Fatalf("unexpected snapshot after gRPC UndoMove: move_count=%d turn=%d", undoneSnap.MoveCount, undoneSnap.CurrentTurn)
+	}
+
 	over, err := client.Resign(ctx, "grpc-room-1", 302)
 	if err != nil {
 		t.Fatalf("Resign via gRPC failed: %v", err)

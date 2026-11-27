@@ -82,8 +82,14 @@ void FillSnapshot(const RoomSnapshotView& view,
   for (auto t : view.board.red_captured) {
     out->add_red_captured(ToProtoPieceType(t));
   }
+  for (bool hidden : view.board.red_captured_hidden) {
+    out->add_red_captured_hidden(hidden);
+  }
   for (auto t : view.board.black_captured) {
     out->add_black_captured(ToProtoPieceType(t));
+  }
+  for (bool hidden : view.board.black_captured_hidden) {
+    out->add_black_captured_hidden(hidden);
   }
 }
 
@@ -235,6 +241,7 @@ grpc::Status BattleServiceImpl::SubmitMove(
   bc->set_revealed_piece(ToProtoPieceType(res.revealed_piece));
   bc->set_captured(res.captured);
   bc->set_captured_piece(ToProtoPieceType(res.captured_piece));
+  bc->set_captured_was_hidden(res.captured_was_hidden);
   bc->set_is_check(res.is_check);
   bc->set_next_turn(ToProtoSide(view.board.current_turn));
   FillClock(view.red_player, bc->mutable_red_clock());
@@ -247,6 +254,42 @@ grpc::Status BattleServiceImpl::SubmitMove(
     go->set_winner(ToProtoSide(res.winner));
     go->set_reason(ToProtoGameOverReason(res.game_over_reason));
   }
+  return grpc::Status::OK;
+}
+
+grpc::Status BattleServiceImpl::UndoMove(
+    grpc::ServerContext* /*context*/,
+    const xiangqi::internal::UndoMoveReq* request,
+    xiangqi::internal::UndoMoveResp* response) {
+  auto room = room_manager_->FindRoom(request->room_id());
+  if (!room) {
+    response->set_code(xiangqi::common::ERR_ROOM_NOT_FOUND);
+    response->set_message("room not found");
+    return grpc::Status::OK;
+  }
+
+  if (request->uid() != 0) {
+    const auto pre = room->FullSnapshotFor(request->uid());
+    if (request->uid() != pre.red_player.uid &&
+        request->uid() != pre.black_player.uid) {
+      response->set_code(xiangqi::common::ERR_UNAUTHORIZED);
+      response->set_message("player not in room");
+      return grpc::Status::OK;
+    }
+  }
+
+  const int steps = request->steps() > 0 ? request->steps() : 1;
+  std::string reason;
+  if (!room->UndoMoves(steps, &reason)) {
+    response->set_code(xiangqi::common::ERR_INVALID_PARAM);
+    response->set_message(reason);
+    return grpc::Status::OK;
+  }
+
+  const auto view = room->FullSnapshotFor(request->uid());
+  response->set_code(xiangqi::common::ERR_OK);
+  response->set_message("ok");
+  FillSnapshot(view, response->mutable_snapshot());
   return grpc::Status::OK;
 }
 

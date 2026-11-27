@@ -494,6 +494,7 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdRoomSnapshotReq, s.handleRoomSnapshot)
 	s.router.Handle(CmdMoveReq, s.handleMove)
 	s.router.Handle(CmdResignReq, s.handleResign)
+	s.router.Handle(CmdUndoReq, s.handleUndo)
 	s.router.Handle(CmdShopListReq, s.handleShopList)
 	s.router.Handle(CmdShopBuyReq, s.handleShopBuy)
 	s.router.Handle(CmdSkinEquipReq, s.handleSkinEquip)
@@ -813,11 +814,11 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 func aiOpponentProfile(diff rpc.AIDifficulty) (nickname string, elo int32) {
 	switch diff {
 	case rpc.AIDifficultyEasy:
-		return "揭棋AI·入门", 1100
+		return "入门", 1100
 	case rpc.AIDifficultyMaster:
-		return "揭棋AI·大师", 1800
+		return "大师", 1800
 	default:
-		return "揭棋AI·进阶", 1400
+		return "进阶", 1400
 	}
 }
 
@@ -1242,15 +1243,16 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 	}
 	s.recordReplayMove(roomID, sess.UID(), s.sideOfPlayer(roomID, sess.UID(), outcome.Snapshot), move, outcome)
 	bc := MoveBroadcast{
-		RoomID:        roomID,
-		ActorUID:      sess.UID(),
-		Move:          move,
-		Revealed:      outcome.Revealed,
-		RevealedPiece: outcome.RevealedPiece,
-		Captured:      outcome.Captured,
-		CapturedPiece: outcome.CapturedPiece,
-		IsCheck:       outcome.IsCheck,
-		Snapshot:      outcome.Snapshot,
+		RoomID:            roomID,
+		ActorUID:          sess.UID(),
+		Move:              move,
+		Revealed:          outcome.Revealed,
+		RevealedPiece:     outcome.RevealedPiece,
+		Captured:          outcome.Captured,
+		CapturedPiece:     outcome.CapturedPiece,
+		CapturedWasHidden: outcome.CapturedWasHidden,
+		IsCheck:           outcome.IsCheck,
+		Snapshot:          outcome.Snapshot,
 	}
 	if frame, mErr := MarshalEnvelope(CmdMoveBroadcast, seq, ErrOK, "", bc); mErr == nil {
 		s.broadcastToRoom(roomID, frame)
@@ -1316,6 +1318,89 @@ func (s *Server) handleResign(ctx context.Context, sess Session, seq uint64, pay
 		info.RedUID, info.BlackUID = s.playersOfRoom(roomID)
 	}
 	s.emitGameOver(*info)
+	return nil
+}
+
+func (s *Server) handleUndo(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	if s.battle == nil {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInternal, "battle backend unavailable")
+		return nil
+	}
+
+	var req UndoReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "invalid undo payload")
+			return nil
+		}
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	if roomID == "" {
+		roomID = s.roomOfUID(sess.UID())
+	}
+	if roomID == "" {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room_id is required")
+		return nil
+	}
+
+	binding := s.getRoomBinding(roomID)
+	if binding == nil {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+		return nil
+	}
+	if sess.UID() != binding.redUID && sess.UID() != binding.blackUID {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrUnauthorized, "player not in room")
+		return nil
+	}
+	if !binding.isPvE {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "仅人机模式支持悔棋")
+		return nil
+	}
+
+	unlockBot := s.beginBotUndo(roomID)
+	defer unlockBot()
+
+	beforeSnap, err := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+	if err != nil || beforeSnap == nil {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+		return nil
+	}
+	if beforeSnap.State != rpc.RoomStatePlaying {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrGameAlreadyOver, "game is not in playing state")
+		return nil
+	}
+	if beforeSnap.MoveCount <= 0 {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "no moves to undo")
+		return nil
+	}
+
+	humanSide := s.sideOfPlayer(roomID, sess.UID(), beforeSnap)
+	var steps int32
+	if beforeSnap.CurrentTurn != humanSide {
+		steps = 1
+	} else if beforeSnap.MoveCount == 1 {
+		steps = 1
+	} else {
+		steps = 2
+	}
+
+	afterSnap, err := s.battle.UndoMove(ctx, roomID, sess.UID(), steps)
+	if err != nil {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, err.Error())
+		return nil
+	}
+
+	undone := int(beforeSnap.MoveCount - afterSnap.MoveCount)
+	if undone < 0 {
+		undone = int(steps)
+	}
+	s.undoReplayMoves(roomID, undone, afterSnap)
+	s.attachSnapshotSkins(ctx, afterSnap)
+	s.broadcastRoomSnapshot(roomID, seq, afterSnap)
 	return nil
 }
 
@@ -2031,21 +2116,55 @@ func (s *Server) recordReplayMove(roomID string, actorUID int64, side rpc.Side, 
 		return
 	}
 	if err := s.replays.RecordMove(matchID, replay.MoveParams{
-		Side:          side,
-		ActorUID:      actorUID,
-		Move:          move,
-		FENBefore:     fenBefore,
-		FENAfter:      fenAfter,
-		Revealed:      outcome.Revealed,
-		RevealedPiece: outcome.RevealedPiece,
-		Captured:      outcome.Captured,
-		CapturedPiece: outcome.CapturedPiece,
-		IsCheck:       outcome.IsCheck,
-		ElapsedMs:     elapsedMs,
-		TimestampMs:   nowMs,
+		Side:              side,
+		ActorUID:          actorUID,
+		Move:              move,
+		FENBefore:         fenBefore,
+		FENAfter:          fenAfter,
+		Revealed:          outcome.Revealed,
+		RevealedPiece:     outcome.RevealedPiece,
+		Captured:          outcome.Captured,
+		CapturedPiece:     outcome.CapturedPiece,
+		CapturedWasHidden: outcome.CapturedWasHidden,
+		IsCheck:           outcome.IsCheck,
+		ElapsedMs:         elapsedMs,
+		TimestampMs:       nowMs,
 	}); err != nil {
 		s.logger.Warn("replay RecordMove failed",
 			zap.String("match_id", matchID),
+			zap.Error(err),
+		)
+	}
+}
+
+func (s *Server) undoReplayMoves(roomID string, count int, afterSnap *rpc.RoomSnapshot) {
+	if s.replays == nil || count <= 0 {
+		return
+	}
+	fenAfter := ""
+	if afterSnap != nil {
+		fenAfter = rpc.RoomSnapshotToPikafishFEN(afterSnap, afterSnap.CurrentTurn)
+	}
+	nowMs := time.Now().UnixMilli()
+
+	var matchID string
+	s.roomMu.Lock()
+	if b, ok := s.rooms[roomID]; ok && b != nil {
+		matchID = b.matchID
+		if fenAfter != "" {
+			b.lastFEN = fenAfter
+		}
+		b.lastMoveAtMs = nowMs
+	}
+	s.roomMu.Unlock()
+
+	if matchID == "" {
+		return
+	}
+	if err := s.replays.PopMoves(matchID, count); err != nil {
+		s.logger.Warn("replay PopMoves failed",
+			zap.String("match_id", matchID),
+			zap.Int("count", count),
 			zap.Error(err),
 		)
 	}

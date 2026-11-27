@@ -106,6 +106,7 @@ class Room : public std::enable_shared_from_this<Room> {
   GameOverInfo GetGameOverInfo() const;
 
   MoveResult SubmitMove(int64_t uid, const Move& move);
+  bool UndoMoves(int steps, std::string* reason = nullptr);
   bool Resign(int64_t uid, GameOverInfo* out = nullptr,
               std::string* reason = nullptr);
   bool UpdatePresence(int64_t uid, bool online);

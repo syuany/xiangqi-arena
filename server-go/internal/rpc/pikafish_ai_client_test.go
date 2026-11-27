@@ -160,6 +160,30 @@ func TestRoomSnapshotToPikafishFEN(t *testing.T) {
 	if gotEnd != wantEnd {
 		t.Fatalf("endgame FEN =\n%q\nwant:\n%q", gotEnd, wantEnd)
 	}
+
+	// 4. Captured hidden pieces now expose their real piece type in captured trays
+	//    and are accurately deducted from the unknown pool without underflowing.
+	capHiddenSnap := &RoomSnapshot{
+		Mode:        GameModeJieqi,
+		CurrentTurn: SideRed,
+		MoveCount:   6,
+		Pieces: []VisiblePiece{
+			{PieceID: 1, Side: SideRed, Type: PieceGeneral, IsHidden: false, Row: 9, Col: 4},
+			{PieceID: 2, Side: SideBlack, Type: PieceGeneral, IsHidden: false, Row: 0, Col: 4},
+			{PieceID: 3, Side: SideRed, Type: PieceHidden, IsHidden: true, Row: 9, Col: 0},
+			{PieceID: 4, Side: SideBlack, Type: PieceHidden, IsHidden: true, Row: 0, Col: 0},
+		},
+		// 3 Black Chariots exceeds standard count (2); must clamp at 0 without negative digits.
+		RedCaptured:         []PieceType{PieceChariot, PieceChariot, PieceChariot, PieceHorse},
+		RedCapturedHidden:   []bool{true, true, false, true},
+		BlackCaptured:       []PieceType{PieceAdvisor},
+		BlackCapturedHidden: []bool{true},
+	}
+	gotCapHidden := RoomSnapshotToPikafishFEN(capHiddenSnap, SideRed)
+	wantCapHidden := "x3k4/9/9/9/9/9/9/9/9/X3K4 w R2A1C2P5N2B2a2c2p5n1b2 0 4"
+	if gotCapHidden != wantCapHidden {
+		t.Fatalf("captured-hidden FEN =\n%q\nwant:\n%q", gotCapHidden, wantCapHidden)
+	}
 }
 
 func TestScoreToRedWinrate(t *testing.T) {

@@ -44,6 +44,10 @@ class BattleServiceImpl final
                           const xiangqi::internal::SubmitMoveReq* request,
                           xiangqi::internal::SubmitMoveResp* response) override;
 
+  grpc::Status UndoMove(grpc::ServerContext* context,
+                        const xiangqi::internal::UndoMoveReq* request,
+                        xiangqi::internal::UndoMoveResp* response) override;
+
   grpc::Status Resign(grpc::ServerContext* context,
                       const xiangqi::internal::InternalResignReq* request,
                       xiangqi::internal::InternalResignResp* response) override;
