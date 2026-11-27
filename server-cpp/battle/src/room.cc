@@ -188,11 +188,13 @@ MoveResult Room::SubmitMove(int64_t uid, const Move& move) {
       return res;
     }
 
-    // 扣除本方本步消耗的总局时并重置步时
-    const int64_t elapsed = ElapsedTurnMsLocked();
-    RoomPlayer& actor = PlayerBySideLocked(side);
-    actor.total_left_ms = std::max<int64_t>(0, actor.total_left_ms - elapsed);
-    actor.step_left_ms = static_cast<int64_t>(config_.step_timeout_ms);
+    // 扣除本方本步消耗的总局时并重置步时（无限时模式保持 0 不扣减）
+    if (!IsUnlimitedTime()) {
+      const int64_t elapsed = ElapsedTurnMsLocked();
+      RoomPlayer& actor = PlayerBySideLocked(side);
+      actor.total_left_ms = std::max<int64_t>(0, actor.total_left_ms - elapsed);
+      actor.step_left_ms = static_cast<int64_t>(config_.step_timeout_ms);
+    }
 
     CancelStepTimerLocked();
 
@@ -217,8 +219,11 @@ MoveResult Room::SubmitMove(int64_t uid, const Move& move) {
       }
     } else {
       turn_started_at_ = Clock::now();
-      RoomPlayer& next_player = PlayerBySideLocked(logic_->CurrentTurn());
-      next_player.step_left_ms = static_cast<int64_t>(config_.step_timeout_ms);
+      if (!IsUnlimitedTime()) {
+        RoomPlayer& next_player = PlayerBySideLocked(logic_->CurrentTurn());
+        next_player.step_left_ms =
+            static_cast<int64_t>(config_.step_timeout_ms);
+      }
       ArmStepTimerLocked();
     }
   }
@@ -318,7 +323,7 @@ RoomSnapshotView Room::FullSnapshotFor(int64_t viewer_uid) const {
   view.game_over_reason = game_over_reason_;
   view.board = logic_->BuildSnapshot(SideOfLocked(viewer_uid));
 
-  if (state_ == RoomState::kPlaying) {
+  if (state_ == RoomState::kPlaying && !IsUnlimitedTime()) {
     const int64_t elapsed = ElapsedTurnMsLocked();
     RoomPlayer& active = (view.board.current_turn == Side::kRed)
                              ? view.red_player
@@ -362,6 +367,9 @@ int64_t Room::ElapsedTurnMsLocked() const {
 }
 
 void Room::ArmStepTimerLocked() {
+  if (IsUnlimitedTime()) {
+    return;
+  }
   const RoomPlayer& active = PlayerBySideLocked(logic_->CurrentTurn());
   const uint64_t total_ms = active.total_left_ms > 0
                                 ? static_cast<uint64_t>(active.total_left_ms)
@@ -388,8 +396,8 @@ void Room::CancelStepTimerLocked() {
 }
 
 void Room::ArmDisconnectTimerLocked(RoomPlayer* player) {
-  if (player == nullptr || player->uid == 0 ||
-      player->disconnect_timer_id != 0) {
+  if (config_.disconnect_timeout_ms == 0 || player == nullptr ||
+      player->uid == 0 || player->disconnect_timer_id != 0) {
     return;
   }
   const int64_t uid = player->uid;

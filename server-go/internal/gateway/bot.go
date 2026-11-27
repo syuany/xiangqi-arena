@@ -167,6 +167,7 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 
 			moved = true
 			s.attachSnapshotSkins(ctx, outcome.Snapshot)
+			s.recordReplayMove(roomID, botUID, botSide, mv, outcome)
 			bc := MoveBroadcast{
 				RoomID:        roomID,
 				ActorUID:      botUID,
@@ -225,11 +226,11 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 func (s *Server) aiSearchParams(difficulty rpc.AIDifficulty) (budgetMs int32, workers int32) {
 	switch difficulty {
 	case rpc.AIDifficultyEasy:
-		budgetMs, workers = 200, 1
+		budgetMs, workers = 120, 1
 	case rpc.AIDifficultyMaster:
-		budgetMs, workers = 700, 4
+		budgetMs, workers = 1500, 4
 	default:
-		budgetMs, workers = 450, 1
+		budgetMs, workers = 500, 2
 	}
 	if s.aiTimeBudgetMs > 0 && s.aiTimeBudgetMs < budgetMs {
 		budgetMs = s.aiTimeBudgetMs

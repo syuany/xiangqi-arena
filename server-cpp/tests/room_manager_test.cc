@@ -351,6 +351,50 @@ void TestStdTimerSchedulerReallocSafety() {
   }
 }
 
+void TestUnlimitedTimeRoomNeverTimesOut() {
+  MockTimerScheduler scheduler;
+  std::vector<RoomEvent> events;
+  RoomManager mgr(&scheduler,
+                  [&events](const RoomEvent& ev) { events.push_back(ev); });
+
+  RoomPlayer red{.uid = 701, .nickname = "Human", .side = Side::kRed};
+  RoomPlayer black{
+      .uid = -900701, .nickname = "AI", .side = Side::kBlack, .is_bot = true};
+  RoomConfig cfg{.step_timeout_ms = 0,
+                 .total_timeout_ms = 0,
+                 .disconnect_timeout_ms = 60'000};
+  auto room = mgr.CreateRoom("room-unlimited", "match-unlimited",
+                             GameMode::kJieqi, red, black, cfg);
+  assert(room->IsUnlimitedTime());
+  assert(room->State() == RoomState::kPlaying);
+  assert(scheduler.PendingCount() == 0);
+
+  auto snap_before = room->FullSnapshotFor(701);
+  assert(snap_before.red_player.step_left_ms == 0);
+  assert(snap_before.red_player.total_left_ms == 0);
+  assert(snap_before.black_player.step_left_ms == 0);
+  assert(snap_before.black_player.total_left_ms == 0);
+
+  // 推进虚拟时钟 10 分钟仍保持进行中且无步时/总局时定时器触发
+  scheduler.AdvanceMs(600'000);
+  assert(room->State() == RoomState::kPlaying);
+  assert(scheduler.PendingCount() == 0);
+
+  // 落子后依然保持不限时（步时/局时均为 0 且不挂步时定时器）
+  auto r1 = room->SubmitMove(701, Move{{6, 0}, {5, 0}});
+  assert(r1.ok);
+  assert(scheduler.PendingCount() == 0);
+  scheduler.AdvanceMs(600'000);
+  assert(room->State() == RoomState::kPlaying);
+
+  auto snap_after = room->FullSnapshotFor(701);
+  assert(snap_after.red_player.step_left_ms == 0);
+  assert(snap_after.red_player.total_left_ms == 0);
+  assert(snap_after.black_player.step_left_ms == 0);
+  assert(snap_after.black_player.total_left_ms == 0);
+  assert(events.size() == 1 && events[0].type == RoomEvent::Type::kGameStarted);
+}
+
 }  // namespace
 
 int main() {
@@ -362,8 +406,9 @@ int main() {
   TestWeakPtrSafetyAfterRoomDestruction();
   TestRealStdTimerScheduler();
   TestStdTimerSchedulerReallocSafety();
+  TestUnlimitedTimeRoomNeverTimesOut();
 
-  std::cout << "[PASS] room_manager_test: all 8 state-machine & timer tests "
+  std::cout << "[PASS] room_manager_test: all 9 state-machine & timer tests "
                "passed!\n";
   return 0;
 }

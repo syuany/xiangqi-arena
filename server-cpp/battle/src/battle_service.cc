@@ -54,6 +54,7 @@ void FillClock(const RoomPlayer& p, xiangqi::client::PlayerClock* out) {
 void FillSnapshot(const RoomSnapshotView& view,
                   xiangqi::client::RoomSnapshotNotify* out) {
   out->set_room_id(view.room_id);
+  out->set_match_id(view.match_id);
   out->set_mode(ToProtoMode(view.board.mode));
   out->set_seq_version(view.board.seq_version);
   out->mutable_red_player()->set_uid(view.red_player.uid);
@@ -130,13 +131,18 @@ grpc::Status BattleServiceImpl::CreateRoom(
   black.side = Side::kBlack;
 
   RoomConfig cfg{};
-  if (request->step_timeout_sec() > 0) {
-    cfg.step_timeout_ms =
-        static_cast<uint64_t>(request->step_timeout_sec()) * 1000;
-  }
-  if (request->total_timeout_sec() > 0) {
-    cfg.total_timeout_ms =
-        static_cast<uint64_t>(request->total_timeout_sec()) * 1000;
+  if (request->unlimited_time()) {
+    cfg.step_timeout_ms = 0;
+    cfg.total_timeout_ms = 0;
+  } else {
+    if (request->step_timeout_sec() > 0) {
+      cfg.step_timeout_ms =
+          static_cast<uint64_t>(request->step_timeout_sec()) * 1000;
+    }
+    if (request->total_timeout_sec() > 0) {
+      cfg.total_timeout_ms =
+          static_cast<uint64_t>(request->total_timeout_sec()) * 1000;
+    }
   }
 
   room_manager_->CreateRoom(request->room_id(), request->match_id(),

@@ -99,6 +99,9 @@ class Room : public std::enable_shared_from_this<Room> {
 
   const std::string& room_id() const { return room_id_; }
   const std::string& match_id() const { return match_id_; }
+  bool IsUnlimitedTime() const {
+    return config_.step_timeout_ms == 0 && config_.total_timeout_ms == 0;
+  }
   RoomState State() const;
   GameOverInfo GetGameOverInfo() const;
 

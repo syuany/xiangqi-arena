@@ -177,8 +177,7 @@ std::string EscapeJson(const std::string& s) {
 
 std::string SerializeSnapshotJson(const xiangqi::RoomSnapshotView& view) {
   std::ostringstream os;
-  os << "{"
-     << "\"room_id\":\"" << EscapeJson(view.room_id) << "\","
+  os << "{" << "\"room_id\":\"" << EscapeJson(view.room_id) << "\","
      << "\"match_id\":\"" << EscapeJson(view.match_id) << "\","
      << "\"state\":" << static_cast<int>(view.state) << ","
      << "\"mode\":" << static_cast<int>(view.board.mode) << ","
@@ -187,15 +186,12 @@ std::string SerializeSnapshotJson(const xiangqi::RoomSnapshotView& view) {
      << "\"move_count\":" << view.board.move_count << ","
      << "\"winner\":" << static_cast<int>(view.winner) << ","
      << "\"game_over_reason\":" << static_cast<int>(view.game_over_reason)
-     << ","
-     << "\"red_player\":{"
-     << "\"uid\":" << view.red_player.uid << ","
+     << "," << "\"red_player\":{" << "\"uid\":" << view.red_player.uid << ","
      << "\"nickname\":\"" << EscapeJson(view.red_player.nickname) << "\","
      << "\"online\":" << (view.red_player.online ? "true" : "false") << ","
      << "\"total_left_ms\":" << view.red_player.total_left_ms << ","
      << "\"step_left_ms\":" << view.red_player.step_left_ms << "},"
-     << "\"black_player\":{"
-     << "\"uid\":" << view.black_player.uid << ","
+     << "\"black_player\":{" << "\"uid\":" << view.black_player.uid << ","
      << "\"nickname\":\"" << EscapeJson(view.black_player.nickname) << "\","
      << "\"online\":" << (view.black_player.online ? "true" : "false") << ","
      << "\"total_left_ms\":" << view.black_player.total_left_ms << ","
@@ -209,13 +205,11 @@ std::string SerializeSnapshotJson(const xiangqi::RoomSnapshotView& view) {
     const int vis_type = p.is_hidden
                              ? static_cast<int>(xiangqi::PieceType::kHidden)
                              : static_cast<int>(p.visible_type);
-    os << "{"
-       << "\"piece_id\":" << p.piece_id << ","
+    os << "{" << "\"piece_id\":" << p.piece_id << ","
        << "\"side\":" << static_cast<int>(p.side) << ","
        << "\"type\":" << vis_type << ","
        << "\"is_hidden\":" << (p.is_hidden ? "true" : "false") << ","
-       << "\"row\":" << p.pos.row << ","
-       << "\"col\":" << p.pos.col << "}";
+       << "\"row\":" << p.pos.row << "," << "\"col\":" << p.pos.col << "}";
   }
 
   os << "],\"red_captured\":[";
@@ -256,9 +250,7 @@ int main() {
           return;
         }
         std::ostringstream os;
-        os << "{"
-           << "\"type\":\"event\","
-           << "\"event\":\"game_over\","
+        os << "{" << "\"type\":\"event\"," << "\"event\":\"game_over\","
            << "\"room_id\":\"" << EscapeJson(ev.room_id) << "\","
            << "\"match_id\":\"" << EscapeJson(ev.match_id) << "\","
            << "\"red_uid\":" << ev.red_uid << ","
@@ -317,13 +309,18 @@ int main() {
       black.side = xiangqi::Side::kBlack;
 
       xiangqi::RoomConfig cfg{};
-      if (req.GetInt("step_timeout_ms", 0) > 0) {
-        cfg.step_timeout_ms =
-            static_cast<uint64_t>(req.GetInt("step_timeout_ms"));
-      }
-      if (req.GetInt("total_timeout_ms", 0) > 0) {
-        cfg.total_timeout_ms =
-            static_cast<uint64_t>(req.GetInt("total_timeout_ms"));
+      if (req.GetBool("unlimited_time", false)) {
+        cfg.step_timeout_ms = 0;
+        cfg.total_timeout_ms = 0;
+      } else {
+        if (req.GetInt("step_timeout_ms", 0) > 0) {
+          cfg.step_timeout_ms =
+              static_cast<uint64_t>(req.GetInt("step_timeout_ms"));
+        }
+        if (req.GetInt("total_timeout_ms", 0) > 0) {
+          cfg.total_timeout_ms =
+              static_cast<uint64_t>(req.GetInt("total_timeout_ms"));
+        }
       }
       if (req.GetInt("disconnect_timeout_ms", 0) > 0) {
         cfg.disconnect_timeout_ms =

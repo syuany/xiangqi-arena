@@ -30,6 +30,7 @@ message RoomSnapshotNotify {
   PlayerClock red_clock = 10;
   PlayerClock black_clock = 11;
   int32 move_count = 12;
+  string match_id = 13;
 }
 
 message MoveReq {

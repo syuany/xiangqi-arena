@@ -15,6 +15,7 @@ import (
 
 	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/match"
+	"xiangqi-arena/internal/replay"
 	"xiangqi-arena/internal/rpc"
 	"xiangqi-arena/internal/shop"
 
@@ -161,13 +162,19 @@ func (m *mockBattleBackend) RemoveRoom(context.Context, string) error { return n
 func (m *mockBattleBackend) CreateRoom(_ context.Context, p rpc.CreateRoomParams) (*rpc.RoomSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	totalMs := int64(600000)
+	stepMs := int64(30000)
+	if p.UnlimitedTime {
+		totalMs = 0
+		stepMs = 0
+	}
 	state := rpc.RoomStateWaiting
 	var blackPlayer rpc.PlayerView
 	if p.BlackUID != 0 {
 		state = rpc.RoomStatePlaying
 		blackPlayer = rpc.PlayerView{
 			UID: p.BlackUID, Nickname: p.BlackNickname, Online: true,
-			TotalLeftMs: 600000, StepLeftMs: 30000,
+			TotalLeftMs: totalMs, StepLeftMs: stepMs,
 		}
 	}
 	snap := &rpc.RoomSnapshot{
@@ -179,7 +186,7 @@ func (m *mockBattleBackend) CreateRoom(_ context.Context, p rpc.CreateRoomParams
 		CurrentTurn: rpc.SideRed,
 		RedPlayer: rpc.PlayerView{
 			UID: p.RedUID, Nickname: p.RedNickname, Online: true,
-			TotalLeftMs: 600000, StepLeftMs: 30000,
+			TotalLeftMs: totalMs, StepLeftMs: stepMs,
 		},
 		BlackPlayer: blackPlayer,
 		Pieces: []rpc.VisiblePiece{
@@ -1109,6 +1116,14 @@ func TestGatewayPvEWithMockAIBackend(t *testing.T) {
 		if snapEnv.Cmd != CmdRoomSnapshotNotify {
 			t.Fatalf("expected RoomSnapshotNotify, got cmd=%d", snapEnv.Cmd)
 		}
+		var initSnap rpc.RoomSnapshot
+		_ = json.Unmarshal(snapEnv.Payload, &initSnap)
+		if initSnap.RedPlayer.StepLeftMs != 0 || initSnap.RedPlayer.TotalLeftMs != 0 ||
+			initSnap.BlackPlayer.StepLeftMs != 0 || initSnap.BlackPlayer.TotalLeftMs != 0 {
+			t.Fatalf("expected PvE unlimited time clocks (0/0), got red=(%d/%d) black=(%d/%d)",
+				initSnap.RedPlayer.StepLeftMs, initSnap.RedPlayer.TotalLeftMs,
+				initSnap.BlackPlayer.StepLeftMs, initSnap.BlackPlayer.TotalLeftMs)
+		}
 
 		// 真人走一步，AI 后端应收到对应难度的 ComputeAIMove 调用并自动应答
 		humanMove := wsSendAndRead(t, conn, CmdMoveReq, seq+1, MoveReq{
@@ -1186,7 +1201,15 @@ func TestGatewayPvEWithRealCppBridgeAI(t *testing.T) {
 		foundEnv := wsReadEnv(t, conn)
 		var mf MatchFoundNotify
 		_ = json.Unmarshal(foundEnv.Payload, &mf)
-		_ = wsReadEnv(t, conn) // initial snapshot
+		initSnapEnv := wsReadEnv(t, conn) // initial snapshot
+		var initSnap rpc.RoomSnapshot
+		_ = json.Unmarshal(initSnapEnv.Payload, &initSnap)
+		if initSnap.RedPlayer.StepLeftMs != 0 || initSnap.RedPlayer.TotalLeftMs != 0 ||
+			initSnap.BlackPlayer.StepLeftMs != 0 || initSnap.BlackPlayer.TotalLeftMs != 0 {
+			t.Fatalf("real C++ bridge PvE room clocks should be 0/0 (unlimited), got red=(%d/%d) black=(%d/%d)",
+				initSnap.RedPlayer.StepLeftMs, initSnap.RedPlayer.TotalLeftMs,
+				initSnap.BlackPlayer.StepLeftMs, initSnap.BlackPlayer.TotalLeftMs)
+		}
 
 		humanMove := wsSendAndRead(t, conn, CmdMoveReq, seq+1, MoveReq{
 			RoomID: mf.RoomID,
@@ -1211,5 +1234,120 @@ func TestGatewayPvEWithRealCppBridgeAI(t *testing.T) {
 		if overEnv.Cmd != CmdGameOverNotify {
 			t.Fatalf("expected GameOverNotify after PvE resign, got %+v", overEnv)
 		}
+	}
+}
+
+func TestGatewayReplayRecordingAndHTTPAPI(t *testing.T) {
+	replayDir := t.TempDir()
+	rec, err := replay.NewRecorder(replayDir)
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	aiMock := &mockAIBackend{}
+	backend := newMockBattleBackend()
+	defer backend.Close()
+
+	hub := NewHub()
+	router := NewRouter()
+	gw := NewServer(hub, router, backend,
+		WithAIBackend(aiMock),
+		WithReplayRecorder(rec),
+		WithBotThinkDelay(10*time.Millisecond, 15*time.Millisecond),
+	)
+	defer gw.Shutdown()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", gw.ServeWS)
+	mux.HandleFunc("/api/replays", gw.ServeReplays)
+	mux.HandleFunc("/api/replays/", gw.ServeReplays)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "复盘棋手"})
+	_ = wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyMedium,
+	})
+	foundEnv := wsReadEnv(t, conn)
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(foundEnv.Payload, &mf)
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	// Human plays a3a4, AI responds automatically, then human resigns.
+	_ = wsSendAndRead(t, conn, CmdMoveReq, 3, MoveReq{
+		RoomID: mf.RoomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	_ = wsReadEnv(t, conn) // AI move broadcast
+	_ = wsSendAndRead(t, conn, CmdResignReq, 4, ResignReq{RoomID: mf.RoomID})
+
+	// 1. GET /api/replays lists the recorded match.
+	listResp, err := http.Get(ts.URL + "/api/replays?limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/replays: %v", err)
+	}
+	defer listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/replays status = %d, want 200", listResp.StatusCode)
+	}
+	var listBody struct {
+		Replays []replay.GameSummary `json:"replays"`
+	}
+	if err := json.NewDecoder(listResp.Body).Decode(&listBody); err != nil {
+		t.Fatalf("decode replays list: %v", err)
+	}
+	if len(listBody.Replays) != 1 || listBody.Replays[0].MatchID != mf.MatchID || listBody.Replays[0].MoveCount != 2 {
+		t.Fatalf("unexpected replay summaries: %+v", listBody.Replays)
+	}
+
+	// 2. GET /api/replays/{match_id}?download=1 returns full JSON with attachment header.
+	detailResp, err := http.Get(ts.URL + "/api/replays/" + mf.MatchID + "?download=1")
+	if err != nil {
+		t.Fatalf("GET /api/replays/%s: %v", mf.MatchID, err)
+	}
+	defer detailResp.Body.Close()
+	if detailResp.StatusCode != http.StatusOK {
+		t.Fatalf("detail status = %d, want 200", detailResp.StatusCode)
+	}
+	cd := detailResp.Header.Get("Content-Disposition")
+	if !strings.Contains(cd, "attachment") || !strings.Contains(cd, mf.MatchID) {
+		t.Fatalf("unexpected Content-Disposition: %q", cd)
+	}
+	var record replay.GameRecord
+	if err := json.NewDecoder(detailResp.Body).Decode(&record); err != nil {
+		t.Fatalf("decode replay detail: %v", err)
+	}
+	if !record.IsPvE || !record.UnlimitedTime || len(record.Moves) != 2 || record.Moves[0].UCI != "a3a4" {
+		t.Fatalf("unexpected replay record: %+v", record)
+	}
+	if record.Winner != "black" || record.EndReason != "resign" {
+		t.Fatalf("unexpected replay outcome: winner=%q reason=%q", record.Winner, record.EndReason)
+	}
+
+	// 3. Invalid match_id returns 400; missing match_id returns 404.
+	badResp, err := http.Get(ts.URL + "/api/replays/bad..id")
+	if err != nil {
+		t.Fatalf("GET bad id: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Errorf("bad match_id status = %d, want 400", badResp.StatusCode)
+	}
+	missResp, err := http.Get(ts.URL + "/api/replays/M-DOES-NOT-EXIST")
+	if err != nil {
+		t.Fatalf("GET missing id: %v", err)
+	}
+	_ = missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Errorf("missing match_id status = %d, want 404", missResp.StatusCode)
 	}
 }

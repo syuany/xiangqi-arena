@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 
 	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/match"
+	"xiangqi-arena/internal/replay"
 	"xiangqi-arena/internal/rpc"
 	"xiangqi-arena/internal/shop"
 )
@@ -139,12 +141,19 @@ func (s *wsSession) writePump() {
 }
 
 type roomBinding struct {
-	matchID    string
-	redUID     int64
-	blackUID   int64
-	redELO     int32
-	blackELO   int32
-	blackIsBot bool
+	matchID       string
+	mode          rpc.GameMode
+	redUID        int64
+	blackUID      int64
+	redELO        int32
+	blackELO      int32
+	blackIsBot    bool
+	isPvE         bool
+	aiDifficulty  rpc.AIDifficulty
+	unlimitedTime bool
+	lastFEN       string
+	lastMoveAtMs  int64
+	replayStarted bool
 }
 
 // ServerOption 用于自定义 Gateway Server 的鉴权、匹配、聊天、排行榜与 Bot 参数。
@@ -252,6 +261,15 @@ func WithAITimeBudgetMs(ms int32) ServerOption {
 	}
 }
 
+// WithReplayRecorder 注入后台结构化对局记录器（支持落盘与 REST 复盘导出）。
+func WithReplayRecorder(rec *replay.Recorder) ServerOption {
+	return func(s *Server) {
+		if rec != nil {
+			s.replays = rec
+		}
+	}
+}
+
 // Server 承载 WebSocket 接入、Hub 会话管理、Router 指令分发、匹配撮合、聊天、排行榜、商城换肤与 C++ 引擎对接。
 type Server struct {
 	hub      *Hub
@@ -266,6 +284,7 @@ type Server struct {
 	chat        *lobby.ChatService
 	leaderboard lobby.LeaderboardStore
 	shop        *shop.Service
+	replays     *replay.Recorder
 
 	readTimeout      time.Duration
 	botThinkMin      time.Duration
@@ -323,6 +342,11 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
+		}
+	}
+	if s.replays == nil {
+		if rec, err := replay.NewRecorder(""); err == nil {
+			s.replays = rec
 		}
 	}
 	// 当 BattleBackend 本身同时实现 AIBackend（如 SubprocessBattleClient）时自动复用。
@@ -652,13 +676,16 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 	botNick, botELO := aiOpponentProfile(diff)
 
 	snap, err := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
-		RoomID:        roomID,
-		MatchID:       matchID,
-		Mode:          mode,
-		RedUID:        user.UID,
-		RedNickname:   user.Nickname,
-		BlackUID:      botUID,
-		BlackNickname: botNick,
+		RoomID:         roomID,
+		MatchID:        matchID,
+		Mode:           mode,
+		RedUID:         user.UID,
+		RedNickname:    user.Nickname,
+		BlackUID:       botUID,
+		BlackNickname:  botNick,
+		StepTimeoutMs:  0,
+		TotalTimeoutMs: 0,
+		UnlimitedTime:  true,
 	})
 	if err != nil {
 		s.releaseRoomReservation(roomID)
@@ -667,13 +694,18 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 	}
 
 	s.bindRoom(roomID, &roomBinding{
-		matchID:    matchID,
-		redUID:     user.UID,
-		blackUID:   botUID,
-		redELO:     user.ELO,
-		blackELO:   botELO,
-		blackIsBot: true,
+		matchID:       matchID,
+		mode:          mode,
+		redUID:        user.UID,
+		blackUID:      botUID,
+		redELO:        user.ELO,
+		blackELO:      botELO,
+		blackIsBot:    true,
+		isPvE:         true,
+		aiDifficulty:  diff,
+		unlimitedTime: true,
 	})
+	s.startReplayForRoom(roomID, snap)
 	s.attachSnapshotSkins(ctx, snap)
 
 	if frame, mErr := MarshalEnvelope(CmdMatchStartResp, seq, ErrOK, "", MatchStartResp{
@@ -783,13 +815,17 @@ func (s *Server) onMatchFound(res match.Result) {
 	}
 
 	s.bindRoom(res.RoomID, &roomBinding{
-		matchID:    res.MatchID,
-		redUID:     res.RedUID,
-		blackUID:   res.BlackUID,
-		redELO:     res.RedELO,
-		blackELO:   res.BlackELO,
-		blackIsBot: res.BlackIsBot,
+		matchID:      res.MatchID,
+		mode:         rpc.GameMode(res.Mode),
+		redUID:       res.RedUID,
+		blackUID:     res.BlackUID,
+		redELO:       res.RedELO,
+		blackELO:     res.BlackELO,
+		blackIsBot:   res.BlackIsBot,
+		isPvE:        res.BlackIsBot,
+		aiDifficulty: rpc.AIDifficultyMedium,
 	})
+	s.startReplayForRoom(res.RoomID, snap)
 
 	redNotify := MatchFoundNotify{
 		RoomID:   res.RoomID,
@@ -996,6 +1032,7 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 	redUser := s.users.EnsureUser(sess.UID(), sess.Nickname())
 	s.bindRoom(roomID, &roomBinding{
 		matchID:  snap.MatchID,
+		mode:     mode,
 		redUID:   snap.RedPlayer.UID,
 		blackUID: snap.BlackPlayer.UID,
 		redELO:   redUser.ELO,
@@ -1047,6 +1084,9 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 
 	s.matchPool.Cancel(sess.UID())
 	s.updateRoomPlayers(roomID, snap.MatchID, snap.RedPlayer.UID, snap.BlackPlayer.UID)
+	if snap.State == rpc.RoomStatePlaying {
+		s.startReplayForRoom(roomID, snap)
+	}
 	s.attachSnapshotSkins(ctx, snap)
 	s.broadcastRoomSnapshot(roomID, seq, snap)
 	return nil
@@ -1117,6 +1157,7 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		s.updateRoomPlayers(roomID, outcome.Snapshot.MatchID, outcome.Snapshot.RedPlayer.UID, outcome.Snapshot.BlackPlayer.UID)
 		s.attachSnapshotSkins(ctx, outcome.Snapshot)
 	}
+	s.recordReplayMove(roomID, sess.UID(), s.sideOfPlayer(roomID, sess.UID(), outcome.Snapshot), move, outcome)
 	bc := MoveBroadcast{
 		RoomID:        roomID,
 		ActorUID:      sess.UID(),
@@ -1344,6 +1385,7 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		}
 	}
 
+	s.finishReplayForRoom(info, redDelta, blackDelta)
 	s.stopBotForRoom(info.RoomID)
 	s.unbindRoom(info.RoomID)
 }
@@ -1682,4 +1724,234 @@ func mapShopError(err error) int32 {
 	default:
 		return ErrInternal
 	}
+}
+
+// ServeReplays handles REST API requests for listing and downloading structured
+// AI-friendly game records:
+//   - GET /api/replays?limit=N
+//   - GET /api/replays/{match_id}?download=1
+func (s *Server) ServeReplays(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.replays == nil {
+		http.Error(w, "replay recorder unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+
+	path := strings.TrimPrefix(r.URL.Path, "/api/replays")
+	path = strings.TrimPrefix(path, "/")
+	if path == "" {
+		limit := 50
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				if n > 200 {
+					n = 200
+				}
+				limit = n
+			}
+		}
+		summaries := s.replays.List(limit)
+		if summaries == nil {
+			summaries = []replay.GameSummary{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"replays": summaries,
+		})
+		return
+	}
+
+	matchID := path
+	if err := replay.ValidateMatchID(matchID); err != nil {
+		http.Error(w, "invalid match_id", http.StatusBadRequest)
+		return
+	}
+	rec, ok := s.replays.Get(matchID)
+	if !ok || rec == nil {
+		http.Error(w, "replay not found", http.StatusNotFound)
+		return
+	}
+	if r.URL.Query().Get("download") == "1" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="xiangqi-%s.json"`, matchID))
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(rec)
+}
+
+func (s *Server) aiEngineLabel() string {
+	if s.ai == nil {
+		return "builtin-fallback"
+	}
+	target := strings.ToLower(s.ai.Target())
+	switch {
+	case strings.HasPrefix(target, "pikafish://"):
+		return "pikafish-jieqi"
+	case strings.HasPrefix(target, "bridge://"):
+		return "cpp-bridge-ai"
+	case strings.HasPrefix(target, "mock://"):
+		return "mock-ai"
+	default:
+		return "cpp-grpc-ai"
+	}
+}
+
+func (s *Server) sideOfPlayer(roomID string, uid int64, snap *rpc.RoomSnapshot) rpc.Side {
+	if snap != nil {
+		if snap.RedPlayer.UID == uid {
+			return rpc.SideRed
+		}
+		if snap.BlackPlayer.UID == uid {
+			return rpc.SideBlack
+		}
+	}
+	redUID, blackUID := s.playersOfRoom(roomID)
+	if uid == redUID {
+		return rpc.SideRed
+	}
+	if uid == blackUID {
+		return rpc.SideBlack
+	}
+	return rpc.SideNone
+}
+
+func (s *Server) startReplayForRoom(roomID string, snap *rpc.RoomSnapshot) {
+	if s.replays == nil || snap == nil {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	initialFEN := rpc.RoomSnapshotToPikafishFEN(snap, snap.CurrentTurn)
+
+	var params replay.StartGameParams
+	s.roomMu.Lock()
+	b, ok := s.rooms[roomID]
+	if !ok || b == nil {
+		s.roomMu.Unlock()
+		return
+	}
+	if b.replayStarted {
+		s.roomMu.Unlock()
+		return
+	}
+	matchID := b.matchID
+	if matchID == "" {
+		matchID = snap.MatchID
+		b.matchID = matchID
+	}
+	if matchID == "" {
+		s.roomMu.Unlock()
+		return
+	}
+	b.replayStarted = true
+	b.lastFEN = initialFEN
+	b.lastMoveAtMs = nowMs
+
+	mode := b.mode
+	if mode == 0 {
+		mode = snap.Mode
+	}
+	aiEngine := ""
+	if b.isPvE || b.blackIsBot {
+		aiEngine = s.aiEngineLabel()
+	}
+	params = replay.StartGameParams{
+		MatchID:       matchID,
+		RoomID:        roomID,
+		Mode:          mode,
+		IsPvE:         b.isPvE,
+		AIEngine:      aiEngine,
+		AIDifficulty:  b.aiDifficulty,
+		UnlimitedTime: b.unlimitedTime,
+		RedPlayer: replay.PlayerInfo{
+			UID:      snap.RedPlayer.UID,
+			Nickname: snap.RedPlayer.Nickname,
+			ELO:      b.redELO,
+		},
+		BlackPlayer: replay.PlayerInfo{
+			UID:      snap.BlackPlayer.UID,
+			Nickname: snap.BlackPlayer.Nickname,
+			ELO:      b.blackELO,
+			IsBot:    b.blackIsBot,
+		},
+		InitialFEN:  initialFEN,
+		StartedAtMs: nowMs,
+	}
+	s.roomMu.Unlock()
+
+	if err := s.replays.StartGame(params); err != nil {
+		log.Printf("[gateway] replay StartGame(%s) failed: %v", params.MatchID, err)
+	}
+}
+
+func (s *Server) recordReplayMove(roomID string, actorUID int64, side rpc.Side, move rpc.Move, outcome *rpc.MoveOutcome) {
+	if s.replays == nil || outcome == nil {
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	fenAfter := ""
+	if outcome.Snapshot != nil {
+		fenAfter = rpc.RoomSnapshotToPikafishFEN(outcome.Snapshot, outcome.Snapshot.CurrentTurn)
+	}
+
+	var (
+		matchID   string
+		fenBefore string
+		elapsedMs int64
+	)
+	s.roomMu.Lock()
+	if b, ok := s.rooms[roomID]; ok && b != nil {
+		matchID = b.matchID
+		if matchID == "" && outcome.Snapshot != nil {
+			matchID = outcome.Snapshot.MatchID
+			b.matchID = matchID
+		}
+		fenBefore = b.lastFEN
+		if b.lastMoveAtMs > 0 {
+			elapsedMs = nowMs - b.lastMoveAtMs
+			if elapsedMs < 0 {
+				elapsedMs = 0
+			}
+		}
+		if fenAfter != "" {
+			b.lastFEN = fenAfter
+		}
+		b.lastMoveAtMs = nowMs
+	}
+	s.roomMu.Unlock()
+
+	if matchID == "" {
+		return
+	}
+	if err := s.replays.RecordMove(matchID, replay.MoveParams{
+		Side:          side,
+		ActorUID:      actorUID,
+		Move:          move,
+		FENBefore:     fenBefore,
+		FENAfter:      fenAfter,
+		Revealed:      outcome.Revealed,
+		RevealedPiece: outcome.RevealedPiece,
+		Captured:      outcome.Captured,
+		CapturedPiece: outcome.CapturedPiece,
+		IsCheck:       outcome.IsCheck,
+		ElapsedMs:     elapsedMs,
+		TimestampMs:   nowMs,
+	}); err != nil {
+		log.Printf("[gateway] replay RecordMove(%s) failed: %v", matchID, err)
+	}
+}
+
+func (s *Server) finishReplayForRoom(info rpc.GameOverInfo, redDelta, blackDelta int32) {
+	if s.replays == nil || info.MatchID == "" {
+		return
+	}
+	_ = s.replays.FinishGame(info.MatchID, replay.FinishGameParams{
+		Winner:        info.Winner,
+		EndReason:     info.Reason,
+		RedELODelta:   redDelta,
+		BlackELODelta: blackDelta,
+		FinishedAtMs:  time.Now().UnixMilli(),
+	})
 }

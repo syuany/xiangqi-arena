@@ -40,6 +40,7 @@ message CreateRoomReq {
   int32 step_timeout_sec = 6;  // 如 30s
   int32 total_timeout_sec = 7; // 如 600s
   int32 ai_difficulty = 8;     // 若一方为 bot，指定 AI 难度
+  bool unlimited_time = 9;     // true 表示人机/练习无限时模式（不挂步时/局时定时器）
 }
 
 message CreateRoomResp {

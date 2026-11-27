@@ -143,6 +143,7 @@ func (c *GRPCBattleClient) CreateRoom(ctx context.Context, p CreateRoomParams) (
 		},
 		StepTimeoutSec:  int32(p.StepTimeoutMs / 1000),
 		TotalTimeoutSec: int32(p.TotalTimeoutMs / 1000),
+		UnlimitedTime:   p.UnlimitedTime,
 	})
 	if err != nil {
 		return nil, err
@@ -300,6 +301,7 @@ func fromProtoSnapshot(s *clientpb.RoomSnapshotNotify) *RoomSnapshot {
 	}
 	out := &RoomSnapshot{
 		RoomID:      s.GetRoomId(),
+		MatchID:     s.GetMatchId(),
 		State:       RoomStatePlaying,
 		Mode:        GameMode(s.GetMode()),
 		SeqVersion:  s.GetSeqVersion(),

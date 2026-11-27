@@ -164,6 +164,7 @@ type CreateRoomParams struct {
 	StepTimeoutMs       int64
 	TotalTimeoutMs      int64
 	DisconnectTimeoutMs int64
+	UnlimitedTime       bool
 }
 
 // BattleBackend 抽象 Go Gateway 调用 C++ 权威战斗引擎的后端通道：
@@ -426,11 +427,15 @@ func (c *SubprocessBattleClient) CreateRoom(ctx context.Context, p CreateRoomPar
 		"black_uid":      p.BlackUID,
 		"black_nickname": p.BlackNickname,
 	}
-	if p.StepTimeoutMs > 0 {
-		req["step_timeout_ms"] = p.StepTimeoutMs
-	}
-	if p.TotalTimeoutMs > 0 {
-		req["total_timeout_ms"] = p.TotalTimeoutMs
+	if p.UnlimitedTime {
+		req["unlimited_time"] = true
+	} else {
+		if p.StepTimeoutMs > 0 {
+			req["step_timeout_ms"] = p.StepTimeoutMs
+		}
+		if p.TotalTimeoutMs > 0 {
+			req["total_timeout_ms"] = p.TotalTimeoutMs
+		}
 	}
 	if p.DisconnectTimeoutMs > 0 {
 		req["disconnect_timeout_ms"] = p.DisconnectTimeoutMs

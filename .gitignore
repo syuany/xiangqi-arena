@@ -40,3 +40,7 @@ npm-debug.log*
 perf.data*
 flamegraph*.svg
 *.log
+
+ref/
+third_party/
+.tmp-mist/

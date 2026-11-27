@@ -12,7 +12,10 @@ type Config struct {
 	BattleBackend   string // "bridge" (默认本地 C++ battle_bridge) 或 "grpc" (Linux 生产 gRPC)
 	BattleBridgeBin string // battle_bridge 可执行文件路径，留空则自动探测
 	BattleGRPC      string
+	AIBackend       string // "pikafish" (默认 Pikafish jieqi_old) / "grpc" / "bridge"
+	PikafishBin     string // PikaJieQi 可执行文件路径，留空则自动探测
 	AIGRPC          string
+	ReplayDir       string // 可选：后台结构化对局记录落盘目录（每局 <match_id>.json）
 	MySQLDSN        string
 	RedisAddr       string
 	MetricsAddr     string
@@ -31,7 +34,10 @@ func LoadFromEnv() Config {
 		BattleBackend:   getEnv("BATTLE_BACKEND", "bridge"),
 		BattleBridgeBin: getEnv("BATTLE_BRIDGE_BIN", ""),
 		BattleGRPC:      getEnv("BATTLE_GRPC_ADDR", "127.0.0.1:50051"),
+		AIBackend:       getEnv("AI_BACKEND", "pikafish"),
+		PikafishBin:     getEnv("PIKAFISH_BIN", ""),
 		AIGRPC:          getEnv("AI_GRPC_ADDR", "127.0.0.1:50052"),
+		ReplayDir:       getEnv("REPLAY_DIR", ""),
 		MySQLDSN:        getEnv("MYSQL_DSN", "xiangqi:xiangqi_dev@tcp(127.0.0.1:3306)/xiangqi_arena?parseTime=true"),
 		RedisAddr:       getEnv("REDIS_ADDR", "127.0.0.1:6379"),
 		MetricsAddr:     getEnv("METRICS_ADDR", ":9100"),
