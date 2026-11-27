@@ -1,17 +1,14 @@
-#include "xiangqi/battle/room.hpp"
+#include "xiangqi/battle/room.h"
 
 #include <algorithm>
+#include <cassert>
 #include <utility>
 
 namespace xiangqi {
 
-Room::Room(std::string room_id,
-           std::string match_id,
-           std::unique_ptr<IGameLogic> logic,
-           ITimerScheduler& scheduler,
-           RoomPlayer red,
-           RoomPlayer black,
-           RoomConfig config,
+Room::Room(std::string room_id, std::string match_id,
+           std::unique_ptr<GameLogic> logic, TimerScheduler* scheduler,
+           RoomPlayer red, RoomPlayer black, RoomConfig config,
            RoomEventCallback event_cb)
     : room_id_(std::move(room_id)),
       match_id_(std::move(match_id)),
@@ -22,6 +19,7 @@ Room::Room(std::string room_id,
       red_(std::move(red)),
       black_(std::move(black)),
       state_(RoomState::kWaiting) {
+  assert(scheduler_ != nullptr);
   red_.side = Side::kRed;
   black_.side = Side::kBlack;
   red_.total_left_ms = static_cast<int64_t>(config_.total_timeout_ms);
@@ -34,9 +32,7 @@ Room::Room(std::string room_id,
   black_.disconnect_timer_gen = 0;
 }
 
-Room::~Room() {
-  CancelAllTimers();
-}
+Room::~Room() { CancelAllTimers(); }
 
 void Room::StartIfReady() {
   RoomEvent started_event{};
@@ -51,8 +47,8 @@ void Room::StartIfReady() {
     state_ = RoomState::kPlaying;
     turn_started_at_ = Clock::now();
     ArmStepTimerLocked();
-    if (!red_.online) ArmDisconnectTimerLocked(red_);
-    if (!black_.online) ArmDisconnectTimerLocked(black_);
+    if (!red_.online) ArmDisconnectTimerLocked(&red_);
+    if (!black_.online) ArmDisconnectTimerLocked(&black_);
 
     if (event_cb_) {
       cb_copy = event_cb_;
@@ -119,8 +115,8 @@ bool Room::JoinPlayer(const RoomPlayer& player, std::string* reason) {
       state_ = RoomState::kPlaying;
       turn_started_at_ = Clock::now();
       ArmStepTimerLocked();
-      if (!red_.online) ArmDisconnectTimerLocked(red_);
-      if (!black_.online) ArmDisconnectTimerLocked(black_);
+      if (!red_.online) ArmDisconnectTimerLocked(&red_);
+      if (!black_.online) ArmDisconnectTimerLocked(&black_);
 
       if (event_cb_) {
         cb_copy = event_cb_;
@@ -298,9 +294,9 @@ bool Room::UpdatePresence(int64_t uid, bool online) {
   }
 
   if (!online) {
-    ArmDisconnectTimerLocked(*player);
+    ArmDisconnectTimerLocked(player);
   } else {
-    CancelDisconnectTimerLocked(*player);
+    CancelDisconnectTimerLocked(player);
   }
   return true;
 }
@@ -324,8 +320,9 @@ RoomSnapshotView Room::FullSnapshotFor(int64_t viewer_uid) const {
 
   if (state_ == RoomState::kPlaying) {
     const int64_t elapsed = ElapsedTurnMsLocked();
-    RoomPlayer& active =
-        (view.board.current_turn == Side::kRed) ? view.red_player : view.black_player;
+    RoomPlayer& active = (view.board.current_turn == Side::kRed)
+                             ? view.red_player
+                             : view.black_player;
     active.total_left_ms = std::max<int64_t>(0, active.total_left_ms - elapsed);
     active.step_left_ms = std::max<int64_t>(0, active.step_left_ms - elapsed);
   }
@@ -366,34 +363,39 @@ int64_t Room::ElapsedTurnMsLocked() const {
 
 void Room::ArmStepTimerLocked() {
   const RoomPlayer& active = PlayerBySideLocked(logic_->CurrentTurn());
-  const uint64_t total_ms =
-      active.total_left_ms > 0 ? static_cast<uint64_t>(active.total_left_ms) : 1;
+  const uint64_t total_ms = active.total_left_ms > 0
+                                ? static_cast<uint64_t>(active.total_left_ms)
+                                : 1;
   const bool is_total = total_ms < config_.step_timeout_ms;
   const uint64_t delay_ms = is_total ? total_ms : config_.step_timeout_ms;
 
   const uint64_t gen = ++step_timer_gen_;
   std::weak_ptr<Room> weak_self = weak_from_this();
-  step_timer_id_ = scheduler_.ScheduleAfterMs(delay_ms, [weak_self, gen, is_total]() {
-    if (auto self = weak_self.lock()) {
-      self->OnStepTimeout(gen, is_total);
-    }
-  });
+  step_timer_id_ =
+      scheduler_->ScheduleAfterMs(delay_ms, [weak_self, gen, is_total]() {
+        if (auto self = weak_self.lock()) {
+          self->OnStepTimeout(gen, is_total);
+        }
+      });
 }
 
 void Room::CancelStepTimerLocked() {
   if (step_timer_id_ != 0) {
-    scheduler_.Cancel(step_timer_id_);
+    scheduler_->Cancel(step_timer_id_);
     step_timer_id_ = 0;
   }
   ++step_timer_gen_;
 }
 
-void Room::ArmDisconnectTimerLocked(RoomPlayer& player) {
-  if (player.uid == 0 || player.disconnect_timer_id != 0) return;
-  const int64_t uid = player.uid;
-  const uint64_t gen = ++player.disconnect_timer_gen;
+void Room::ArmDisconnectTimerLocked(RoomPlayer* player) {
+  if (player == nullptr || player->uid == 0 ||
+      player->disconnect_timer_id != 0) {
+    return;
+  }
+  const int64_t uid = player->uid;
+  const uint64_t gen = ++player->disconnect_timer_gen;
   std::weak_ptr<Room> weak_self = weak_from_this();
-  player.disconnect_timer_id = scheduler_.ScheduleAfterMs(
+  player->disconnect_timer_id = scheduler_->ScheduleAfterMs(
       config_.disconnect_timeout_ms, [weak_self, uid, gen]() {
         if (auto self = weak_self.lock()) {
           self->OnDisconnectTimeout(uid, gen);
@@ -401,18 +403,19 @@ void Room::ArmDisconnectTimerLocked(RoomPlayer& player) {
       });
 }
 
-void Room::CancelDisconnectTimerLocked(RoomPlayer& player) {
-  if (player.disconnect_timer_id != 0) {
-    scheduler_.Cancel(player.disconnect_timer_id);
-    player.disconnect_timer_id = 0;
+void Room::CancelDisconnectTimerLocked(RoomPlayer* player) {
+  if (player == nullptr) return;
+  if (player->disconnect_timer_id != 0) {
+    scheduler_->Cancel(player->disconnect_timer_id);
+    player->disconnect_timer_id = 0;
   }
-  ++player.disconnect_timer_gen;
+  ++player->disconnect_timer_gen;
 }
 
 void Room::CancelAllTimersLocked() {
   CancelStepTimerLocked();
-  CancelDisconnectTimerLocked(red_);
-  CancelDisconnectTimerLocked(black_);
+  CancelDisconnectTimerLocked(&red_);
+  CancelDisconnectTimerLocked(&black_);
 }
 
 void Room::OnStepTimeout(uint64_t expected_gen, bool is_total_timeout) {
@@ -435,8 +438,8 @@ void Room::OnStepTimeout(uint64_t expected_gen, bool is_total_timeout) {
 
     state_ = RoomState::kFinished;
     winner_ = OpponentOf(loser);
-    game_over_reason_ =
-        is_total_timeout ? GameOverReason::kTotalTimeout : GameOverReason::kStepTimeout;
+    game_over_reason_ = is_total_timeout ? GameOverReason::kTotalTimeout
+                                         : GameOverReason::kStepTimeout;
     step_timer_id_ = 0;
     CancelAllTimersLocked();
 
@@ -472,7 +475,8 @@ void Room::OnDisconnectTimeout(int64_t uid, uint64_t expected_gen) {
     }
 
     RoomPlayer* player = PlayerByUidLocked(uid);
-    if (!player || player->online || player->disconnect_timer_gen != expected_gen) {
+    if (!player || player->online ||
+        player->disconnect_timer_gen != expected_gen) {
       return;
     }
 
@@ -502,4 +506,4 @@ void Room::OnDisconnectTimeout(int64_t uid, uint64_t expected_gen) {
   }
 }
 
-} // namespace xiangqi
+}  // namespace xiangqi

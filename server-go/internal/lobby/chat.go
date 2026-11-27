@@ -17,10 +17,12 @@ type ChatService struct {
 	// TODO: 注入 *redis.Client
 }
 
+// NewChatService 创建聊天室服务实例。
 func NewChatService() *ChatService {
 	return &ChatService{}
 }
 
+// Publish 校验并向对应频道广播聊天消息。
 func (s *ChatService) Publish(ctx context.Context, msg ChatMessage) error {
 	// TODO:
 	// 1. 校验发言频率限流与长度；

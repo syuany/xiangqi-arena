@@ -1,3 +1,5 @@
+#include "xiangqi/battle/room_manager.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -8,16 +10,14 @@
 #include <thread>
 #include <vector>
 
-#include "xiangqi/battle/room_manager.hpp"
-#include "xiangqi/common/std_timer_scheduler.hpp"
-#include "xiangqi/common/timer_scheduler.hpp"
+#include "xiangqi/common/std_timer_scheduler.h"
+#include "xiangqi/common/timer_scheduler.h"
 
 namespace {
 
 using xiangqi::GameMode;
 using xiangqi::GameOverInfo;
 using xiangqi::GameOverReason;
-using xiangqi::ITimerScheduler;
 using xiangqi::Move;
 using xiangqi::PieceType;
 using xiangqi::RoomConfig;
@@ -26,9 +26,10 @@ using xiangqi::RoomManager;
 using xiangqi::RoomPlayer;
 using xiangqi::RoomState;
 using xiangqi::Side;
+using xiangqi::TimerScheduler;
 
-// 确定性虚拟时钟调度器，供单元测试精确驱动 30s 读秒与 60s 断线判负
-class MockTimerScheduler final : public ITimerScheduler {
+// Deterministic virtual clock scheduler for unit-testing 30s/60s timeouts.
+class MockTimerScheduler final : public TimerScheduler {
  public:
   TimerId ScheduleAfterMs(uint64_t delay_ms, Callback cb) override {
     const TimerId id = next_id_++;
@@ -36,9 +37,7 @@ class MockTimerScheduler final : public ITimerScheduler {
     return id;
   }
 
-  bool Cancel(TimerId id) override {
-    return tasks_.erase(id) > 0;
-  }
+  bool Cancel(TimerId id) override { return tasks_.erase(id) > 0; }
 
   void AdvanceMs(uint64_t delta_ms) {
     now_ms_ += delta_ms;
@@ -75,12 +74,14 @@ class MockTimerScheduler final : public ITimerScheduler {
 void TestWaitingJoinAndTurnPlay() {
   MockTimerScheduler scheduler;
   std::vector<RoomEvent> events;
-  RoomManager mgr(scheduler, [&events](const RoomEvent& ev) { events.push_back(ev); });
+  RoomManager mgr(&scheduler,
+                  [&events](const RoomEvent& ev) { events.push_back(ev); });
 
   RoomPlayer red{.uid = 101, .nickname = "RedPlayer", .side = Side::kRed};
   RoomPlayer empty_black{.uid = 0, .nickname = "", .side = Side::kBlack};
 
-  auto room = mgr.CreateRoom("room-1", "match-1", GameMode::kJieqi, red, empty_black);
+  auto room =
+      mgr.CreateRoom("room-1", "match-1", GameMode::kJieqi, red, empty_black);
   assert(room != nullptr);
   assert(mgr.ActiveRoomCount() == 1);
   assert(room->State() == RoomState::kWaiting);
@@ -127,11 +128,13 @@ void TestWaitingJoinAndTurnPlay() {
 void TestResignFlow() {
   MockTimerScheduler scheduler;
   std::vector<RoomEvent> events;
-  RoomManager mgr(scheduler, [&events](const RoomEvent& ev) { events.push_back(ev); });
+  RoomManager mgr(&scheduler,
+                  [&events](const RoomEvent& ev) { events.push_back(ev); });
 
   RoomPlayer red{.uid = 201, .nickname = "A", .side = Side::kRed};
   RoomPlayer black{.uid = 202, .nickname = "B", .side = Side::kBlack};
-  auto room = mgr.CreateRoom("room-resign", "match-resign", GameMode::kJieqi, red, black);
+  auto room = mgr.CreateRoom("room-resign", "match-resign", GameMode::kJieqi,
+                             red, black);
   assert(room->State() == RoomState::kPlaying);
 
   GameOverInfo info{};
@@ -152,12 +155,16 @@ void TestResignFlow() {
 void TestStepTimeoutAndReset() {
   MockTimerScheduler scheduler;
   std::vector<RoomEvent> events;
-  RoomManager mgr(scheduler, [&events](const RoomEvent& ev) { events.push_back(ev); });
+  RoomManager mgr(&scheduler,
+                  [&events](const RoomEvent& ev) { events.push_back(ev); });
 
   RoomPlayer red{.uid = 301, .nickname = "Red", .side = Side::kRed};
   RoomPlayer black{.uid = 302, .nickname = "Black", .side = Side::kBlack};
-  RoomConfig cfg{.step_timeout_ms = 30'000, .total_timeout_ms = 600'000, .disconnect_timeout_ms = 60'000};
-  auto room = mgr.CreateRoom("room-step", "match-step", GameMode::kJieqi, red, black, cfg);
+  RoomConfig cfg{.step_timeout_ms = 30'000,
+                 .total_timeout_ms = 600'000,
+                 .disconnect_timeout_ms = 60'000};
+  auto room = mgr.CreateRoom("room-step", "match-step", GameMode::kJieqi, red,
+                             black, cfg);
 
   // 经过 20s 红方走子，步时重新计 30s
   scheduler.AdvanceMs(20'000);
@@ -182,13 +189,17 @@ void TestStepTimeoutAndReset() {
 void TestDisconnectTimeoutAndReconnectCancel() {
   MockTimerScheduler scheduler;
   std::vector<RoomEvent> events;
-  RoomManager mgr(scheduler, [&events](const RoomEvent& ev) { events.push_back(ev); });
+  RoomManager mgr(&scheduler,
+                  [&events](const RoomEvent& ev) { events.push_back(ev); });
 
   RoomPlayer red{.uid = 401, .nickname = "Red", .side = Side::kRed};
   RoomPlayer black{.uid = 402, .nickname = "Black", .side = Side::kBlack};
   // 设较长步时避免步时先触发（本测试总推进 30s + 40s + 60s = 130s）
-  RoomConfig cfg{.step_timeout_ms = 200'000, .total_timeout_ms = 600'000, .disconnect_timeout_ms = 60'000};
-  auto room = mgr.CreateRoom("room-dc", "match-dc", GameMode::kJieqi, red, black, cfg);
+  RoomConfig cfg{.step_timeout_ms = 200'000,
+                 .total_timeout_ms = 600'000,
+                 .disconnect_timeout_ms = 60'000};
+  auto room =
+      mgr.CreateRoom("room-dc", "match-dc", GameMode::kJieqi, red, black, cfg);
 
   // 黑方掉线 -> 30s 后重连 -> 取消掉线计时器
   assert(room->UpdatePresence(402, false));
@@ -212,7 +223,7 @@ void TestDisconnectTimeoutAndReconnectCancel() {
 
 void TestWeakPtrSafetyAfterRoomDestruction() {
   // 模拟一个不执行 Cancel 的调度器，专门验证房间销毁后残留定时器触发不会 UAF
-  class NonCancellingScheduler final : public ITimerScheduler {
+  class NonCancellingScheduler final : public TimerScheduler {
    public:
     TimerId ScheduleAfterMs(uint64_t, Callback cb) override {
       cbs.push_back(std::move(cb));
@@ -233,14 +244,15 @@ void TestWeakPtrSafetyAfterRoomDestruction() {
   NonCancellingScheduler scheduler;
   std::atomic<int> event_count{0};
   {
-    RoomManager mgr(scheduler, [&event_count](const RoomEvent& ev) {
+    RoomManager mgr(&scheduler, [&event_count](const RoomEvent& ev) {
       if (ev.type == RoomEvent::Type::kGameOver) {
         event_count.fetch_add(1);
       }
     });
     RoomPlayer red{.uid = 501, .nickname = "R", .side = Side::kRed};
     RoomPlayer black{.uid = 502, .nickname = "B", .side = Side::kBlack};
-    auto room = mgr.CreateRoom("room-uaf", "match-uaf", GameMode::kJieqi, red, black);
+    auto room =
+        mgr.CreateRoom("room-uaf", "match-uaf", GameMode::kJieqi, red, black);
     assert(room->UpdatePresence(501, false));
     mgr.RemoveRoom("room-uaf");
     room.reset();
@@ -253,12 +265,16 @@ void TestWeakPtrSafetyAfterRoomDestruction() {
 void TestOfflineDuringWaitingArmsDisconnectTimerOnJoin() {
   MockTimerScheduler scheduler;
   std::vector<RoomEvent> events;
-  RoomManager mgr(scheduler, [&events](const RoomEvent& ev) { events.push_back(ev); });
+  RoomManager mgr(&scheduler,
+                  [&events](const RoomEvent& ev) { events.push_back(ev); });
 
   RoomPlayer red{.uid = 451, .nickname = "Red", .side = Side::kRed};
   RoomPlayer empty_black{.uid = 0, .nickname = "", .side = Side::kBlack};
-  RoomConfig cfg{.step_timeout_ms = 200'000, .total_timeout_ms = 600'000, .disconnect_timeout_ms = 60'000};
-  auto room = mgr.CreateRoom("room-wait-dc", "match-wait-dc", GameMode::kJieqi, red, empty_black, cfg);
+  RoomConfig cfg{.step_timeout_ms = 200'000,
+                 .total_timeout_ms = 600'000,
+                 .disconnect_timeout_ms = 60'000};
+  auto room = mgr.CreateRoom("room-wait-dc", "match-wait-dc", GameMode::kJieqi,
+                             red, empty_black, cfg);
 
   // 红方在 WAITING 阶段掉线
   assert(room->UpdatePresence(451, false));
@@ -268,7 +284,7 @@ void TestOfflineDuringWaitingArmsDisconnectTimerOnJoin() {
   RoomPlayer black{.uid = 452, .nickname = "Black", .side = Side::kBlack};
   assert(room->JoinPlayer(black));
   assert(room->State() == RoomState::kPlaying);
-  assert(scheduler.PendingCount() == 2); // 步时定时器 + 红方掉线定时器
+  assert(scheduler.PendingCount() == 2);  // 步时定时器 + 红方掉线定时器
 
   scheduler.AdvanceMs(60'000);
   assert(room->State() == RoomState::kFinished);
@@ -281,16 +297,20 @@ void TestRealStdTimerScheduler() {
   // timed_out 必须先于 scheduler 声明，保证析构时 scheduler 先 join 工作线程
   std::atomic<bool> timed_out{false};
   xiangqi::StdTimerScheduler scheduler;
-  RoomManager mgr(scheduler, [&timed_out](const RoomEvent& ev) {
-    if (ev.type == RoomEvent::Type::kGameOver && ev.reason == GameOverReason::kStepTimeout) {
+  RoomManager mgr(&scheduler, [&timed_out](const RoomEvent& ev) {
+    if (ev.type == RoomEvent::Type::kGameOver &&
+        ev.reason == GameOverReason::kStepTimeout) {
       timed_out.store(true);
     }
   });
 
   RoomPlayer red{.uid = 601, .nickname = "R", .side = Side::kRed};
   RoomPlayer black{.uid = 602, .nickname = "B", .side = Side::kBlack};
-  RoomConfig cfg{.step_timeout_ms = 40, .total_timeout_ms = 600'000, .disconnect_timeout_ms = 60'000};
-  auto room = mgr.CreateRoom("room-real", "match-real", GameMode::kJieqi, red, black, cfg);
+  RoomConfig cfg{.step_timeout_ms = 40,
+                 .total_timeout_ms = 600'000,
+                 .disconnect_timeout_ms = 60'000};
+  auto room = mgr.CreateRoom("room-real", "match-real", GameMode::kJieqi, red,
+                             black, cfg);
 
   for (int i = 0; i < 40 && !timed_out.load(); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -306,16 +326,18 @@ void TestStdTimerSchedulerReallocSafety() {
   std::atomic<int> fired{0};
   {
     xiangqi::StdTimerScheduler scheduler;
-    std::vector<ITimerScheduler::TimerId> ids;
+    std::vector<TimerScheduler::TimerId> ids;
     ids.reserve(128);
     // 先投递一个长延迟任务让工作线程进入 wait_until
-    ids.push_back(scheduler.ScheduleAfterMs(5'000, [&fired]() { fired.fetch_add(1); }));
+    ids.push_back(
+        scheduler.ScheduleAfterMs(5'000, [&fired]() { fired.fetch_add(1); }));
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     // 高频插入强制底层 vector 多次扩容，随后取消长任务并触发短任务
     for (int i = 0; i < 100; ++i) {
-      ids.push_back(scheduler.ScheduleAfterMs(4'000 + static_cast<uint64_t>(i * 10),
-                                              [&fired]() { fired.fetch_add(1); }));
+      ids.push_back(
+          scheduler.ScheduleAfterMs(4'000 + static_cast<uint64_t>(i * 10),
+                                    [&fired]() { fired.fetch_add(1); }));
     }
     for (auto id : ids) {
       scheduler.Cancel(id);
@@ -329,7 +351,7 @@ void TestStdTimerSchedulerReallocSafety() {
   }
 }
 
-} // namespace
+}  // namespace
 
 int main() {
   TestWaitingJoinAndTurnPlay();
@@ -341,6 +363,7 @@ int main() {
   TestRealStdTimerScheduler();
   TestStdTimerSchedulerReallocSafety();
 
-  std::cout << "[PASS] room_manager_test: all 8 state-machine & timer tests passed!\n";
+  std::cout << "[PASS] room_manager_test: all 8 state-machine & timer tests "
+               "passed!\n";
   return 0;
 }

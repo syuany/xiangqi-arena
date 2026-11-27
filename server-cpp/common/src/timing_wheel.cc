@@ -1,7 +1,8 @@
-#include "xiangqi/common/timing_wheel.hpp"
+#include "xiangqi/common/timing_wheel.h"
 
 #if !defined(__linux__)
-#error "timing_wheel.cpp targets Linux epoll + timerfd. Build battle_server on Linux or WSL."
+#error \
+    "timing_wheel.cc targets Linux epoll + timerfd. Build battle_server on Linux or WSL."
 #endif
 
 #include <sys/epoll.h>
@@ -66,13 +67,13 @@ void TimingWheel::RunEventLoop() {
   }
 }
 
-void TimingWheel::Stop() {
-  running_.store(false);
-}
+void TimingWheel::Stop() { running_.store(false); }
 
-TimingWheel::TimerId TimingWheel::ScheduleAfterMs(uint64_t delay_ms, Callback cb) {
+TimingWheel::TimerId TimingWheel::ScheduleAfterMs(uint64_t delay_ms,
+                                                  Callback cb) {
   std::lock_guard<std::mutex> lock(mu_);
-  const uint64_t ticks = std::max<uint64_t>(1, (delay_ms + tick_ms_ - 1) / tick_ms_);
+  const uint64_t ticks =
+      std::max<uint64_t>(1, (delay_ms + tick_ms_ - 1) / tick_ms_);
   const size_t rounds = static_cast<size_t>((ticks - 1) / wheel_size_);
   const size_t target_slot = (current_slot_ + ticks) % wheel_size_;
 
@@ -125,4 +126,4 @@ void TimingWheel::OnTick() {
   }
 }
 
-} // namespace xiangqi
+}  // namespace xiangqi

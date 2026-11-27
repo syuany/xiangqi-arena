@@ -18,7 +18,7 @@ find_package(Threads REQUIRED)
 # 1. Pure C++20 Game Rules Engine (零网络依赖，便于单元测试与 perf 基准测试)
 # ---------------------------------------------------------------------------
 add_library(xiangqi_engine STATIC
-  engine/src/jieqi_logic.cpp
+  engine/src/jieqi_logic.cc
 )
 target_include_directories(xiangqi_engine PUBLIC
   common/include
@@ -31,9 +31,9 @@ xiangqi_apply_warnings(xiangqi_engine)
 # 2. Cross-Platform Battle Room State Machine & Std Timer Scheduler
 # ---------------------------------------------------------------------------
 add_library(xiangqi_battle STATIC
-  common/src/std_timer_scheduler.cpp
-  battle/src/room.cpp
-  battle/src/room_manager.cpp
+  common/src/std_timer_scheduler.cc
+  battle/src/room.cc
+  battle/src/room_manager.cc
 )
 target_include_directories(xiangqi_battle PUBLIC
   common/include
@@ -47,7 +47,7 @@ xiangqi_apply_warnings(xiangqi_battle)
 
 # 跨平台 JSON-Line 桥接进程：供 Go Gateway 在 Windows 本地直接驱动权威 C++ 引擎
 add_executable(battle_bridge
-  battle/src/bridge_main.cpp
+  battle/src/bridge_main.cc
 )
 target_link_libraries(battle_bridge PRIVATE
   xiangqi_battle
@@ -84,15 +84,15 @@ endif()
 # ---------------------------------------------------------------------------
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_library(xiangqi_linux_runtime STATIC
-    common/src/timing_wheel.cpp
+    common/src/timing_wheel.cc
   )
   target_include_directories(xiangqi_linux_runtime PUBLIC common/include)
   target_link_libraries(xiangqi_linux_runtime PUBLIC Threads::Threads)
   xiangqi_apply_warnings(xiangqi_linux_runtime)
 
   add_executable(battle_server
-    battle/src/battle_service.cpp
-    battle/src/main.cpp
+    battle/src/battle_service.cc
+    battle/src/main.cc
   )
   target_include_directories(battle_server PRIVATE battle/include)
   target_link_libraries(battle_server PRIVATE
@@ -107,7 +107,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   xiangqi_apply_warnings(battle_server)
 
   add_executable(ai_server
-    ai/src/main.cpp
+    ai/src/main.cc
   )
   target_include_directories(ai_server PRIVATE ai/include)
   target_link_libraries(ai_server PRIVATE
@@ -123,12 +123,12 @@ endif()
 # 5. Unit Tests
 # ---------------------------------------------------------------------------
 if(BUILD_TESTING)
-  add_executable(jieqi_logic_test tests/jieqi_logic_test.cpp)
+  add_executable(jieqi_logic_test tests/jieqi_logic_test.cc)
   target_link_libraries(jieqi_logic_test PRIVATE xiangqi_engine)
   xiangqi_apply_warnings(jieqi_logic_test)
   add_test(NAME jieqi_logic_test COMMAND jieqi_logic_test)
 
-  add_executable(room_manager_test tests/room_manager_test.cpp)
+  add_executable(room_manager_test tests/room_manager_test.cc)
   target_link_libraries(room_manager_test PRIVATE xiangqi_battle xiangqi_engine)
   xiangqi_apply_warnings(room_manager_test)
   add_test(NAME room_manager_test COMMAND room_manager_test)

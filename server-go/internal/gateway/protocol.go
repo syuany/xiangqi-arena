@@ -98,7 +98,7 @@ type RoomSnapshotReq struct {
 }
 
 type MoveReq struct {
-	RoomID string   `json:"room_id"`
+	RoomID string       `json:"room_id"`
 	From   rpc.Position `json:"from"`
 	To     rpc.Position `json:"to"`
 }

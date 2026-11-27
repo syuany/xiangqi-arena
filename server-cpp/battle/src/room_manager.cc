@@ -1,15 +1,18 @@
-#include "xiangqi/battle/room_manager.hpp"
+#include "xiangqi/battle/room_manager.h"
 
+#include <cassert>
 #include <utility>
 
-#include "xiangqi/engine/banqi_logic.hpp"
-#include "xiangqi/engine/jieqi_logic.hpp"
-#include "xiangqi/engine/xiangqi_logic.hpp"
+#include "xiangqi/engine/banqi_logic.h"
+#include "xiangqi/engine/jieqi_logic.h"
+#include "xiangqi/engine/xiangqi_logic.h"
 
 namespace xiangqi {
 
-RoomManager::RoomManager(ITimerScheduler& scheduler, RoomEventCallback event_cb)
-    : scheduler_(scheduler), event_cb_(std::move(event_cb)) {}
+RoomManager::RoomManager(TimerScheduler* scheduler, RoomEventCallback event_cb)
+    : scheduler_(scheduler), event_cb_(std::move(event_cb)) {
+  assert(scheduler_ != nullptr);
+}
 
 RoomManager::~RoomManager() {
   std::unordered_map<std::string, std::shared_ptr<Room>> to_clear;
@@ -29,7 +32,7 @@ void RoomManager::SetEventCallback(RoomEventCallback event_cb) {
   event_cb_ = std::move(event_cb);
 }
 
-std::unique_ptr<IGameLogic> RoomManager::CreateLogic(GameMode mode) {
+std::unique_ptr<GameLogic> RoomManager::CreateLogic(GameMode mode) {
   switch (mode) {
     case GameMode::kJieqi:
       return std::make_unique<JieqiLogic>();
@@ -41,12 +44,9 @@ std::unique_ptr<IGameLogic> RoomManager::CreateLogic(GameMode mode) {
   return std::make_unique<JieqiLogic>();
 }
 
-std::shared_ptr<Room> RoomManager::CreateRoom(const std::string& room_id,
-                                              const std::string& match_id,
-                                              GameMode mode,
-                                              const RoomPlayer& red,
-                                              const RoomPlayer& black,
-                                              RoomConfig config) {
+std::shared_ptr<Room> RoomManager::CreateRoom(
+    const std::string& room_id, const std::string& match_id, GameMode mode,
+    const RoomPlayer& red, const RoomPlayer& black, RoomConfig config) {
   auto logic = CreateLogic(mode);
   logic->InitBoard();
 
@@ -56,8 +56,8 @@ std::shared_ptr<Room> RoomManager::CreateRoom(const std::string& room_id,
   {
     std::unique_lock<std::shared_mutex> lock(mu_);
     cb_copy = event_cb_;
-    room = std::make_shared<Room>(room_id, match_id, std::move(logic), scheduler_, red, black,
-                                  config, cb_copy);
+    room = std::make_shared<Room>(room_id, match_id, std::move(logic),
+                                  scheduler_, red, black, config, cb_copy);
     auto it = rooms_.find(room_id);
     if (it != rooms_.end()) {
       replaced_room = std::move(it->second);
@@ -102,4 +102,4 @@ size_t RoomManager::ActiveRoomCount() const {
   return rooms_.size();
 }
 
-} // namespace xiangqi
+}  // namespace xiangqi

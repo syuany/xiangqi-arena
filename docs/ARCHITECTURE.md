@@ -21,7 +21,7 @@
 │  │   ├─ gRPC 服务入口                    │   │  ├─ Redis 7 (缓存/PubSub│
 │  │   ├─ Linux epoll + timerfd 时间轮     │   │  │   /分布式锁/Stream)  │
 │  │   ├─ 房间状态机 + 全量断线快照         │   │  └─ Prometheus+Grafana │
-│  │   └─ engine: IGameLogic 多棋类抽象     │   └────────────────────────┘
+│  │   └─ engine: GameLogic 多棋类抽象      │   └────────────────────────┘
 │  └─ ai (ChessAI 搜索服务)                │
 │      ├─ Alpha-Beta(暗子期望) / ISMCTS     │
 │      └─ Zobrist 哈希置换表 + 多线程搜索   │
@@ -67,9 +67,9 @@
   - 对局结束后，用户点击【AI 复盘】向 `lobby` 提交请求；
   - `lobby` 投递任务至 Redis Stream（`stream:ai_review`），异步 Worker 先调用 C++ AI 引擎对关键步打分（胜率曲线），再拼装棋谱调用 LLM API 生成复盘报告并落库推送。
 
-### 2.6 多棋类可扩展性 (`IGameLogic`)
+### 2.6 多棋类可扩展性 (`GameLogic`)
 - `server-cpp/engine` 将房间生命周期（进房、准备、读秒、认输、求和、聊天、结算）与棋类规则彻底解耦。
-- 所有棋类实现统一接口 `IGameLogic`：
+- 所有棋类实现统一接口 `GameLogic`：
   - `JieqiLogic`（揭棋，首发）
   - `XiangqiLogic`（标准象棋，复用 80% 走法校验）
   - `BanqiLogic`（翻翻棋，暗棋 4x8 网格扩展）

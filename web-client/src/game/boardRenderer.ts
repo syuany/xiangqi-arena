@@ -1,5 +1,6 @@
 import {
   type Move,
+  PieceType,
   type Position,
   Side,
   type SideValue,
@@ -7,6 +8,13 @@ import {
   pieceLabel,
 } from './types';
 
+const BOARD_ROWS = 10;
+const BOARD_COLS = 9;
+const MAX_ROW_INDEX = BOARD_ROWS - 1;
+const MAX_COL_INDEX = BOARD_COLS - 1;
+const HIT_RADIUS_RATIO = 0.48;
+
+/** Rendering options for a single Xiangqi/Jieqi board frame. */
 export interface RenderOptions {
   pieces: VisiblePiece[];
   selected?: Position | null;
@@ -16,7 +24,11 @@ export interface RenderOptions {
   checkedSide?: SideValue;
 }
 
-// HTML5 Canvas 9x10 揭棋/象棋棋盘渲染器：支持九宫斜线、楚河汉界、星位折角、明暗子、选中高亮与上一步轨迹
+/**
+ * HTML5 Canvas 9x10 Jieqi/Xiangqi board renderer.
+ * Supports palace diagonals, river text, star marks, face-up/hidden pieces,
+ * selection highlights, and last-move trajectory indicators.
+ */
 export class BoardRenderer {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly logicalWidth: number;
@@ -45,24 +57,33 @@ export class BoardRenderer {
   }
 
   private get stepX(): number {
-    return (this.logicalWidth - this.padX * 2) / 8;
+    return (this.logicalWidth - this.padX * 2) / MAX_COL_INDEX;
   }
 
   private get stepY(): number {
-    return (this.logicalHeight - this.padY * 2) / 9;
+    return (this.logicalHeight - this.padY * 2) / MAX_ROW_INDEX;
   }
 
-  private toDisplayCoords(pos: Position, perspective: SideValue): { x: number; y: number } {
-    const dispRow = perspective === Side.BLACK ? 9 - pos.row : pos.row;
-    const dispCol = perspective === Side.BLACK ? 8 - pos.col : pos.col;
+  private toDisplayCoords(
+    pos: Position,
+    perspective: SideValue,
+  ): { x: number; y: number } {
+    const dispRow =
+      perspective === Side.BLACK ? MAX_ROW_INDEX - pos.row : pos.row;
+    const dispCol =
+      perspective === Side.BLACK ? MAX_COL_INDEX - pos.col : pos.col;
     return {
       x: this.padX + dispCol * this.stepX,
       y: this.padY + dispRow * this.stepY,
     };
   }
 
-  /** 将 Canvas 点击坐标转换为服务端标准棋盘坐标 (row 0..9, col 0..8) */
-  hitTest(clientX: number, clientY: number, perspective: SideValue = Side.RED): Position | null {
+  /** Converts canvas client coordinates into standard board coords (0..9, 0..8). */
+  hitTest(
+    clientX: number,
+    clientY: number,
+    perspective: SideValue = Side.RED,
+  ): Position | null {
     const rect = this.canvas.getBoundingClientRect();
     const scaleX = this.logicalWidth / rect.width;
     const scaleY = this.logicalHeight / rect.height;
@@ -71,27 +92,34 @@ export class BoardRenderer {
 
     const dispCol = Math.round((x - this.padX) / this.stepX);
     const dispRow = Math.round((y - this.padY) / this.stepY);
-    if (dispRow < 0 || dispRow > 9 || dispCol < 0 || dispCol > 8) {
+    if (
+      dispRow < 0 ||
+      dispRow > MAX_ROW_INDEX ||
+      dispCol < 0 ||
+      dispCol > MAX_COL_INDEX
+    ) {
       return null;
     }
 
     const cx = this.padX + dispCol * this.stepX;
     const cy = this.padY + dispRow * this.stepY;
     const dist = Math.hypot(x - cx, y - cy);
-    if (dist > Math.min(this.stepX, this.stepY) * 0.48) {
+    if (dist > Math.min(this.stepX, this.stepY) * HIT_RADIUS_RATIO) {
       return null;
     }
 
     return {
-      row: perspective === Side.BLACK ? 9 - dispRow : dispRow,
-      col: perspective === Side.BLACK ? 8 - dispCol : dispCol,
+      row: perspective === Side.BLACK ? MAX_ROW_INDEX - dispRow : dispRow,
+      col: perspective === Side.BLACK ? MAX_COL_INDEX - dispCol : dispCol,
     };
   }
 
+  /** Renders an empty board with no pieces. */
   drawEmptyBoard(perspective: SideValue = Side.RED): void {
     this.render({ pieces: [], perspective });
   }
 
+  /** Draws the complete board, markers, pieces, and selection overlay. */
   render(opts: RenderOptions): void {
     const perspective = opts.perspective ?? Side.RED;
     const ctx = this.ctx;
@@ -174,7 +202,7 @@ export class BoardRenderer {
       const isCheckedGeneral =
         Boolean(opts.isCheck) &&
         !piece.is_hidden &&
-        piece.type === 2 &&
+        piece.type === PieceType.GENERAL &&
         piece.side === opts.checkedSide;
       this.drawPiece(piece, perspective, isCheckedGeneral);
     }

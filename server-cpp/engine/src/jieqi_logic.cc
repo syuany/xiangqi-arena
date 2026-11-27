@@ -1,16 +1,18 @@
-#include "xiangqi/engine/jieqi_logic.hpp"
-
-#include <algorithm>
-#include <array>
-#include <cerrno>
-#include <cmath>
-#include <cstdint>
-#include <cstdlib>
-#include <random>
+#include "xiangqi/engine/jieqi_logic.h"
 
 #if defined(__linux__)
 #include <sys/random.h>
 #endif
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <random>
+#include <utility>
+#include <vector>
 
 namespace xiangqi {
 
@@ -24,17 +26,18 @@ struct SlotSpec {
 
 // 标准象棋红方 15 枚非帅棋子初始站位（黑方镜像对称）
 constexpr SlotSpec kRedHiddenSlots[15] = {
-    {9, 0, PieceType::kChariot}, {9, 1, PieceType::kHorse},
+    {9, 0, PieceType::kChariot},  {9, 1, PieceType::kHorse},
     {9, 2, PieceType::kElephant}, {9, 3, PieceType::kAdvisor},
-    {9, 5, PieceType::kAdvisor}, {9, 6, PieceType::kElephant},
-    {9, 7, PieceType::kHorse}, {9, 8, PieceType::kChariot},
-    {7, 1, PieceType::kCannon}, {7, 7, PieceType::kCannon},
-    {6, 0, PieceType::kSoldier}, {6, 2, PieceType::kSoldier},
-    {6, 4, PieceType::kSoldier}, {6, 6, PieceType::kSoldier},
+    {9, 5, PieceType::kAdvisor},  {9, 6, PieceType::kElephant},
+    {9, 7, PieceType::kHorse},    {9, 8, PieceType::kChariot},
+    {7, 1, PieceType::kCannon},   {7, 7, PieceType::kCannon},
+    {6, 0, PieceType::kSoldier},  {6, 2, PieceType::kSoldier},
+    {6, 4, PieceType::kSoldier},  {6, 6, PieceType::kSoldier},
     {6, 8, PieceType::kSoldier},
 };
 
-// 密码学安全随机种子初始化：Linux 使用 getrandom(2)，非 Linux 使用 std::random_device
+// 密码学安全随机种子初始化：Linux 使用 getrandom(2)，非 Linux 使用
+// std::random_device
 std::mt19937_64 CreateSecureRng() {
   std::array<uint32_t, 8> seed_words{};
   bool seeded = false;
@@ -73,11 +76,9 @@ void SetReason(std::string* reason, const char* msg) {
   if (reason) *reason = msg;
 }
 
-} // namespace
+}  // namespace
 
-JieqiLogic::JieqiLogic() {
-  InitBoard();
-}
+JieqiLogic::JieqiLogic() { InitBoard(); }
 
 void JieqiLogic::InitBoard() {
   board_.fill(InternalPiece{});
@@ -93,23 +94,21 @@ void JieqiLogic::InitBoard() {
 
   auto make_pool = []() {
     return std::vector<PieceType>{
-        PieceType::kChariot, PieceType::kChariot,
-        PieceType::kHorse, PieceType::kHorse,
-        PieceType::kElephant, PieceType::kElephant,
-        PieceType::kAdvisor, PieceType::kAdvisor,
-        PieceType::kCannon, PieceType::kCannon,
-        PieceType::kSoldier, PieceType::kSoldier, PieceType::kSoldier,
-        PieceType::kSoldier, PieceType::kSoldier,
+        PieceType::kChariot, PieceType::kChariot,  PieceType::kHorse,
+        PieceType::kHorse,   PieceType::kElephant, PieceType::kElephant,
+        PieceType::kAdvisor, PieceType::kAdvisor,  PieceType::kCannon,
+        PieceType::kCannon,  PieceType::kSoldier,  PieceType::kSoldier,
+        PieceType::kSoldier, PieceType::kSoldier,  PieceType::kSoldier,
     };
   };
 
   int32_t next_id = 1;
 
   // 1. 放置双方明帅 / 明将
-  board_[Index(9, 4)] =
-      InternalPiece{next_id++, Side::kRed, PieceType::kGeneral, PieceType::kGeneral, false};
-  board_[Index(0, 4)] =
-      InternalPiece{next_id++, Side::kBlack, PieceType::kGeneral, PieceType::kGeneral, false};
+  board_[Index(9, 4)] = InternalPiece{
+      next_id++, Side::kRed, PieceType::kGeneral, PieceType::kGeneral, false};
+  board_[Index(0, 4)] = InternalPiece{
+      next_id++, Side::kBlack, PieceType::kGeneral, PieceType::kGeneral, false};
 
   // 2. 分别打乱红方与黑方的 15 枚暗子（真实身份只存于服务端内存）
   auto red_pool = make_pool();
@@ -119,17 +118,18 @@ void JieqiLogic::InitBoard() {
 
   for (size_t i = 0; i < 15; ++i) {
     const auto& rslot = kRedHiddenSlots[i];
-    board_[Index(rslot.row, rslot.col)] =
-        InternalPiece{next_id++, Side::kRed, red_pool[i], rslot.slot_type, true};
+    board_[Index(rslot.row, rslot.col)] = InternalPiece{
+        next_id++, Side::kRed, red_pool[i], rslot.slot_type, true};
 
     const int brow = 9 - rslot.row;
     const int bcol = rslot.col;
-    board_[Index(brow, bcol)] =
-        InternalPiece{next_id++, Side::kBlack, black_pool[i], rslot.slot_type, true};
+    board_[Index(brow, bcol)] = InternalPiece{
+        next_id++, Side::kBlack, black_pool[i], rslot.slot_type, true};
   }
 }
 
-void JieqiLogic::LoadCustomBoard(const std::vector<PieceSpec>& pieces, Side current_turn) {
+void JieqiLogic::LoadCustomBoard(const std::vector<PieceSpec>& pieces,
+                                 Side current_turn) {
   board_.fill(InternalPiece{});
   current_turn_ = current_turn;
   seq_version_ = 1;
@@ -142,15 +142,17 @@ void JieqiLogic::LoadCustomBoard(const std::vector<PieceSpec>& pieces, Side curr
   int32_t auto_id = 1;
   for (const auto& spec : pieces) {
     if (!spec.pos.IsValidXiangqi() || spec.side == Side::kNone ||
-        spec.real_type == PieceType::kNone || spec.real_type == PieceType::kHidden) {
+        spec.real_type == PieceType::kNone ||
+        spec.real_type == PieceType::kHidden) {
       continue;
     }
     const int32_t id = spec.piece_id > 0 ? spec.piece_id : auto_id++;
     if (id >= auto_id) {
       auto_id = id + 1;
     }
-    const PieceType slot_type =
-        spec.initial_slot_type == PieceType::kNone ? spec.real_type : spec.initial_slot_type;
+    const PieceType slot_type = spec.initial_slot_type == PieceType::kNone
+                                    ? spec.real_type
+                                    : spec.initial_slot_type;
     board_[Index(spec.pos.row, spec.pos.col)] =
         InternalPiece{id, spec.side, spec.real_type, slot_type, spec.is_hidden};
   }
@@ -203,10 +205,8 @@ int JieqiLogic::CountBetweenOrthogonal(const BoardArray& board,
   return count;
 }
 
-bool JieqiLogic::CanPieceMove(const BoardArray& board,
-                              const Position& from,
-                              const Position& to,
-                              std::string* reason) {
+bool JieqiLogic::CanPieceMove(const BoardArray& board, const Position& from,
+                              const Position& to, std::string* reason) {
   const auto& src = board[Index(from.row, from.col)];
   const auto& dst = board[Index(to.row, to.col)];
   const int dr = to.row - from.row;
@@ -336,7 +336,8 @@ Position JieqiLogic::FindGeneral(const BoardArray& board, Side side) {
   for (int r = 0; r < kRows; ++r) {
     for (int c = 0; c < kCols; ++c) {
       const auto& p = board[Index(r, c)];
-      if (p.side == side && !p.is_hidden && p.real_type == PieceType::kGeneral) {
+      if (p.side == side && !p.is_hidden &&
+          p.real_type == PieceType::kGeneral) {
         return Position{r, c};
       }
     }
@@ -378,11 +379,11 @@ bool JieqiLogic::IsSideInCheck(Side side) const {
   return IsGeneralUnderAttack(board_, side) || AreGeneralsFacing(board_);
 }
 
-bool JieqiLogic::ValidateMoveOnBoard(const BoardArray& board,
-                                     Side actor,
+bool JieqiLogic::ValidateMoveOnBoard(const BoardArray& board, Side actor,
                                      const Move& move,
                                      std::string* reason) const {
-  if (!move.from.IsValidXiangqi() || !move.to.IsValidXiangqi() || move.from == move.to) {
+  if (!move.from.IsValidXiangqi() || !move.to.IsValidXiangqi() ||
+      move.from == move.to) {
     SetReason(reason, "invalid coordinates");
     return false;
   }
@@ -423,7 +424,8 @@ bool JieqiLogic::ValidateMoveOnBoard(const BoardArray& board,
   return true;
 }
 
-bool JieqiLogic::ValidateMove(Side actor, const Move& move, std::string* reason) const {
+bool JieqiLogic::ValidateMove(Side actor, const Move& move,
+                              std::string* reason) const {
   if (game_over_) {
     SetReason(reason, "game already over");
     return false;
@@ -459,14 +461,16 @@ bool JieqiLogic::HasAnyLegalMove(Side side) const {
           break;
         }
         case PieceType::kAdvisor: {
-          static constexpr int kDirs[4][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
+          static constexpr int kDirs[4][2] = {
+              {-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
           for (const auto& d : kDirs) {
             if (try_move(from, Position{r + d[0], c + d[1]})) return true;
           }
           break;
         }
         case PieceType::kElephant: {
-          static constexpr int kDirs[4][2] = {{-2, -2}, {-2, 2}, {2, -2}, {2, 2}};
+          static constexpr int kDirs[4][2] = {
+              {-2, -2}, {-2, 2}, {2, -2}, {2, 2}};
           for (const auto& d : kDirs) {
             if (try_move(from, Position{r + d[0], c + d[1]})) return true;
           }
@@ -548,8 +552,8 @@ MoveResult JieqiLogic::ApplyMove(Side actor, const Move& move) {
     if (!HasAnyLegalMove(opponent)) {
       game_over_ = true;
       winner_ = actor;
-      res.game_over_reason =
-          res.is_check ? GameOverReason::kCheckmate : GameOverReason::kStalemate;
+      res.game_over_reason = res.is_check ? GameOverReason::kCheckmate
+                                          : GameOverReason::kStalemate;
     }
   }
 
@@ -579,7 +583,8 @@ BoardSnapshot JieqiLogic::BuildSnapshot(Side /*viewer*/) const {
       const auto& p = board_[Index(r, c)];
       if (p.side == Side::kNone) continue;
 
-      // 安全核心：所有未翻暗子一律脱敏为 PieceType::kHidden，防止客户端抓包/改内存透视
+      // 安全核心：所有未翻暗子一律脱敏为
+      // PieceType::kHidden，防止客户端抓包/改内存透视
       snap.pieces.push_back(VisiblePiece{
           .piece_id = p.piece_id,
           .side = p.side,
@@ -592,4 +597,4 @@ BoardSnapshot JieqiLogic::BuildSnapshot(Side /*viewer*/) const {
   return snap;
 }
 
-} // namespace xiangqi
+}  // namespace xiangqi

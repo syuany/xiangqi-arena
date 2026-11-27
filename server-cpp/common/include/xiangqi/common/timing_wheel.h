@@ -1,21 +1,20 @@
-#pragma once
+#ifndef XIANGQI_COMMON_TIMING_WHEEL_H_
+#define XIANGQI_COMMON_TIMING_WHEEL_H_
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
-#include "xiangqi/common/timer_scheduler.hpp"
+#include "xiangqi/common/timer_scheduler.h"
 
 namespace xiangqi {
 
-// Linux epoll + timerfd 驱动的轻量级时间轮，用于高效管理海量房间的：
-//   - 每步 30s 读秒超时
-//   - 10min 总局时耗尽
-//   - 掉线 60s 判负
-class TimingWheel final : public ITimerScheduler {
+// Linux epoll + timerfd timing wheel for managing room step/total/disconnect
+// timeouts without per-room threads or O(N) polling.
+class TimingWheel final : public TimerScheduler {
  public:
   explicit TimingWheel(uint32_t tick_ms = 100, size_t wheel_size = 600);
   ~TimingWheel() override;
@@ -23,12 +22,11 @@ class TimingWheel final : public ITimerScheduler {
   TimingWheel(const TimingWheel&) = delete;
   TimingWheel& operator=(const TimingWheel&) = delete;
 
-  // 创建 Linux epoll_create1 + timerfd_create 并进入事件循环（通常运行在独立线程）
+  // Initializes Linux epoll_create1 and timerfd_create descriptors.
   bool InitLinuxFds();
   void RunEventLoop();
   void Stop();
 
-  // 投递一次性延时任务，返回可用于取消的 TimerId
   TimerId ScheduleAfterMs(uint64_t delay_ms, Callback cb) override;
   bool Cancel(TimerId id) override;
 
@@ -55,4 +53,6 @@ class TimingWheel final : public ITimerScheduler {
   std::unordered_map<TimerId, size_t> task_slot_index_;
 };
 
-} // namespace xiangqi
+}  // namespace xiangqi
+
+#endif  // XIANGQI_COMMON_TIMING_WHEEL_H_

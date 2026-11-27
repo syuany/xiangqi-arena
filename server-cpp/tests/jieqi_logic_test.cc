@@ -1,9 +1,9 @@
+#include "xiangqi/engine/jieqi_logic.h"
+
 #include <cassert>
 #include <iostream>
 #include <string>
 #include <vector>
-
-#include "xiangqi/engine/jieqi_logic.hpp"
 
 namespace {
 
@@ -68,11 +68,14 @@ void TestInitialBoardAndFogOfWar() {
 
 void TestHiddenRevealAndSwitchToRealType() {
   JieqiLogic logic;
-  // 在红兵初位 (6,0) 放一枚真实身份为车的暗子；在 (5,2) 放一枚黑暗子（真实为马）
+  // 在红兵初位 (6,0) 放一枚真实身份为车的暗子；在 (5,2)
+  // 放一枚黑暗子（真实为马）
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 3}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
           {.side = Side::kRed,
            .real_type = PieceType::kChariot,
            .initial_slot_type = PieceType::kSoldier,
@@ -111,7 +114,9 @@ void TestGeneralAndFlyingGeneral() {
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 4}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 4}},
           {.side = Side::kRed, .real_type = PieceType::kChariot, .pos = {5, 4}},
       },
       Side::kRed);
@@ -140,7 +145,9 @@ void TestAdvisorHiddenVsRevealed() {
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 3}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
           // 红暗仕在原位 (9,3)，真实身份也是仕
           {.side = Side::kRed,
            .real_type = PieceType::kAdvisor,
@@ -148,7 +155,10 @@ void TestAdvisorHiddenVsRevealed() {
            .is_hidden = true,
            .pos = {9, 3}},
           // 红明仕已在河界 (5,3)
-          {.side = Side::kRed, .real_type = PieceType::kAdvisor, .is_hidden = false, .pos = {5, 3}},
+          {.side = Side::kRed,
+           .real_type = PieceType::kAdvisor,
+           .is_hidden = false,
+           .pos = {5, 3}},
       },
       Side::kRed);
 
@@ -166,7 +176,9 @@ void TestElephantEyeAndRiverRules() {
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 3}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
           // 暗相置于 (5,2)（自定义测过河拦截）
           {.side = Side::kRed,
            .real_type = PieceType::kElephant,
@@ -174,7 +186,10 @@ void TestElephantEyeAndRiverRules() {
            .is_hidden = true,
            .pos = {5, 2}},
           // 明相置于 (5,6)，象眼 (4,5) 被红兵塞住，(4,7) 空畅
-          {.side = Side::kRed, .real_type = PieceType::kElephant, .is_hidden = false, .pos = {5, 6}},
+          {.side = Side::kRed,
+           .real_type = PieceType::kElephant,
+           .is_hidden = false,
+           .pos = {5, 6}},
           {.side = Side::kRed, .real_type = PieceType::kSoldier, .pos = {4, 5}},
       },
       Side::kRed);
@@ -195,15 +210,27 @@ void TestHorseLegAndChariotAndCannon() {
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 3}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
           {.side = Side::kRed, .real_type = PieceType::kHorse, .pos = {5, 4}},
-          {.side = Side::kRed, .real_type = PieceType::kSoldier, .pos = {4, 4}}, // 蹩住上方马腿
-          {.side = Side::kRed, .real_type = PieceType::kSoldier, .pos = {5, 5}}, // 蹩住右方马腿
+          {.side = Side::kRed,
+           .real_type = PieceType::kSoldier,
+           .pos = {4, 4}},  // 蹩住上方马腿
+          {.side = Side::kRed,
+           .real_type = PieceType::kSoldier,
+           .pos = {5, 5}},  // 蹩住右方马腿
           {.side = Side::kRed, .real_type = PieceType::kChariot, .pos = {8, 0}},
           {.side = Side::kRed, .real_type = PieceType::kCannon, .pos = {7, 1}},
-          {.side = Side::kBlack, .real_type = PieceType::kSoldier, .pos = {5, 1}}, // 炮架1
-          {.side = Side::kBlack, .real_type = PieceType::kSoldier, .pos = {3, 1}}, // 目标1
-          {.side = Side::kBlack, .real_type = PieceType::kSoldier, .pos = {1, 1}}, // 隔两子目标
+          {.side = Side::kBlack,
+           .real_type = PieceType::kSoldier,
+           .pos = {5, 1}},  // 炮架1
+          {.side = Side::kBlack,
+           .real_type = PieceType::kSoldier,
+           .pos = {3, 1}},  // 目标1
+          {.side = Side::kBlack,
+           .real_type = PieceType::kSoldier,
+           .pos = {1, 1}},  // 隔两子目标
       },
       Side::kRed);
 
@@ -224,9 +251,11 @@ void TestHorseLegAndChariotAndCannon() {
   assert(logic.ValidateMove(Side::kRed, Move{{7, 1}, {6, 1}}));
   assert(!logic.ValidateMove(Side::kRed, Move{{7, 1}, {4, 1}}));
   // 炮：吃子需恰好隔一炮架
-  assert(!logic.ValidateMove(Side::kRed, Move{{7, 1}, {5, 1}})); // 0 炮架不可吃
+  assert(
+      !logic.ValidateMove(Side::kRed, Move{{7, 1}, {5, 1}}));    // 0 炮架不可吃
   assert(logic.ValidateMove(Side::kRed, Move{{7, 1}, {3, 1}}));  // 1 炮架可吃
-  assert(!logic.ValidateMove(Side::kRed, Move{{7, 1}, {1, 1}})); // 2 炮架不可吃
+  assert(
+      !logic.ValidateMove(Side::kRed, Move{{7, 1}, {1, 1}}));  // 2 炮架不可吃
 }
 
 void TestSoldierRules() {
@@ -234,11 +263,21 @@ void TestSoldierRules() {
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 3}},
-          {.side = Side::kRed, .real_type = PieceType::kSoldier, .pos = {6, 2}}, // 未过河红兵
-          {.side = Side::kRed, .real_type = PieceType::kSoldier, .pos = {4, 6}}, // 已过河红兵
-          {.side = Side::kBlack, .real_type = PieceType::kSoldier, .pos = {3, 2}}, // 未过河黑卒
-          {.side = Side::kBlack, .real_type = PieceType::kSoldier, .pos = {5, 6}}, // 已过河黑卒
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
+          {.side = Side::kRed,
+           .real_type = PieceType::kSoldier,
+           .pos = {6, 2}},  // 未过河红兵
+          {.side = Side::kRed,
+           .real_type = PieceType::kSoldier,
+           .pos = {4, 6}},  // 已过河红兵
+          {.side = Side::kBlack,
+           .real_type = PieceType::kSoldier,
+           .pos = {3, 2}},  // 未过河黑卒
+          {.side = Side::kBlack,
+           .real_type = PieceType::kSoldier,
+           .pos = {5, 6}},  // 已过河黑卒
       },
       Side::kRed);
 
@@ -270,9 +309,13 @@ void TestSelfCheckRejection() {
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 3}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
           {.side = Side::kRed, .real_type = PieceType::kChariot, .pos = {5, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kChariot, .pos = {2, 4}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kChariot,
+           .pos = {2, 4}},
       },
       Side::kRed);
 
@@ -285,11 +328,14 @@ void TestSelfCheckRejection() {
 
 void TestCheckAndCheckmate() {
   JieqiLogic logic;
-  // 双车错杀局面：黑将在 (0,4)，红车1 在 (1,0) 封锁第 1 行，红车2 从 (2,8) 进 (0,8) 将死
+  // 双车错杀局面：黑将在 (0,4)，红车1 在 (1,0) 封锁第 1 行，红车2 从 (2,8) 进
+  // (0,8) 将死
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 3}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 4}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 4}},
           {.side = Side::kRed, .real_type = PieceType::kChariot, .pos = {1, 0}},
           {.side = Side::kRed, .real_type = PieceType::kChariot, .pos = {2, 8}},
       },
@@ -313,12 +359,15 @@ void TestCheckAndCheckmate() {
 
 void TestStalemateWin() {
   JieqiLogic logic;
-  // 困毙局面：黑将在 (0,3)，红帅在 (9,4) 控住第 4 列，红车在 (2,0) 移动到 (1,0) 控住第 1 行
-  // 此时黑将不在被将军状态，但 (0,4) 将帅对面非法、(1,3) 被红车攻击非法 -> 黑方无合法着法 -> 红胜
+  // 困毙局面：黑将在 (0,3)，红帅在 (9,4) 控住第 4 列，红车在 (2,0) 移动到 (1,0)
+  // 控住第 1 行 此时黑将不在被将军状态，但 (0,4) 将帅对面非法、(1,3)
+  // 被红车攻击非法 -> 黑方无合法着法 -> 红胜
   logic.LoadCustomBoard(
       {
           {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
-          {.side = Side::kBlack, .real_type = PieceType::kGeneral, .pos = {0, 3}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
           {.side = Side::kRed, .real_type = PieceType::kChariot, .pos = {2, 0}},
       },
       Side::kRed);
@@ -331,7 +380,7 @@ void TestStalemateWin() {
   assert(res.game_over_reason == GameOverReason::kStalemate);
 }
 
-} // namespace
+}  // namespace
 
 int main() {
   TestInitialBoardAndFogOfWar();
@@ -345,6 +394,7 @@ int main() {
   TestCheckAndCheckmate();
   TestStalemateWin();
 
-  std::cout << "[PASS] jieqi_logic_test: all 10 rule & Fog-of-War test suites passed!\n";
+  std::cout << "[PASS] jieqi_logic_test: all 10 rule & Fog-of-War test suites "
+               "passed!\n";
   return 0;
 }

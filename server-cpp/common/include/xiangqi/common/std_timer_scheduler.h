@@ -1,20 +1,24 @@
-#pragma once
+#ifndef XIANGQI_COMMON_STD_TIMER_SCHEDULER_H_
+#define XIANGQI_COMMON_STD_TIMER_SCHEDULER_H_
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <mutex>
 #include <queue>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 
-#include "xiangqi/common/timer_scheduler.hpp"
+#include "xiangqi/common/timer_scheduler.h"
 
 namespace xiangqi {
 
-// 跨平台标准库定时器调度器（供 Windows 本地 battle_bridge 或非 Linux 环境使用）。
-// 回调执行时绝不持有内部锁，避免与 Room::mu_ 产生锁序死锁。
-class StdTimerScheduler final : public ITimerScheduler {
+// Cross-platform standard library timer scheduler (used by battle_bridge).
+// Callbacks are always invoked outside internal locks to prevent lock-order
+// inversion with Room::mu_.
+class StdTimerScheduler final : public TimerScheduler {
  public:
   StdTimerScheduler();
   ~StdTimerScheduler() override;
@@ -52,4 +56,6 @@ class StdTimerScheduler final : public ITimerScheduler {
   std::thread worker_;
 };
 
-} // namespace xiangqi
+}  // namespace xiangqi
+
+#endif  // XIANGQI_COMMON_STD_TIMER_SCHEDULER_H_

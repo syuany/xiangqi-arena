@@ -22,6 +22,7 @@ type Hub struct {
 	sessions map[int64]Session
 }
 
+// NewHub 创建一个空的在线连接管理中心。
 func NewHub() *Hub {
 	return &Hub{
 		sessions: make(map[int64]Session),
@@ -59,6 +60,7 @@ func (h *Hub) Unregister(sess Session) bool {
 	return false
 }
 
+// Get 查询指定 uid 当前在线的连接。
 func (h *Hub) Get(uid int64) (Session, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -66,6 +68,7 @@ func (h *Hub) Get(uid int64) (Session, bool) {
 	return sess, ok
 }
 
+// SendTo 向指定 uid 的活跃连接发送原始帧，未在线或发送失败时返回 false。
 func (h *Hub) SendTo(uid int64, frame []byte) bool {
 	h.mu.RLock()
 	sess, ok := h.sessions[uid]
@@ -76,6 +79,7 @@ func (h *Hub) SendTo(uid int64, frame []byte) bool {
 	return sess.Send(frame) == nil
 }
 
+// OnlineCount 返回当前在线连接数。
 func (h *Hub) OnlineCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()

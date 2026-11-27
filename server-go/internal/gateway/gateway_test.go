@@ -20,13 +20,13 @@ import (
 
 // mockSession 用于单元测试 Hub 并发与顶号踢人逻辑
 type mockSession struct {
-	uid       int64
-	nickname  string
-	mu        sync.Mutex
-	sent      [][]byte
-	kicked    bool
-	kickMsg   string
-	closed    bool
+	uid      int64
+	nickname string
+	mu       sync.Mutex
+	sent     [][]byte
+	kicked   bool
+	kickMsg  string
+	closed   bool
 }
 
 func (m *mockSession) UID() int64       { return m.uid }
@@ -149,10 +149,10 @@ func newMockBattleBackend() *mockBattleBackend {
 	}
 }
 
-func (m *mockBattleBackend) Target() string                       { return "mock://battle" }
-func (m *mockBattleBackend) HealthCheck(context.Context) error    { return nil }
-func (m *mockBattleBackend) Events() <-chan rpc.RoomEvent         { return m.eventsCh }
-func (m *mockBattleBackend) Close() error                         { close(m.eventsCh); return nil }
+func (m *mockBattleBackend) Target() string                           { return "mock://battle" }
+func (m *mockBattleBackend) HealthCheck(context.Context) error        { return nil }
+func (m *mockBattleBackend) Events() <-chan rpc.RoomEvent             { return m.eventsCh }
+func (m *mockBattleBackend) Close() error                             { close(m.eventsCh); return nil }
 func (m *mockBattleBackend) RemoveRoom(context.Context, string) error { return nil }
 
 func (m *mockBattleBackend) CreateRoom(_ context.Context, p rpc.CreateRoomParams) (*rpc.RoomSnapshot, error) {

@@ -1,4 +1,5 @@
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -6,9 +7,10 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
-#include "xiangqi/battle/room_manager.hpp"
-#include "xiangqi/common/std_timer_scheduler.hpp"
+#include "xiangqi/battle/room_manager.h"
+#include "xiangqi/common/std_timer_scheduler.h"
 
 namespace {
 
@@ -18,7 +20,8 @@ struct JsonMap {
   std::unordered_map<std::string, int64_t> ints;
   std::unordered_map<std::string, bool> bools;
 
-  std::string GetString(const std::string& key, const std::string& def = "") const {
+  std::string GetString(const std::string& key,
+                        const std::string& def = "") const {
     auto it = strings.find(key);
     return it == strings.end() ? def : it->second;
   }
@@ -34,82 +37,97 @@ struct JsonMap {
   }
 };
 
-void SkipWs(const std::string& s, size_t& i) {
-  while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) {
-    ++i;
+void SkipWs(const std::string& s, size_t* i) {
+  while (*i < s.size() && std::isspace(static_cast<unsigned char>(s[*i]))) {
+    ++(*i);
   }
 }
 
-bool ParseJsonString(const std::string& s, size_t& i, std::string& out) {
-  if (i >= s.size() || s[i] != '"') return false;
-  ++i;
-  out.clear();
-  while (i < s.size()) {
-    char ch = s[i++];
+bool ParseJsonString(const std::string& s, size_t* i, std::string* out) {
+  if (*i >= s.size() || s[*i] != '"') return false;
+  ++(*i);
+  out->clear();
+  while (*i < s.size()) {
+    char ch = s[(*i)++];
     if (ch == '"') return true;
     if (ch == '\\') {
-      if (i >= s.size()) return false;
-      char esc = s[i++];
+      if (*i >= s.size()) return false;
+      char esc = s[(*i)++];
       switch (esc) {
-        case '"': out.push_back('"'); break;
-        case '\\': out.push_back('\\'); break;
-        case '/': out.push_back('/'); break;
-        case 'n': out.push_back('\n'); break;
-        case 'r': out.push_back('\r'); break;
-        case 't': out.push_back('\t'); break;
-        default: out.push_back(esc); break;
+        case '"':
+          out->push_back('"');
+          break;
+        case '\\':
+          out->push_back('\\');
+          break;
+        case '/':
+          out->push_back('/');
+          break;
+        case 'n':
+          out->push_back('\n');
+          break;
+        case 'r':
+          out->push_back('\r');
+          break;
+        case 't':
+          out->push_back('\t');
+          break;
+        default:
+          out->push_back(esc);
+          break;
       }
     } else {
-      out.push_back(ch);
+      out->push_back(ch);
     }
   }
   return false;
 }
 
-bool ParseFlatJsonObject(const std::string& line, JsonMap& out) {
+bool ParseFlatJsonObject(const std::string& line, JsonMap* out) {
   size_t i = 0;
-  SkipWs(line, i);
+  SkipWs(line, &i);
   if (i >= line.size() || line[i] != '{') return false;
   ++i;
 
   while (i < line.size()) {
-    SkipWs(line, i);
+    SkipWs(line, &i);
     if (i < line.size() && line[i] == '}') {
       return true;
     }
     std::string key;
-    if (!ParseJsonString(line, i, key)) return false;
+    if (!ParseJsonString(line, &i, &key)) return false;
 
-    SkipWs(line, i);
+    SkipWs(line, &i);
     if (i >= line.size() || line[i] != ':') return false;
     ++i;
-    SkipWs(line, i);
+    SkipWs(line, &i);
     if (i >= line.size()) return false;
 
     if (line[i] == '"') {
       std::string val;
-      if (!ParseJsonString(line, i, val)) return false;
-      out.strings[key] = std::move(val);
+      if (!ParseJsonString(line, &i, &val)) return false;
+      out->strings[key] = std::move(val);
     } else if (line.compare(i, 4, "true") == 0) {
-      out.bools[key] = true;
+      out->bools[key] = true;
       i += 4;
     } else if (line.compare(i, 5, "false") == 0) {
-      out.bools[key] = false;
+      out->bools[key] = false;
       i += 5;
     } else if (line.compare(i, 4, "null") == 0) {
       i += 4;
-    } else if (line[i] == '-' || std::isdigit(static_cast<unsigned char>(line[i]))) {
+    } else if (line[i] == '-' ||
+               std::isdigit(static_cast<unsigned char>(line[i]))) {
       const char* start = line.c_str() + i;
       char* end = nullptr;
       const long long num = std::strtoll(start, &end, 10);
       if (end == start) return false;
-      out.ints[key] = static_cast<int64_t>(num);
+      out->ints[key] = static_cast<int64_t>(num);
       i = static_cast<size_t>(end - line.c_str());
     } else {
       return false;
     }
 
-    SkipWs(line, i);
+    SkipWs(line, &i);
     if (i < line.size() && line[i] == ',') {
       ++i;
       continue;
@@ -127,11 +145,21 @@ std::string EscapeJson(const std::string& s) {
   out.reserve(s.size() + 8);
   for (unsigned char ch : s) {
     switch (ch) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
       default:
         if (ch < 0x20) {
           out += ' ';
@@ -155,38 +183,36 @@ std::string SerializeSnapshotJson(const xiangqi::RoomSnapshotView& view) {
      << "\"current_turn\":" << static_cast<int>(view.board.current_turn) << ","
      << "\"move_count\":" << view.board.move_count << ","
      << "\"winner\":" << static_cast<int>(view.winner) << ","
-     << "\"game_over_reason\":" << static_cast<int>(view.game_over_reason) << ","
+     << "\"game_over_reason\":" << static_cast<int>(view.game_over_reason)
+     << ","
      << "\"red_player\":{"
      << "\"uid\":" << view.red_player.uid << ","
      << "\"nickname\":\"" << EscapeJson(view.red_player.nickname) << "\","
      << "\"online\":" << (view.red_player.online ? "true" : "false") << ","
      << "\"total_left_ms\":" << view.red_player.total_left_ms << ","
-     << "\"step_left_ms\":" << view.red_player.step_left_ms
-     << "},"
+     << "\"step_left_ms\":" << view.red_player.step_left_ms << "},"
      << "\"black_player\":{"
      << "\"uid\":" << view.black_player.uid << ","
      << "\"nickname\":\"" << EscapeJson(view.black_player.nickname) << "\","
      << "\"online\":" << (view.black_player.online ? "true" : "false") << ","
      << "\"total_left_ms\":" << view.black_player.total_left_ms << ","
-     << "\"step_left_ms\":" << view.black_player.step_left_ms
-     << "},"
+     << "\"step_left_ms\":" << view.black_player.step_left_ms << "},"
      << "\"pieces\":[";
 
   for (size_t idx = 0; idx < view.board.pieces.size(); ++idx) {
     const auto& p = view.board.pieces[idx];
     if (idx > 0) os << ",";
     // 防透视最终兜底：未翻暗子一律序列化为 PieceType::kHidden (1)
-    const int vis_type =
-        p.is_hidden ? static_cast<int>(xiangqi::PieceType::kHidden)
-                    : static_cast<int>(p.visible_type);
+    const int vis_type = p.is_hidden
+                             ? static_cast<int>(xiangqi::PieceType::kHidden)
+                             : static_cast<int>(p.visible_type);
     os << "{"
        << "\"piece_id\":" << p.piece_id << ","
        << "\"side\":" << static_cast<int>(p.side) << ","
        << "\"type\":" << vis_type << ","
        << "\"is_hidden\":" << (p.is_hidden ? "true" : "false") << ","
        << "\"row\":" << p.pos.row << ","
-       << "\"col\":" << p.pos.col
-       << "}";
+       << "\"col\":" << p.pos.col << "}";
   }
 
   os << "],\"red_captured\":[";
@@ -203,7 +229,7 @@ std::string SerializeSnapshotJson(const xiangqi::RoomSnapshotView& view) {
   return os.str();
 }
 
-} // namespace
+}  // namespace
 
 int main() {
   std::ios::sync_with_stdio(false);
@@ -216,35 +242,37 @@ int main() {
   };
 
   xiangqi::StdTimerScheduler scheduler;
-  xiangqi::RoomManager room_manager(scheduler, [&write_line](const xiangqi::RoomEvent& ev) {
-    if (ev.type != xiangqi::RoomEvent::Type::kGameOver) return;
-    // 仅对异步超时判负主动推送事件，同步走子/认输结果已在响应体中返回
-    if (ev.reason != xiangqi::GameOverReason::kStepTimeout &&
-        ev.reason != xiangqi::GameOverReason::kTotalTimeout &&
-        ev.reason != xiangqi::GameOverReason::kDisconnectTimeout) {
-      return;
-    }
-    std::ostringstream os;
-    os << "{"
-       << "\"type\":\"event\","
-       << "\"event\":\"game_over\","
-       << "\"room_id\":\"" << EscapeJson(ev.room_id) << "\","
-       << "\"match_id\":\"" << EscapeJson(ev.match_id) << "\","
-       << "\"red_uid\":" << ev.red_uid << ","
-       << "\"black_uid\":" << ev.black_uid << ","
-       << "\"winner\":" << static_cast<int>(ev.winner) << ","
-       << "\"reason\":" << static_cast<int>(ev.reason)
-       << "}";
-    write_line(os.str());
-  });
+  xiangqi::RoomManager room_manager(
+      &scheduler, [&write_line](const xiangqi::RoomEvent& ev) {
+        if (ev.type != xiangqi::RoomEvent::Type::kGameOver) return;
+        // 仅对异步超时判负主动推送事件，同步走子/认输结果已在响应体中返回
+        if (ev.reason != xiangqi::GameOverReason::kStepTimeout &&
+            ev.reason != xiangqi::GameOverReason::kTotalTimeout &&
+            ev.reason != xiangqi::GameOverReason::kDisconnectTimeout) {
+          return;
+        }
+        std::ostringstream os;
+        os << "{"
+           << "\"type\":\"event\","
+           << "\"event\":\"game_over\","
+           << "\"room_id\":\"" << EscapeJson(ev.room_id) << "\","
+           << "\"match_id\":\"" << EscapeJson(ev.match_id) << "\","
+           << "\"red_uid\":" << ev.red_uid << ","
+           << "\"black_uid\":" << ev.black_uid << ","
+           << "\"winner\":" << static_cast<int>(ev.winner) << ","
+           << "\"reason\":" << static_cast<int>(ev.reason) << "}";
+        write_line(os.str());
+      });
 
   std::string line;
   while (std::getline(std::cin, line)) {
     if (line.empty()) continue;
 
     JsonMap req;
-    if (!ParseFlatJsonObject(line, req)) {
-      write_line("{\"type\":\"resp\",\"req_id\":0,\"ok\":false,\"error\":\"invalid json\"}");
+    if (!ParseFlatJsonObject(line, &req)) {
+      write_line(
+          "{\"type\":\"resp\",\"req_id\":0,\"ok\":false,\"error\":\"invalid "
+          "json\"}");
       continue;
     }
 
@@ -260,7 +288,8 @@ int main() {
 
     if (op == "ping") {
       std::ostringstream os;
-      os << "{\"type\":\"resp\",\"req_id\":" << req_id << ",\"ok\":true,\"pong\":true}";
+      os << "{\"type\":\"resp\",\"req_id\":" << req_id
+         << ",\"ok\":true,\"pong\":true}";
       write_line(os.str());
       continue;
     }
@@ -285,13 +314,16 @@ int main() {
 
       xiangqi::RoomConfig cfg{};
       if (req.GetInt("step_timeout_ms", 0) > 0) {
-        cfg.step_timeout_ms = static_cast<uint64_t>(req.GetInt("step_timeout_ms"));
+        cfg.step_timeout_ms =
+            static_cast<uint64_t>(req.GetInt("step_timeout_ms"));
       }
       if (req.GetInt("total_timeout_ms", 0) > 0) {
-        cfg.total_timeout_ms = static_cast<uint64_t>(req.GetInt("total_timeout_ms"));
+        cfg.total_timeout_ms =
+            static_cast<uint64_t>(req.GetInt("total_timeout_ms"));
       }
       if (req.GetInt("disconnect_timeout_ms", 0) > 0) {
-        cfg.disconnect_timeout_ms = static_cast<uint64_t>(req.GetInt("disconnect_timeout_ms"));
+        cfg.disconnect_timeout_ms =
+            static_cast<uint64_t>(req.GetInt("disconnect_timeout_ms"));
       }
 
       const int mode_int = static_cast<int>(req.GetInt("mode", 1));
@@ -300,7 +332,8 @@ int main() {
                           : (mode_int == 3 ? xiangqi::GameMode::kBanqi
                                            : xiangqi::GameMode::kJieqi);
 
-      auto room = room_manager.CreateRoom(room_id, match_id, mode, red, black, cfg);
+      auto room =
+          room_manager.CreateRoom(room_id, match_id, mode, red, black, cfg);
       const auto view = room->FullSnapshotFor(red.uid);
       std::ostringstream os;
       os << "{\"type\":\"resp\",\"req_id\":" << req_id
@@ -360,8 +393,9 @@ int main() {
       }
 
       const xiangqi::Move move{
-          .from = xiangqi::Position{static_cast<int>(req.GetInt("from_row", -1)),
-                                    static_cast<int>(req.GetInt("from_col", -1))},
+          .from =
+              xiangqi::Position{static_cast<int>(req.GetInt("from_row", -1)),
+                                static_cast<int>(req.GetInt("from_col", -1))},
           .to = xiangqi::Position{static_cast<int>(req.GetInt("to_row", -1)),
                                   static_cast<int>(req.GetInt("to_col", -1))},
       };

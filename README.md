@@ -1,6 +1,6 @@
 # Xiangqi Arena (多棋类在线竞技平台 · 揭棋首发)
 
-面向真实商业棋牌/休闲竞技服务端架构设计的 **C++20 + Go + Linux** 混合技术栈页游项目，对标《天天象棋》。首发核心玩法为**揭棋（不完全信息博弈）**，并在核心规则层抽象 `IGameLogic` 接口，平滑扩展**标准象棋**与**翻翻棋**。
+面向真实商业棋牌/休闲竞技服务端架构设计的 **C++20 + Go + Linux** 混合技术栈页游项目，对标《天天象棋》。首发核心玩法为**揭棋（不完全信息博弈）**，并在核心规则层抽象 `GameLogic` 接口，平滑扩展**标准象棋**与**翻翻棋**。
 
 ## 核心亮点
 
@@ -57,4 +57,5 @@ xiangqi-arena/
 
 - 架构与核心机制设计：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 6 周分阶段开发与压测路线图：[docs/ROADMAP.md](docs/ROADMAP.md)
+- Google 代码规范落地指南：[docs/STYLE_ADOPTION.md](docs/STYLE_ADOPTION.md)（完整官方规范见 [docs/styleguide/](docs/styleguide/)）
 - 开源项目学习与可复用轮子指南：[docs/OPEN_SOURCE_REFERENCES.md](docs/OPEN_SOURCE_REFERENCES.md)

@@ -21,7 +21,7 @@ func main() {
 
 	log.Printf("[match] started (addr=%s, battle gRPC=%s)", cfg.MatchAddr, battleClient.Target())
 
-	go pool.RunLoop(ctx, func(res match.MatchResult) {
+	go pool.RunLoop(ctx, func(res match.Result) {
 		log.Printf("[match] matched room=%s red=%d black=%d (bot=%v)",
 			res.RoomID, res.RedUID, res.BlackUID, res.BlackIsBot)
 		// TODO: 调用 C++ BattleService.CreateRoom 并通过 Redis/gRPC 通知 Gateway 下发 MatchFoundNotify

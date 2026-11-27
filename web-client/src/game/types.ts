@@ -1,3 +1,10 @@
+/**
+ * Shared client/gateway protocol constants and wire DTOs.
+ *
+ * Wire DTO properties intentionally keep snake_case to match the Protobuf and
+ * Go JSON payload schema (permitted by Google TypeScript Style Guide for
+ * external serialization formats).
+ */
 export const CmdId = {
   LOGIN_REQ: 101,
   LOGIN_RESP: 102,

@@ -1,13 +1,26 @@
 import { CmdId, type WsEnvelope } from '../game/types';
 
-export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'kicked';
+const HEARTBEAT_INTERVAL_MS = 15_000;
+const BASE_RECONNECT_DELAY_MS = 1_000;
+const MAX_RECONNECT_DELAY_MS = 10_000;
 
+/** Lifecycle state of the gateway WebSocket connection. */
+export type ConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'kicked';
+
+/** Event handlers supplied by callers of {@link WsClient}. */
 export interface WsClientCallbacks {
   onStatusChange: (status: ConnectionStatus, detail?: string) => void;
   onEnvelope: (env: WsEnvelope) => void;
 }
 
-// WebSocket JSON Envelope 客户端：支持心跳保活、指数退避自动重连与顶号停止重连
+/**
+ * WebSocket JSON envelope client with periodic heartbeats, exponential backoff
+ * reconnect, and automatic reconnect suppression on duplicate-login kick-out.
+ */
 export class WsClient {
   private ws: WebSocket | null = null;
   private heartbeatTimer: number | null = null;
@@ -73,7 +86,7 @@ export class WsClient {
       this.callbacks.onStatusChange('connected', `已连接 ${this.url}`);
       this.heartbeatTimer = window.setInterval(() => {
         this.send(CmdId.HEARTBEAT_REQ, {});
-      }, 15000);
+      }, HEARTBEAT_INTERVAL_MS);
     };
 
     sock.onmessage = (ev: MessageEvent) => {
@@ -101,7 +114,10 @@ export class WsClient {
         this.callbacks.onStatusChange('disconnected', '连接已断开');
         return;
       }
-      const delayMs = Math.min(10000, 1000 * Math.pow(2, this.reconnectAttempt));
+      const delayMs = Math.min(
+        MAX_RECONNECT_DELAY_MS,
+        BASE_RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempt),
+      );
       this.reconnectAttempt++;
       this.callbacks.onStatusChange('disconnected', `连接断开，${Math.round(delayMs / 1000)}s 后自动重连...`);
       this.reconnectTimer = window.setTimeout(() => {

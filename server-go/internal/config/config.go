@@ -19,6 +19,7 @@ type Config struct {
 	BotFallbackMs   int
 }
 
+// LoadFromEnv 从环境变量加载服务运行配置，缺省时使用本地开发默认值。
 func LoadFromEnv() Config {
 	return Config{
 		GatewayAddr:     getEnv("GATEWAY_ADDR", ":8080"),

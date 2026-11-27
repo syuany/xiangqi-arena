@@ -8,14 +8,14 @@ import (
 
 // Ticket 表示进入匹配池的一名玩家。
 type Ticket struct {
-	UID       int64
-	Mode      int32
-	ELO       int32
+	UID        int64
+	Mode       int32
+	ELO        int32
 	EnqueuedAt time.Time
 }
 
-// MatchResult 撮合结果（真人对真人，或真人对拟人化 AI 机器人）。
-type MatchResult struct {
+// Result 表示一次撮合结果（真人对真人，或真人对拟人化 AI 机器人）。
+type Result struct {
 	RoomID       string
 	MatchID      string
 	Mode         int32
@@ -35,12 +35,14 @@ type Pool struct {
 	tickets map[int64]*Ticket
 }
 
+// NewPool 创建一个空的匹配池实例。
 func NewPool() *Pool {
 	return &Pool{
 		tickets: make(map[int64]*Ticket),
 	}
 }
 
+// Enqueue 将玩家加入匹配池；若未设置入队时间则自动填充当前时间。
 func (p *Pool) Enqueue(t *Ticket) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -50,14 +52,15 @@ func (p *Pool) Enqueue(t *Ticket) {
 	p.tickets[t.UID] = t
 }
 
+// Cancel 将指定玩家从匹配池移除。
 func (p *Pool) Cancel(uid int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.tickets, uid)
 }
 
-// RunLoop 启动 1Hz 匹配扫描循环。
-func (p *Pool) RunLoop(ctx context.Context, onMatched func(MatchResult)) {
+// RunLoop 启动 1Hz 匹配扫描循环，直至 ctx 取消。
+func (p *Pool) RunLoop(ctx context.Context, onMatched func(Result)) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
@@ -71,7 +74,7 @@ func (p *Pool) RunLoop(ctx context.Context, onMatched func(MatchResult)) {
 	}
 }
 
-func (p *Pool) matchOnce(now time.Time, onMatched func(MatchResult)) {
+func (p *Pool) matchOnce(now time.Time, onMatched func(Result)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// TODO:

@@ -1,4 +1,5 @@
-#pragma once
+#ifndef XIANGQI_BATTLE_ROOM_H_
+#define XIANGQI_BATTLE_ROOM_H_
 
 #include <chrono>
 #include <cstdint>
@@ -7,9 +8,9 @@
 #include <mutex>
 #include <string>
 
-#include "xiangqi/common/timer_scheduler.hpp"
-#include "xiangqi/common/types.hpp"
-#include "xiangqi/engine/game_logic.hpp"
+#include "xiangqi/common/timer_scheduler.h"
+#include "xiangqi/common/types.h"
+#include "xiangqi/engine/game_logic.h"
 
 namespace xiangqi {
 
@@ -33,7 +34,7 @@ struct RoomPlayer {
   bool online = true;
   int64_t total_left_ms = 600'000;
   int64_t step_left_ms = 30'000;
-  ITimerScheduler::TimerId disconnect_timer_id = 0;
+  TimerScheduler::TimerId disconnect_timer_id = 0;
   uint64_t disconnect_timer_gen = 0;
 };
 
@@ -74,36 +75,36 @@ struct RoomSnapshotView {
   BoardSnapshot board;
 };
 
-// 单个对局房间状态机：持有 IGameLogic 实例、双方时钟与定时器句柄。
-// 继承 enable_shared_from_this，所有定时器回调均捕获 weak_ptr 防止房间销毁后 UAF。
+// Per-match room state machine owning a GameLogic instance, player clocks,
+// and timer handles. All timer callbacks capture weak_ptr<Room> to avoid UAF
+// after room destruction.
 class Room : public std::enable_shared_from_this<Room> {
  public:
-  Room(std::string room_id,
-       std::string match_id,
-       std::unique_ptr<IGameLogic> logic,
-       ITimerScheduler& scheduler,
-       RoomPlayer red,
-       RoomPlayer black,
-       RoomConfig config = RoomConfig{},
+  // `scheduler` must be non-null and outlive this Room.
+  Room(std::string room_id, std::string match_id,
+       std::unique_ptr<GameLogic> logic, TimerScheduler* scheduler,
+       RoomPlayer red, RoomPlayer black, RoomConfig config = RoomConfig{},
        RoomEventCallback event_cb = nullptr);
   ~Room();
 
   Room(const Room&) = delete;
   Room& operator=(const Room&) = delete;
 
-  // 若双方均已就位则启动对局并挂接首步读秒定时器（必须在 make_shared 完成后调用）
+  // Starts the match and arms the first step timer if both seats are occupied.
+  // Must be called after construction inside std::make_shared<Room>.
   void StartIfReady();
 
-  // 等待中房间加入对手，就位后切入 PLAYING 并启动步时定时器
+  // Adds a second player to a WAITING room; starts play when both seats fill.
   bool JoinPlayer(const RoomPlayer& player, std::string* reason = nullptr);
 
-  const std::string& RoomId() const { return room_id_; }
-  const std::string& MatchId() const { return match_id_; }
+  const std::string& room_id() const { return room_id_; }
+  const std::string& match_id() const { return match_id_; }
   RoomState State() const;
   GameOverInfo GetGameOverInfo() const;
 
   MoveResult SubmitMove(int64_t uid, const Move& move);
-  bool Resign(int64_t uid, GameOverInfo* out = nullptr, std::string* reason = nullptr);
+  bool Resign(int64_t uid, GameOverInfo* out = nullptr,
+              std::string* reason = nullptr);
   bool UpdatePresence(int64_t uid, bool online);
 
   BoardSnapshot SnapshotFor(int64_t viewer_uid) const;
@@ -121,8 +122,8 @@ class Room : public std::enable_shared_from_this<Room> {
   int64_t ElapsedTurnMsLocked() const;
   void ArmStepTimerLocked();
   void CancelStepTimerLocked();
-  void ArmDisconnectTimerLocked(RoomPlayer& player);
-  void CancelDisconnectTimerLocked(RoomPlayer& player);
+  void ArmDisconnectTimerLocked(RoomPlayer* player);
+  void CancelDisconnectTimerLocked(RoomPlayer* player);
   void CancelAllTimersLocked();
 
   void OnStepTimeout(uint64_t expected_gen, bool is_total_timeout);
@@ -131,8 +132,8 @@ class Room : public std::enable_shared_from_this<Room> {
   mutable std::mutex mu_;
   std::string room_id_;
   std::string match_id_;
-  std::unique_ptr<IGameLogic> logic_;
-  ITimerScheduler& scheduler_;
+  std::unique_ptr<GameLogic> logic_;
+  TimerScheduler* scheduler_;  // Non-owning.
   RoomConfig config_;
   RoomEventCallback event_cb_;
 
@@ -143,8 +144,10 @@ class Room : public std::enable_shared_from_this<Room> {
   GameOverReason game_over_reason_ = GameOverReason::kNone;
 
   Clock::time_point turn_started_at_{};
-  ITimerScheduler::TimerId step_timer_id_ = 0;
+  TimerScheduler::TimerId step_timer_id_ = 0;
   uint64_t step_timer_gen_ = 0;
 };
 
-} // namespace xiangqi
+}  // namespace xiangqi
+
+#endif  // XIANGQI_BATTLE_ROOM_H_

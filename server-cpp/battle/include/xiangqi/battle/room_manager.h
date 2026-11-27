@@ -1,20 +1,25 @@
-#pragma once
+#ifndef XIANGQI_BATTLE_ROOM_MANAGER_H_
+#define XIANGQI_BATTLE_ROOM_MANAGER_H_
 
+#include <cstddef>
 #include <memory>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
 
-#include "xiangqi/battle/room.hpp"
-#include "xiangqi/common/timer_scheduler.hpp"
+#include "xiangqi/battle/room.h"
+#include "xiangqi/common/timer_scheduler.h"
+#include "xiangqi/common/types.h"
+#include "xiangqi/engine/game_logic.h"
 
 namespace xiangqi {
 
-// 管理所有活跃对局房间，关联 ITimerScheduler（Linux 为 epoll/timerfd 时间轮）
-// 进行步时读秒与断线判负调度。
+// Thread-safe registry of active rooms backed by a shared TimerScheduler.
 class RoomManager {
  public:
-  explicit RoomManager(ITimerScheduler& scheduler, RoomEventCallback event_cb = nullptr);
+  // `scheduler` must be non-null and outlive this RoomManager.
+  explicit RoomManager(TimerScheduler* scheduler,
+                       RoomEventCallback event_cb = nullptr);
   ~RoomManager();
 
   RoomManager(const RoomManager&) = delete;
@@ -23,8 +28,7 @@ class RoomManager {
   void SetEventCallback(RoomEventCallback event_cb);
 
   std::shared_ptr<Room> CreateRoom(const std::string& room_id,
-                                   const std::string& match_id,
-                                   GameMode mode,
+                                   const std::string& match_id, GameMode mode,
                                    const RoomPlayer& red,
                                    const RoomPlayer& black,
                                    RoomConfig config = RoomConfig{});
@@ -34,12 +38,14 @@ class RoomManager {
   size_t ActiveRoomCount() const;
 
  private:
-  static std::unique_ptr<IGameLogic> CreateLogic(GameMode mode);
+  static std::unique_ptr<GameLogic> CreateLogic(GameMode mode);
 
-  ITimerScheduler& scheduler_;
+  TimerScheduler* scheduler_;  // Non-owning.
   mutable std::shared_mutex mu_;
   RoomEventCallback event_cb_;
   std::unordered_map<std::string, std::shared_ptr<Room>> rooms_;
 };
 
-} // namespace xiangqi
+}  // namespace xiangqi
+
+#endif  // XIANGQI_BATTLE_ROOM_MANAGER_H_

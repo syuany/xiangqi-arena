@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// 棋类与对局领域枚举（与 C++ common/types.hpp & proto/common/types.proto 保持完全一致）
+// 棋类与对局领域枚举（与 C++ common/types.h & proto/common/types.proto 保持完全一致）
 type GameMode int32
 
 const (

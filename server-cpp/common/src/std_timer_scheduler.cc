@@ -1,4 +1,4 @@
-#include "xiangqi/common/std_timer_scheduler.hpp"
+#include "xiangqi/common/std_timer_scheduler.h"
 
 #include <utility>
 
@@ -7,11 +7,10 @@ namespace xiangqi {
 StdTimerScheduler::StdTimerScheduler()
     : worker_(&StdTimerScheduler::RunLoop, this) {}
 
-StdTimerScheduler::~StdTimerScheduler() {
-  Stop();
-}
+StdTimerScheduler::~StdTimerScheduler() { Stop(); }
 
-ITimerScheduler::TimerId StdTimerScheduler::ScheduleAfterMs(uint64_t delay_ms, Callback cb) {
+TimerScheduler::TimerId StdTimerScheduler::ScheduleAfterMs(uint64_t delay_ms,
+                                                           Callback cb) {
   std::lock_guard<std::mutex> lock(mu_);
   if (stopped_) return 0;
 
@@ -49,7 +48,8 @@ void StdTimerScheduler::RunLoop() {
       std::unique_lock<std::mutex> lock(mu_);
       while (!stopped_) {
         // 清理堆顶已被取消的任务
-        while (!heap_.empty() && active_ids_.find(heap_.top().id) == active_ids_.end()) {
+        while (!heap_.empty() &&
+               active_ids_.find(heap_.top().id) == active_ids_.end()) {
           heap_.pop();
         }
         if (heap_.empty()) {
@@ -82,4 +82,4 @@ void StdTimerScheduler::RunLoop() {
   }
 }
 
-} // namespace xiangqi
+}  // namespace xiangqi

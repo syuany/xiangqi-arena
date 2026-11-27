@@ -1,7 +1,7 @@
-#pragma once
+#ifndef XIANGQI_COMMON_TYPES_H_
+#define XIANGQI_COMMON_TYPES_H_
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,19 +27,20 @@ inline Side OpponentOf(Side side) {
 
 enum class PieceType : uint8_t {
   kNone = 0,
-  kHidden = 1,   // 仅用于发往客户端的脱敏快照（服务端内存内部不存 kHidden）
-  kGeneral = 2,  // 帅 / 将
-  kAdvisor = 3,  // 仕 / 士
-  kElephant = 4, // 相 / 象
-  kHorse = 5,    // 马
-  kChariot = 6,  // 车
-  kCannon = 7,   // 炮
-  kSoldier = 8,  // 兵 / 卒
+  // Only used in sanitized client snapshots; server memory never stores this.
+  kHidden = 1,
+  kGeneral = 2,   // General (帅 / 将)
+  kAdvisor = 3,   // Advisor (仕 / 士)
+  kElephant = 4,  // Elephant (相 / 象)
+  kHorse = 5,     // Horse (马)
+  kChariot = 6,   // Chariot (车)
+  kCannon = 7,    // Cannon (炮)
+  kSoldier = 8,   // Soldier (兵 / 卒)
 };
 
 struct Position {
-  int row = -1; // 0..9
-  int col = -1; // 0..8
+  int row = -1;  // 0..9
+  int col = -1;  // 0..8
 
   bool IsValidXiangqi() const {
     return row >= 0 && row < 10 && col >= 0 && col < 9;
@@ -53,11 +54,12 @@ struct Move {
   Position to;
 };
 
-// 对外脱敏后的棋子视图（绝不泄露未翻暗子身份）
+// Sanitized piece view sent to clients; never leaks hidden piece identity.
 struct VisiblePiece {
   int32_t piece_id = 0;
   Side side = Side::kNone;
-  PieceType visible_type = PieceType::kNone; // 若 is_hidden==true，必须为 PieceType::kHidden
+  // Must be PieceType::kHidden whenever is_hidden is true.
+  PieceType visible_type = PieceType::kNone;
   bool is_hidden = false;
   Position pos;
 };
@@ -96,4 +98,6 @@ struct MoveResult {
   GameOverReason game_over_reason = GameOverReason::kNone;
 };
 
-} // namespace xiangqi
+}  // namespace xiangqi
+
+#endif  // XIANGQI_COMMON_TYPES_H_

@@ -1,7 +1,8 @@
-#include "xiangqi/battle/battle_service.hpp"
+#include "xiangqi/battle/battle_service.h"
 
 #ifdef XIANGQI_HAS_GRPC
 
+#include <cassert>
 #include <chrono>
 
 namespace xiangqi {
@@ -50,7 +51,8 @@ void FillClock(const RoomPlayer& p, xiangqi::client::PlayerClock* out) {
   out->set_online(p.online);
 }
 
-void FillSnapshot(const RoomSnapshotView& view, xiangqi::client::RoomSnapshotNotify* out) {
+void FillSnapshot(const RoomSnapshotView& view,
+                  xiangqi::client::RoomSnapshotNotify* out) {
   out->set_room_id(view.room_id);
   out->set_mode(ToProtoMode(view.board.mode));
   out->set_seq_version(view.board.seq_version);
@@ -84,10 +86,12 @@ void FillSnapshot(const RoomSnapshotView& view, xiangqi::client::RoomSnapshotNot
   }
 }
 
-} // namespace
+}  // namespace
 
-BattleServiceImpl::BattleServiceImpl(RoomManager& room_manager)
-    : room_manager_(room_manager) {}
+BattleServiceImpl::BattleServiceImpl(RoomManager* room_manager)
+    : room_manager_(room_manager) {
+  assert(room_manager_ != nullptr);
+}
 
 void BattleServiceImpl::EnqueueRoomEvent(const RoomEvent& event) {
   if (event.type != RoomEvent::Type::kGameOver) return;
@@ -103,9 +107,10 @@ void BattleServiceImpl::EnqueueRoomEvent(const RoomEvent& event) {
   event_cv_.notify_one();
 }
 
-grpc::Status BattleServiceImpl::CreateRoom(grpc::ServerContext* /*context*/,
-                                           const xiangqi::internal::CreateRoomReq* request,
-                                           xiangqi::internal::CreateRoomResp* response) {
+grpc::Status BattleServiceImpl::CreateRoom(
+    grpc::ServerContext* /*context*/,
+    const xiangqi::internal::CreateRoomReq* request,
+    xiangqi::internal::CreateRoomResp* response) {
   if (request->room_id().empty()) {
     response->set_code(xiangqi::common::ERR_INVALID_PARAM);
     response->set_message("room_id is required");
@@ -126,24 +131,27 @@ grpc::Status BattleServiceImpl::CreateRoom(grpc::ServerContext* /*context*/,
 
   RoomConfig cfg{};
   if (request->step_timeout_sec() > 0) {
-    cfg.step_timeout_ms = static_cast<uint64_t>(request->step_timeout_sec()) * 1000;
+    cfg.step_timeout_ms =
+        static_cast<uint64_t>(request->step_timeout_sec()) * 1000;
   }
   if (request->total_timeout_sec() > 0) {
-    cfg.total_timeout_ms = static_cast<uint64_t>(request->total_timeout_sec()) * 1000;
+    cfg.total_timeout_ms =
+        static_cast<uint64_t>(request->total_timeout_sec()) * 1000;
   }
 
-  room_manager_.CreateRoom(request->room_id(), request->match_id(),
-                           FromProtoMode(request->mode()), red, black, cfg);
+  room_manager_->CreateRoom(request->room_id(), request->match_id(),
+                            FromProtoMode(request->mode()), red, black, cfg);
 
   response->set_code(xiangqi::common::ERR_OK);
   response->set_message("ok");
   return grpc::Status::OK;
 }
 
-grpc::Status BattleServiceImpl::GetSnapshot(grpc::ServerContext* /*context*/,
-                                            const xiangqi::internal::GetSnapshotReq* request,
-                                            xiangqi::internal::GetSnapshotResp* response) {
-  auto room = room_manager_.FindRoom(request->room_id());
+grpc::Status BattleServiceImpl::GetSnapshot(
+    grpc::ServerContext* /*context*/,
+    const xiangqi::internal::GetSnapshotReq* request,
+    xiangqi::internal::GetSnapshotResp* response) {
+  auto room = room_manager_->FindRoom(request->room_id());
   if (!room) {
     response->set_code(xiangqi::common::ERR_ROOM_NOT_FOUND);
     return grpc::Status::OK;
@@ -155,10 +163,11 @@ grpc::Status BattleServiceImpl::GetSnapshot(grpc::ServerContext* /*context*/,
   return grpc::Status::OK;
 }
 
-grpc::Status BattleServiceImpl::SubmitMove(grpc::ServerContext* /*context*/,
-                                           const xiangqi::internal::SubmitMoveReq* request,
-                                           xiangqi::internal::SubmitMoveResp* response) {
-  auto room = room_manager_.FindRoom(request->room_id());
+grpc::Status BattleServiceImpl::SubmitMove(
+    grpc::ServerContext* /*context*/,
+    const xiangqi::internal::SubmitMoveReq* request,
+    xiangqi::internal::SubmitMoveResp* response) {
+  auto room = room_manager_->FindRoom(request->room_id());
   if (!room) {
     response->set_code(xiangqi::common::ERR_ROOM_NOT_FOUND);
     response->set_message("room not found");
@@ -166,7 +175,8 @@ grpc::Status BattleServiceImpl::SubmitMove(grpc::ServerContext* /*context*/,
   }
 
   const Move move{
-      .from = Position{request->move().from().row(), request->move().from().col()},
+      .from =
+          Position{request->move().from().row(), request->move().from().col()},
       .to = Position{request->move().to().row(), request->move().to().col()},
   };
   const MoveResult res = room->SubmitMove(request->uid(), move);
@@ -207,10 +217,11 @@ grpc::Status BattleServiceImpl::SubmitMove(grpc::ServerContext* /*context*/,
   return grpc::Status::OK;
 }
 
-grpc::Status BattleServiceImpl::Resign(grpc::ServerContext* /*context*/,
-                                       const xiangqi::internal::InternalResignReq* request,
-                                       xiangqi::internal::InternalResignResp* response) {
-  auto room = room_manager_.FindRoom(request->room_id());
+grpc::Status BattleServiceImpl::Resign(
+    grpc::ServerContext* /*context*/,
+    const xiangqi::internal::InternalResignReq* request,
+    xiangqi::internal::InternalResignResp* response) {
+  auto room = room_manager_->FindRoom(request->room_id());
   if (!room) {
     response->set_code(xiangqi::common::ERR_ROOM_NOT_FOUND);
     return grpc::Status::OK;
@@ -236,7 +247,7 @@ grpc::Status BattleServiceImpl::UpdatePresence(
     grpc::ServerContext* /*context*/,
     const xiangqi::internal::UpdatePresenceReq* request,
     xiangqi::internal::UpdatePresenceResp* response) {
-  auto room = room_manager_.FindRoom(request->room_id());
+  auto room = room_manager_->FindRoom(request->room_id());
   if (!room) {
     response->set_code(xiangqi::common::ERR_ROOM_NOT_FOUND);
     return grpc::Status::OK;
@@ -281,6 +292,6 @@ grpc::Status BattleServiceImpl::StreamRoomEvents(
   return grpc::Status::OK;
 }
 
-} // namespace xiangqi
+}  // namespace xiangqi
 
-#endif // XIANGQI_HAS_GRPC
+#endif  // XIANGQI_HAS_GRPC
