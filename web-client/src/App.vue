@@ -5,6 +5,7 @@ import {
   getPieceAssetUrl,
   getSkinPreviewImageUrl,
 } from './game/boardRenderer';
+import { soundEngine } from './game/sound';
 import {
   AiDifficulty,
   type AiDifficultyValue,
@@ -55,6 +56,9 @@ const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
 const STORAGE_THEME_KEY = 'xiangqi_theme';
 
+const CANVAS_LOGICAL_WIDTH = 630;
+const CANVAS_LOGICAL_HEIGHT = 700;
+
 const DEFAULT_ELO = 1200;
 const DEFAULT_MATCH_ESTIMATED_SEC = 8;
 const SECONDS_PER_MINUTE = 60;
@@ -64,6 +68,17 @@ const LEADERBOARD_TOP_N = 20;
 const TOAST_DURATION_MS = 2_800;
 const RANDOM_NICK_MIN = 1000;
 const RANDOM_NICK_SPAN = 9000;
+
+interface DifficultyOption {
+  value: AiDifficultyValue;
+  label: string;
+}
+
+const AI_DIFFICULTY_OPTIONS: readonly DifficultyOption[] = [
+  { value: AiDifficulty.EASY, label: '入门' },
+  { value: AiDifficulty.MEDIUM, label: '进阶' },
+  { value: AiDifficulty.MASTER, label: '大师' },
+];
 
 const defaultWsUrl = (() => {
   if (typeof window === 'undefined') {
@@ -82,6 +97,8 @@ let renderer: BoardRenderer | null = null;
 const theme = ref<ThemeMode>('dark');
 const sidebarVisible = ref(true);
 const activeDrawer = ref<DrawerTab | null>(null);
+const isFullscreen = ref(false);
+const isMuted = ref(soundEngine.isMuted());
 
 const connStatus = ref<ConnectionStatus>('disconnected');
 const connNotice = ref('');
@@ -104,6 +121,7 @@ const mySkins = ref<SkinLoadout>({
 });
 
 const selectedAiDifficulty = ref<AiDifficultyValue>(AiDifficulty.MEDIUM);
+const pendingNewPvE = ref(false);
 const shopCategory = ref<SkinCategoryValue>(SkinCategory.UNSPECIFIED);
 const shopItems = ref<SkinItem[]>([]);
 const pendingOrderNos = ref<Record<number, string>>({});
@@ -163,6 +181,11 @@ function toggleTheme(): void {
   applyTheme(theme.value === 'dark' ? 'light' : 'dark');
 }
 
+function toggleSound(): void {
+  isMuted.value = soundEngine.toggleMuted();
+  showToast(isMuted.value ? '已静音' : '音效已开启');
+}
+
 function toggleDrawer(tab: DrawerTab): void {
   if (activeDrawer.value === tab) {
     activeDrawer.value = null;
@@ -180,6 +203,49 @@ function toggleSidebar(): void {
   sidebarVisible.value = !sidebarVisible.value;
   if (!sidebarVisible.value) {
     activeDrawer.value = null;
+  }
+}
+
+function enterFullscreen(): void {
+  isFullscreen.value = true;
+  activeDrawer.value = null;
+  const el = document.documentElement;
+  if (typeof el.requestFullscreen === 'function' && !document.fullscreenElement) {
+    void el.requestFullscreen().catch(() => {
+      // Fallback gracefully to full-viewport CSS focus mode.
+    });
+  }
+}
+
+function exitFullscreen(): void {
+  isFullscreen.value = false;
+  if (
+    document.fullscreenElement &&
+    typeof document.exitFullscreen === 'function'
+  ) {
+    void document.exitFullscreen().catch(() => {
+      // Ignore exitFullscreen rejection.
+    });
+  }
+}
+
+function toggleFullscreen(): void {
+  if (isFullscreen.value) {
+    exitFullscreen();
+  } else {
+    enterFullscreen();
+  }
+}
+
+function handleFullscreenChange(): void {
+  if (!document.fullscreenElement && isFullscreen.value) {
+    isFullscreen.value = false;
+  }
+}
+
+function handleWindowKeyDown(ev: KeyboardEvent): void {
+  if (ev.key === 'Escape' && isFullscreen.value) {
+    exitFullscreen();
   }
 }
 
@@ -209,6 +275,23 @@ const hasActiveRoom = computed(
   () => snapshot.value !== null && snapshot.value.state !== RoomState.FINISHED,
 );
 
+const isPvERoom = computed(() => {
+  if (!snapshot.value) return false;
+  return (
+    snapshot.value.room_id.startsWith('PVE-') ||
+    snapshot.value.red_player.uid < 0 ||
+    snapshot.value.black_player.uid < 0
+  );
+});
+
+const canUndo = computed(
+  () =>
+    snapshot.value !== null &&
+    snapshot.value.state === RoomState.PLAYING &&
+    isPvERoom.value &&
+    snapshot.value.move_count > 0,
+);
+
 const isUnlimitedGame = computed(() => {
   if (!snapshot.value) return false;
   return (
@@ -231,6 +314,11 @@ const bottomSide = computed<SideValue>(() =>
   perspective.value === Side.BLACK ? Side.BLACK : Side.RED,
 );
 
+interface CapturedItem {
+  type: PieceTypeValue;
+  wasHidden: boolean;
+}
+
 interface SeatBarData {
   side: SideValue;
   sideLabel: string;
@@ -240,7 +328,7 @@ interface SeatBarData {
   isTurn: boolean;
   stepLeftMs: number;
   totalLeftMs: number;
-  capturedPieces: PieceTypeValue[];
+  capturedItems: CapturedItem[];
   capturedSide: SideValue;
   capturedSkinId: number;
 }
@@ -254,11 +342,20 @@ function buildSeatBar(side: SideValue): SeatBarData {
       : snap.black_player
     : undefined;
   const seated = Boolean(player && player.uid !== 0);
-  const capturedPieces = snap
+  const rawCaptured = snap
     ? isRed
       ? snap.red_captured || []
       : snap.black_captured || []
     : [];
+  const rawHiddenFlags = snap
+    ? isRed
+      ? snap.red_captured_hidden || []
+      : snap.black_captured_hidden || []
+    : [];
+  const capturedItems: CapturedItem[] = rawCaptured.map((pt, idx) => ({
+    type: pt,
+    wasHidden: Boolean(rawHiddenFlags[idx] ?? pt === PieceType.HIDDEN),
+  }));
   const capturedSide: SideValue = isRed ? Side.BLACK : Side.RED;
   const capturedSkinId =
     capturedSide === Side.RED ? redPieceSkinId.value : blackPieceSkinId.value;
@@ -278,7 +375,7 @@ function buildSeatBar(side: SideValue): SeatBarData {
     ),
     stepLeftMs: isRed ? redStepLeftMs.value : blackStepLeftMs.value,
     totalLeftMs: isRed ? redTotalLeftMs.value : blackTotalLeftMs.value,
-    capturedPieces,
+    capturedItems,
     capturedSide,
     capturedSkinId,
   };
@@ -295,7 +392,9 @@ const visibleChatMessages = computed<ChatBroadcast[]>(() =>
 
 const boardStatusText = computed(() => {
   if (!snapshot.value) {
-    return loggedIn.value ? '选择「匹配」或「人机」开始对局' : '请在右侧「账号」登录开始对局';
+    return loggedIn.value
+      ? '选择「匹配」或右侧「新对局」开始对弈'
+      : '请在右侧「账号」登录开始对局';
   }
   if (snapshot.value.state === RoomState.WAITING) {
     return `房间 ${snapshot.value.room_id} · 等待对手加入`;
@@ -386,7 +485,9 @@ const settlementSummary = computed(() => {
 });
 
 const showConnectionBanner = computed(
-  () => connStatus.value === 'kicked' || (connStatus.value === 'disconnected' && connNotice.value !== ''),
+  () =>
+    connStatus.value === 'kicked' ||
+    (connStatus.value === 'disconnected' && connNotice.value !== ''),
 );
 
 function formatSignedDelta(delta: number): string {
@@ -510,6 +611,7 @@ function handleEnvelope(env: WsEnvelope): void {
     }
     if (env.cmd === CmdId.MATCH_START_RESP) {
       isMatching.value = false;
+      pendingNewPvE.value = false;
       stopMatchTimer();
     }
     if (env.cmd === CmdId.SHOP_BUY_REQ || env.cmd === CmdId.SHOP_BUY_RESP) {
@@ -573,11 +675,13 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.MATCH_FOUND_NOTIFY: {
       const found = env.payload as MatchFoundNotify;
       isMatching.value = false;
+      pendingNewPvE.value = false;
       stopMatchTimer();
       lastMove.value = null;
       isCheck.value = false;
       lastSettlement.value = null;
       roomMessages.value = [];
+      renderer?.cancelAnimations();
       if (found.match_id) {
         lastMatchId.value = found.match_id;
       }
@@ -616,20 +720,30 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.ROOM_SNAPSHOT_NOTIFY: {
       const snap = env.payload as RoomSnapshot;
+      const prevMoveCount = snapshot.value?.move_count ?? 0;
       const isNewRoom =
         !snapshot.value || snapshot.value.room_id !== snap.room_id;
+      const isUndoReset = !isNewRoom && snap.move_count < prevMoveCount;
       snapshot.value = snap;
       if (snap.match_id) {
         lastMatchId.value = snap.match_id;
       }
       selectedPos.value = null;
       syncClocksFromSnapshot(snap);
+      if (isNewRoom || isUndoReset) {
+        renderer?.cancelAnimations();
+        lastMove.value = null;
+        isCheck.value = false;
+      }
       if (isNewRoom) {
         roomMessages.value = [];
         lastSettlement.value = null;
         if (activeDrawer.value === 'create' || activeDrawer.value === 'join') {
           activeDrawer.value = null;
         }
+      } else if (isUndoReset) {
+        soundEngine.playSelect();
+        showToast('已悔棋');
       }
       if (snap.state !== RoomState.PLAYING) {
         isCheck.value = false;
@@ -640,6 +754,20 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.MOVE_BROADCAST: {
       const bc = env.payload as MoveBroadcast;
+      const movedPiece = bc.snapshot.pieces.find(
+        (p) => p.row === bc.move.to.row && p.col === bc.move.to.col,
+      );
+      if (movedPiece && renderer) {
+        renderer.animateMove({
+          from: bc.move.from,
+          to: bc.move.to,
+          side: movedPiece.side,
+          finalType: movedPiece.type,
+          revealed: bc.revealed,
+          finalIsHidden: movedPiece.is_hidden,
+        });
+      }
+
       snapshot.value = bc.snapshot;
       if (bc.snapshot.match_id) {
         lastMatchId.value = bc.snapshot.match_id;
@@ -649,6 +777,17 @@ function handleEnvelope(env: WsEnvelope): void {
       isCheck.value = bc.is_check;
       syncClocksFromSnapshot(bc.snapshot);
       redrawBoard();
+
+      if (bc.revealed) {
+        soundEngine.playReveal(bc.captured);
+      } else if (bc.captured) {
+        soundEngine.playCapture();
+      } else {
+        soundEngine.playMove();
+      }
+      if (bc.is_check) {
+        soundEngine.playCheck();
+      }
       break;
     }
 
@@ -690,6 +829,10 @@ function handleEnvelope(env: WsEnvelope): void {
       requestLeaderboard();
       requestShopList();
       redrawBoard();
+      if (pendingNewPvE.value) {
+        pendingNewPvE.value = false;
+        handleStartPvE();
+      }
       break;
     }
 
@@ -734,6 +877,7 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.KICK_OUT_NOTIFY: {
       loggedIn.value = false;
       isMatching.value = false;
+      pendingNewPvE.value = false;
       stopMatchTimer();
       connNotice.value = env.message || '账号已在其他设备登录';
       break;
@@ -747,6 +891,7 @@ const wsClient = new WsClient({
     connNotice.value = status === 'connected' ? '' : detail || '';
     if (status === 'disconnected') {
       isMatching.value = false;
+      pendingNewPvE.value = false;
       stopMatchTimer();
       return;
     }
@@ -777,6 +922,9 @@ function handleLogin(): void {
 
 function ensureLoggedIn(): boolean {
   if (loggedIn.value) return true;
+  if (isFullscreen.value) {
+    exitFullscreen();
+  }
   activeDrawer.value = 'account';
   showToast('请先登录账号');
   return false;
@@ -802,6 +950,29 @@ function handleStartPvE(): void {
     match_type: MatchType.PVE_AI,
     ai_difficulty: selectedAiDifficulty.value,
   });
+}
+
+function handleNewPvEGame(): void {
+  if (!ensureLoggedIn()) return;
+  if (isMatching.value) {
+    showToast('请先取消当前匹配');
+    return;
+  }
+  if (!hasActiveRoom.value) {
+    handleStartPvE();
+    return;
+  }
+  if (isPvERoom.value && snapshot.value) {
+    pendingNewPvE.value = true;
+    wsClient.send(CmdId.RESIGN_REQ, { room_id: snapshot.value.room_id });
+    return;
+  }
+  showToast('排位对局进行中，请先结束当前对局');
+}
+
+function handleUndo(): void {
+  if (!snapshot.value || !canUndo.value) return;
+  wsClient.send(CmdId.UNDO_REQ, { room_id: snapshot.value.room_id });
 }
 
 function handleCancelMatch(): void {
@@ -835,6 +1006,7 @@ function handleJoinRoom(): void {
 
 function handleResign(): void {
   if (!snapshot.value || snapshot.value.state !== RoomState.PLAYING) return;
+  pendingNewPvE.value = false;
   wsClient.send(CmdId.RESIGN_REQ, { room_id: snapshot.value.room_id });
 }
 
@@ -873,7 +1045,17 @@ function handleBoardClick(ev: MouseEvent): void {
   );
 
   if (clickedPiece && clickedPiece.side === mySide.value) {
+    if (
+      selectedPos.value &&
+      selectedPos.value.row === pos.row &&
+      selectedPos.value.col === pos.col
+    ) {
+      selectedPos.value = null;
+      redrawBoard();
+      return;
+    }
     selectedPos.value = pos;
+    soundEngine.playSelect();
     redrawBoard();
     return;
   }
@@ -892,10 +1074,24 @@ function handleCapturedImageSrc(
   side: SideValue,
   pieceType: PieceTypeValue,
 ): string {
-  return getPieceAssetUrl(skinId, side, pieceType, pieceType === PieceType.HIDDEN);
+  return getPieceAssetUrl(
+    skinId,
+    side,
+    pieceType,
+    pieceType === PieceType.HIDDEN,
+  );
 }
 
-watch([perspective, activeBoardSkinId, redPieceSkinId, blackPieceSkinId], () => {
+watch([activeBoardSkinId, redPieceSkinId, blackPieceSkinId], () => {
+  renderer?.preloadSkin(
+    activeBoardSkinId.value,
+    redPieceSkinId.value,
+    blackPieceSkinId.value,
+  );
+  redrawBoard();
+});
+
+watch(perspective, () => {
   redrawBoard();
 });
 
@@ -930,8 +1126,16 @@ onMounted(() => {
 
   if (canvasRef.value) {
     renderer = new BoardRenderer(canvasRef.value, () => redrawBoard());
+    renderer.preloadSkin(
+      activeBoardSkinId.value,
+      redPieceSkinId.value,
+      blackPieceSkinId.value,
+    );
     renderer.drawEmptyBoard(Side.RED, activeBoardSkinId.value);
   }
+
+  document.addEventListener('fullscreenchange', handleFullscreenChange);
+  window.addEventListener('keydown', handleWindowKeyDown);
 
   clockTimer = window.setInterval(() => {
     if (
@@ -965,14 +1169,22 @@ onBeforeUnmount(() => {
     window.clearTimeout(toastTimer);
   }
   stopMatchTimer();
+  document.removeEventListener('fullscreenchange', handleFullscreenChange);
+  window.removeEventListener('keydown', handleWindowKeyDown);
+  renderer?.destroy();
+  renderer = null;
   wsClient.disconnect();
 });
 </script>
 
 <template>
-  <div class="app-root" :data-theme="theme">
-    <!-- Minimalist top navigation bar -->
-    <header class="nav-bar">
+  <div
+    class="app-root"
+    :class="{ 'is-fullscreen': isFullscreen }"
+    :data-theme="theme"
+  >
+    <!-- Ultra-minimal top navigation bar -->
+    <header v-if="!isFullscreen" class="nav-bar">
       <div class="nav-left">
         <span class="brand">Xiangqi Arena</span>
 
@@ -988,44 +1200,6 @@ onBeforeUnmount(() => {
           <button v-else class="nav-btn active" @click="handleCancelMatch">
             取消匹配 {{ matchElapsedSec }}s
           </button>
-
-          <div class="nav-pve-group">
-            <select
-              v-model.number="selectedAiDifficulty"
-              class="nav-select"
-              :disabled="isMatching || hasActiveRoom"
-              aria-label="人机难度"
-            >
-              <option :value="AiDifficulty.EASY">入门</option>
-              <option :value="AiDifficulty.MEDIUM">进阶</option>
-              <option :value="AiDifficulty.MASTER">大师</option>
-            </select>
-            <button
-              class="nav-btn"
-              :disabled="isMatching || hasActiveRoom"
-              @click="handleStartPvE"
-            >
-              人机
-            </button>
-          </div>
-
-          <button
-            class="nav-btn"
-            :disabled="!snapshot || snapshot.state !== RoomState.PLAYING"
-            @click="handleResign"
-          >
-            认输
-          </button>
-
-          <button class="nav-btn" @click="manualFlip = !manualFlip">翻转</button>
-
-          <button
-            class="nav-btn"
-            :disabled="!exportableMatchId"
-            @click="handleSaveReplay"
-          >
-            保存棋谱
-          </button>
         </div>
       </div>
 
@@ -1039,7 +1213,6 @@ onBeforeUnmount(() => {
           :aria-label="theme === 'dark' ? '切换浅色' : '切换深色'"
           @click="toggleTheme"
         >
-          <!-- Sun icon (shown in dark mode) -->
           <svg
             v-if="theme === 'dark'"
             viewBox="0 0 24 24"
@@ -1054,7 +1227,6 @@ onBeforeUnmount(() => {
               d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
             />
           </svg>
-          <!-- Moon icon (shown in light mode) -->
           <svg
             v-else
             viewBox="0 0 24 24"
@@ -1091,7 +1263,7 @@ onBeforeUnmount(() => {
     </header>
 
     <!-- Gentle banner only when actually disconnected or kicked -->
-    <div v-if="showConnectionBanner" class="notice-bar">
+    <div v-if="showConnectionBanner && !isFullscreen" class="notice-bar">
       <span>{{ connNotice }}</span>
       <button
         v-if="connStatus === 'kicked'"
@@ -1104,129 +1276,336 @@ onBeforeUnmount(() => {
 
     <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
 
-    <!-- Centered main play stage -->
+    <!-- Centered main play stage: enlarged board + close-by right action toolbar -->
     <main class="stage-wrap" @click.self="activeDrawer = null">
-      <div class="board-column">
-        <!-- Subtle status line above board -->
-        <div class="status-line" :class="{ check: isCheck }">
-          <span>{{ boardStatusText }}</span>
-          <span v-if="snapshot?.room_id" class="room-tag">
-            #{{ snapshot.room_id }}
-          </span>
-        </div>
-
-        <!-- Top player bar + compact mini captured pieces (ref/3.jpg) -->
-        <div class="player-bar" :class="{ active: topSeat.isTurn }">
-          <div class="player-left">
-            <div class="avatar-circle" :data-side="topSeat.side">
-              {{ topSeat.sideLabel }}
-            </div>
-            <div class="player-info">
-              <div class="player-name-row">
-                <span class="player-name">{{ topSeat.nickname }}</span>
-                <span
-                  v-if="topSeat.seated"
-                  class="presence-dot"
-                  :class="{ online: topSeat.online }"
-                />
-              </div>
-              <div class="captured-strip">
-                <img
-                  v-for="(pt, idx) in topSeat.capturedPieces"
-                  :key="`top-cap-${idx}`"
-                  :src="
-                    handleCapturedImageSrc(
-                      topSeat.capturedSkinId,
-                      topSeat.capturedSide,
-                      pt,
-                    )
-                  "
-                  :alt="
-                    pieceLabel(
-                      topSeat.capturedSide,
-                      pt,
-                      pt === PieceType.HIDDEN,
-                    )
-                  "
-                  class="captured-mini"
-                  :class="{ hidden: pt === PieceType.HIDDEN }"
-                />
-              </div>
-            </div>
+      <div class="stage-play-area">
+        <div class="board-column">
+          <!-- Subtle status line above board (no room tag) -->
+          <div class="status-line" :class="{ check: isCheck }">
+            <span>{{ boardStatusText }}</span>
           </div>
 
-          <div v-if="snapshot && topSeat.seated" class="clock-area">
-            <span v-if="isUnlimitedGame" class="unlimited-tag">不限时</span>
-            <span v-else class="clock-text">
-              {{ formatMs(topSeat.stepLeftMs) }} · {{ formatMs(topSeat.totalLeftMs) }}
-            </span>
-          </div>
-        </div>
-
-        <!-- Static-asset wooden Xiangqi/Jieqi canvas -->
-        <div class="board-frame">
-          <canvas
-            ref="canvasRef"
-            width="540"
-            height="600"
-            @click="handleBoardClick"
-          />
-        </div>
-
-        <!-- Bottom player bar + compact mini captured pieces (ref/3.jpg) -->
-        <div class="player-bar" :class="{ active: bottomSeat.isTurn }">
-          <div class="player-left">
-            <div class="avatar-circle" :data-side="bottomSeat.side">
-              {{ bottomSeat.sideLabel }}
+          <!-- Top player bar + compact mini captured pieces (ref/3.jpg) -->
+          <div class="player-bar" :class="{ active: topSeat.isTurn }">
+            <div class="player-left">
+              <div class="avatar-circle" :data-side="topSeat.side">
+                {{ topSeat.sideLabel }}
+              </div>
+              <div class="player-info">
+                <div class="player-name-row">
+                  <span class="player-name">{{ topSeat.nickname }}</span>
+                  <span
+                    v-if="topSeat.seated"
+                    class="presence-dot"
+                    :class="{ online: topSeat.online }"
+                  />
+                </div>
+                <div class="captured-strip">
+                  <img
+                    v-for="(item, idx) in topSeat.capturedItems"
+                    :key="`top-cap-${idx}`"
+                    :src="
+                      handleCapturedImageSrc(
+                        topSeat.capturedSkinId,
+                        topSeat.capturedSide,
+                        item.type,
+                      )
+                    "
+                    :alt="
+                      pieceLabel(
+                        topSeat.capturedSide,
+                        item.type,
+                        item.type === PieceType.HIDDEN,
+                      )
+                    "
+                    :title="
+                      item.wasHidden
+                        ? `暗吃：${pieceLabel(topSeat.capturedSide, item.type, false)}`
+                        : pieceLabel(topSeat.capturedSide, item.type, false)
+                    "
+                    class="captured-mini"
+                    :class="{ 'was-hidden': item.wasHidden }"
+                  />
+                </div>
+              </div>
             </div>
-            <div class="player-info">
-              <div class="player-name-row">
-                <span class="player-name">{{ bottomSeat.nickname }}</span>
-                <span
-                  v-if="bottomSeat.seated"
-                  class="presence-dot"
-                  :class="{ online: bottomSeat.online }"
-                />
-              </div>
-              <div class="captured-strip">
-                <img
-                  v-for="(pt, idx) in bottomSeat.capturedPieces"
-                  :key="`bot-cap-${idx}`"
-                  :src="
-                    handleCapturedImageSrc(
-                      bottomSeat.capturedSkinId,
-                      bottomSeat.capturedSide,
-                      pt,
-                    )
-                  "
-                  :alt="
-                    pieceLabel(
-                      bottomSeat.capturedSide,
-                      pt,
-                      pt === PieceType.HIDDEN,
-                    )
-                  "
-                  class="captured-mini"
-                  :class="{ hidden: pt === PieceType.HIDDEN }"
-                />
-              </div>
+
+            <div
+              v-if="snapshot && topSeat.seated && !isUnlimitedGame"
+              class="clock-area"
+            >
+              <span class="clock-text">
+                {{ formatMs(topSeat.stepLeftMs) }} ·
+                {{ formatMs(topSeat.totalLeftMs) }}
+              </span>
             </div>
           </div>
 
-          <div v-if="snapshot && bottomSeat.seated" class="clock-area">
-            <span v-if="isUnlimitedGame" class="unlimited-tag">不限时</span>
-            <span v-else class="clock-text">
-              {{ formatMs(bottomSeat.stepLeftMs) }} ·
-              {{ formatMs(bottomSeat.totalLeftMs) }}
-            </span>
+          <!-- Enlarged static-asset wooden Xiangqi/Jieqi canvas -->
+          <div class="board-frame">
+            <canvas
+              ref="canvasRef"
+              :width="CANVAS_LOGICAL_WIDTH"
+              :height="CANVAS_LOGICAL_HEIGHT"
+              @click="handleBoardClick"
+            />
+          </div>
+
+          <!-- Bottom player bar + compact mini captured pieces (ref/3.jpg) -->
+          <div class="player-bar" :class="{ active: bottomSeat.isTurn }">
+            <div class="player-left">
+              <div class="avatar-circle" :data-side="bottomSeat.side">
+                {{ bottomSeat.sideLabel }}
+              </div>
+              <div class="player-info">
+                <div class="player-name-row">
+                  <span class="player-name">{{ bottomSeat.nickname }}</span>
+                  <span
+                    v-if="bottomSeat.seated"
+                    class="presence-dot"
+                    :class="{ online: bottomSeat.online }"
+                  />
+                </div>
+                <div class="captured-strip">
+                  <img
+                    v-for="(item, idx) in bottomSeat.capturedItems"
+                    :key="`bot-cap-${idx}`"
+                    :src="
+                      handleCapturedImageSrc(
+                        bottomSeat.capturedSkinId,
+                        bottomSeat.capturedSide,
+                        item.type,
+                      )
+                    "
+                    :alt="
+                      pieceLabel(
+                        bottomSeat.capturedSide,
+                        item.type,
+                        item.type === PieceType.HIDDEN,
+                      )
+                    "
+                    :title="
+                      item.wasHidden
+                        ? `暗吃：${pieceLabel(bottomSeat.capturedSide, item.type, false)}`
+                        : pieceLabel(bottomSeat.capturedSide, item.type, false)
+                    "
+                    class="captured-mini"
+                    :class="{ 'was-hidden': item.wasHidden }"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div
+              v-if="snapshot && bottomSeat.seated && !isUnlimitedGame"
+              class="clock-area"
+            >
+              <span class="clock-text">
+                {{ formatMs(bottomSeat.stepLeftMs) }} ·
+                {{ formatMs(bottomSeat.totalLeftMs) }}
+              </span>
+            </div>
           </div>
         </div>
+
+        <!-- Dedicated minimalist action column flush to the right of the board -->
+        <aside class="board-toolbar" aria-label="对局功能栏">
+          <div class="difficulty-group" role="group" aria-label="难度选择">
+            <span class="toolbar-group-label">难度</span>
+            <button
+              v-for="opt in AI_DIFFICULTY_OPTIONS"
+              :key="opt.value"
+              class="diff-pill"
+              :class="{ active: selectedAiDifficulty === opt.value }"
+              @click="selectedAiDifficulty = opt.value"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+
+          <div class="toolbar-divider" />
+
+          <button
+            class="tool-btn"
+            :disabled="isMatching"
+            title="按当前难度开始新的人机对局"
+            @click="handleNewPvEGame"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="12" cy="12" r="9" />
+              <line x1="12" y1="8" x2="12" y2="16" />
+              <line x1="8" y1="12" x2="16" y2="12" />
+            </svg>
+            <span>新对局</span>
+          </button>
+
+          <button
+            class="tool-btn"
+            :disabled="!canUndo"
+            title="人机悔棋"
+            @click="handleUndo"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="9 14 4 9 9 4" />
+              <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+            </svg>
+            <span>悔棋</span>
+          </button>
+
+          <button
+            class="tool-btn"
+            :disabled="!snapshot || snapshot.state !== RoomState.PLAYING"
+            title="认输"
+            @click="handleResign"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" />
+              <line x1="4" y1="22" x2="4" y2="15" />
+            </svg>
+            <span>认输</span>
+          </button>
+
+          <button
+            class="tool-btn"
+            title="翻转棋盘视角"
+            @click="manualFlip = !manualFlip"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="17 1 21 5 17 9" />
+              <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+              <polyline points="7 23 3 19 7 15" />
+              <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+            </svg>
+            <span>翻转</span>
+          </button>
+
+          <button
+            class="tool-btn"
+            :disabled="!exportableMatchId"
+            title="保存棋谱 JSON"
+            @click="handleSaveReplay"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span>保存</span>
+          </button>
+
+          <button
+            class="tool-btn"
+            :class="{ active: isFullscreen }"
+            :title="isFullscreen ? '退出全屏 (Esc)' : '全屏专注对弈'"
+            @click="toggleFullscreen"
+          >
+            <svg
+              v-if="!isFullscreen"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="15 3 21 3 21 9" />
+              <polyline points="9 21 3 21 3 15" />
+              <line x1="21" y1="3" x2="14" y2="10" />
+              <line x1="3" y1="21" x2="10" y2="14" />
+            </svg>
+            <svg
+              v-else
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="4 14 10 14 10 20" />
+              <polyline points="20 10 14 10 14 4" />
+              <line x1="14" y1="10" x2="21" y2="3" />
+              <line x1="3" y1="21" x2="10" y2="14" />
+            </svg>
+            <span>{{ isFullscreen ? '退出' : '全屏' }}</span>
+          </button>
+
+          <button
+            class="tool-btn"
+            :class="{ muted: isMuted }"
+            :title="isMuted ? '开启音效' : '静音'"
+            @click="toggleSound"
+          >
+            <svg
+              v-if="!isMuted"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            </svg>
+            <svg
+              v-else
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <line x1="23" y1="9" x2="17" y2="15" />
+              <line x1="17" y1="9" x2="23" y2="15" />
+            </svg>
+            <span>{{ isMuted ? '静音' : '音效' }}</span>
+          </button>
+        </aside>
       </div>
     </main>
 
-    <!-- Transparent monochrome vector right sidebar (default visible) -->
+    <!-- Transparent monochrome vector outer right sidebar -->
     <nav
-      v-if="sidebarVisible"
+      v-if="sidebarVisible && !isFullscreen"
       class="vector-sidebar"
       aria-label="功能侧栏"
     >
@@ -1351,7 +1730,7 @@ onBeforeUnmount(() => {
     </nav>
 
     <!-- Restrained translucent side drawer -->
-    <aside v-if="activeDrawer" class="side-drawer">
+    <aside v-if="activeDrawer && !isFullscreen" class="side-drawer">
       <div class="drawer-header">
         <span class="drawer-title">
           {{
@@ -1416,7 +1795,9 @@ onBeforeUnmount(() => {
 
       <!-- Create room drawer -->
       <div v-else-if="activeDrawer === 'create'" class="drawer-body">
-        <p class="drawer-desc">创建手动对局房间（执红先手），将房间号发给好友即可对弈。</p>
+        <p class="drawer-desc">
+          创建手动对局房间（执红先手），将房间号发给好友即可对弈。
+        </p>
         <div class="form-stack">
           <input
             v-model="createRoomIdInput"
@@ -1538,7 +1919,7 @@ onBeforeUnmount(() => {
             @keyup.enter="handleSendChat"
           />
           <button
-            class="solid-btn compact"
+            class="solid-btn compact send-btn"
             :disabled="!loggedIn"
             @click="handleSendChat"
           >
@@ -1632,9 +2013,9 @@ onBeforeUnmount(() => {
   --bg-drawer: rgba(24, 26, 31, 0.92);
   --bg-input: #14161a;
   --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-active: rgba(255, 255, 255, 0.11);
+  --bg-active: rgba(255, 255, 255, 0.12);
   --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-strong: rgba(255, 255, 255, 0.18);
   --text-primary: #e4e5e7;
   --text-secondary: #9ba0a9;
   --text-muted: #6f747d;
@@ -1662,7 +2043,7 @@ onBeforeUnmount(() => {
   --bg-hover: rgba(0, 0, 0, 0.05);
   --bg-active: rgba(0, 0, 0, 0.09);
   --border-subtle: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.16);
+  --border-strong: rgba(0, 0, 0, 0.18);
   --text-primary: #18191c;
   --text-secondary: #555961;
   --text-muted: #7c818a;
@@ -1673,9 +2054,9 @@ onBeforeUnmount(() => {
   --check-accent: #a6342c;
 }
 
-/* Minimalist top bar (50px) */
+/* Minimalist top bar (48px) */
 .nav-bar {
-  height: 50px;
+  height: 48px;
   padding: 0 20px;
   display: flex;
   align-items: center;
@@ -1692,9 +2073,8 @@ onBeforeUnmount(() => {
 .nav-left {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 16px;
   min-width: 0;
-  overflow-x: auto;
 }
 
 .brand {
@@ -1711,39 +2091,9 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
-.nav-pve-group {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  overflow: hidden;
-}
-
-.nav-pve-group .nav-btn {
-  border: none;
-  border-radius: 0;
-  border-left: 1px solid var(--border-subtle);
-}
-
-.nav-select {
-  height: 30px;
-  padding: 0 8px;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  cursor: pointer;
-  outline: none;
-}
-
-.nav-select option {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-}
-
 .nav-btn {
   height: 30px;
-  padding: 0 11px;
+  padding: 0 12px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
   background: transparent;
@@ -1835,7 +2185,7 @@ onBeforeUnmount(() => {
 
 .toast-pill {
   position: fixed;
-  top: 62px;
+  top: 58px;
   left: 50%;
   transform: translateX(-50%);
   padding: 6px 14px;
@@ -1844,30 +2194,43 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
   font-size: 12px;
-  z-index: 40;
+  z-index: 50;
   pointer-events: none;
 }
 
-/* Centered main board stage */
+.app-root.is-fullscreen .toast-pill {
+  top: 14px;
+}
+
+/* Centered main play stage */
 .stage-wrap {
   flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 14px 72px 22px 20px;
+  padding: 12px 76px 18px 20px;
 }
 
+.stage-play-area {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  max-width: 100%;
+}
+
+/* Enlarged default board (strict 9:10 ratio, gracefully responsive) */
 .board-column {
-  width: min(540px, 100%);
+  width: min(630px, calc(min(78vh, 660px) * 0.9), calc(100vw - 170px));
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .status-line {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   font-size: 12px;
   color: var(--text-secondary);
   padding: 0 2px;
@@ -1879,18 +2242,13 @@ onBeforeUnmount(() => {
   font-weight: 500;
 }
 
-.room-tag {
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
 /* Compact top & bottom player bars with mini captured piece strip (ref/3.jpg) */
 .player-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 7px 10px;
+  padding: 6px 10px;
   border-radius: 8px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -1910,13 +2268,13 @@ onBeforeUnmount(() => {
 }
 
 .avatar-circle {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   flex-shrink: 0;
   background: var(--bg-hover);
@@ -1931,7 +2289,7 @@ onBeforeUnmount(() => {
 .player-info {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
   flex: 1;
 }
@@ -1977,11 +2335,13 @@ onBeforeUnmount(() => {
   display: block;
   object-fit: contain;
   user-select: none;
+  border-radius: 50%;
 }
 
-.captured-mini.hidden {
-  filter: brightness(0.62) saturate(0.55);
-  opacity: 0.82;
+/* Captured unrevealed pieces show real face with darkened wood tint (ref/3.jpg) */
+.captured-mini.was-hidden {
+  filter: brightness(0.66) contrast(1.06) saturate(0.86);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
 }
 
 .clock-area {
@@ -1989,11 +2349,6 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-}
-
-.unlimited-tag {
-  color: var(--text-muted);
-  font-size: 12px;
 }
 
 .clock-text {
@@ -2013,10 +2368,139 @@ onBeforeUnmount(() => {
   height: auto !important;
   border-radius: 6px;
   cursor: pointer;
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.36);
 }
 
-/* Transparent monochrome vector right sidebar */
+/* Dedicated minimalist board-right toolbar */
+.board-toolbar {
+  width: 66px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 10px 6px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.difficulty-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.toolbar-group-label {
+  font-size: 10px;
+  text-align: center;
+  color: var(--text-muted);
+  letter-spacing: 0.06em;
+  margin-bottom: 1px;
+}
+
+.diff-pill {
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.diff-pill:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.diff-pill.active {
+  color: var(--text-primary);
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+  font-weight: 500;
+}
+
+.toolbar-divider {
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--border-subtle);
+}
+
+.tool-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 2px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--icon-color);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.tool-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.tool-btn:hover:not(:disabled) {
+  color: var(--icon-hover);
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.tool-btn.active {
+  color: var(--icon-hover);
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+}
+
+.tool-btn.muted {
+  color: var(--text-muted);
+}
+
+.tool-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+}
+
+/* Fullscreen focus mode: board + compact bars scale proportionally to fill viewport */
+.app-root.is-fullscreen {
+  height: 100vh;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+.app-root.is-fullscreen .stage-wrap {
+  height: 100vh;
+  padding: 10px 16px;
+  box-sizing: border-box;
+}
+
+.app-root.is-fullscreen .board-column {
+  width: min(calc((100vh - 144px) * 0.9), calc(100vw - 112px));
+  gap: 6px;
+}
+
+.app-root.is-fullscreen .player-bar {
+  padding: 5px 10px;
+}
+
+.app-root.is-fullscreen .board-toolbar {
+  background: var(--bg-drawer);
+  backdrop-filter: blur(12px);
+}
+
+/* Transparent monochrome vector outer right sidebar */
 .vector-sidebar {
   position: fixed;
   right: 12px;
@@ -2065,7 +2549,7 @@ onBeforeUnmount(() => {
 /* Translucent floating drawer beside the right sidebar */
 .side-drawer {
   position: fixed;
-  top: 64px;
+  top: 60px;
   right: 72px;
   bottom: 20px;
   width: min(320px, calc(100vw - 92px));
@@ -2168,6 +2652,7 @@ onBeforeUnmount(() => {
 
 .field-input {
   width: 100%;
+  min-width: 0;
   box-sizing: border-box;
   height: 34px;
   padding: 0 10px;
@@ -2193,11 +2678,13 @@ onBeforeUnmount(() => {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .solid-btn.compact {
   height: 30px;
-  padding: 0 10px;
+  padding: 0 12px;
   font-size: 12px;
 }
 
@@ -2215,6 +2702,7 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   font-size: 12px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .ghost-btn:hover:not(:disabled) {
@@ -2312,7 +2800,20 @@ onBeforeUnmount(() => {
 
 .chat-compose {
   display: flex;
+  align-items: center;
   gap: 6px;
+}
+
+.chat-compose .field-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-compose .send-btn {
+  height: 34px;
+  padding: 0 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .shop-list {
@@ -2372,9 +2873,36 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
-@media (max-width: 680px) {
+@media (max-width: 780px) {
   .stage-wrap {
-    padding: 12px 60px 18px 10px;
+    padding: 10px 60px 16px 10px;
+  }
+  .stage-play-area {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .board-column {
+    width: min(560px, calc(100vw - 74px));
+  }
+  .board-toolbar {
+    width: auto;
+    max-width: 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+    padding: 6px 8px;
+  }
+  .difficulty-group {
+    flex-direction: row;
+    align-items: center;
+  }
+  .toolbar-divider {
+    width: 1px;
+    height: 24px;
+    margin: 0 2px;
+  }
+  .tool-btn {
+    padding: 4px 6px;
   }
   .vector-sidebar {
     right: 6px;

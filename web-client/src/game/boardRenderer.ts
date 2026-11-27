@@ -8,21 +8,46 @@ import {
   Side,
   type SideValue,
   type VisiblePiece,
-  pieceLabel,
 } from './types';
 
 const BOARD_ROWS = 10;
 const BOARD_COLS = 9;
 const MAX_ROW_INDEX = BOARD_ROWS - 1;
 const MAX_COL_INDEX = BOARD_COLS - 1;
+const BASE_PAD_RATIO_X = 48 / 540;
+const BASE_PAD_RATIO_Y = 48 / 600;
 const HIT_RADIUS_RATIO = 0.48;
 const PIECE_DRAW_RATIO = 0.94;
 const LAST_MOVE_ORIGIN_RATIO = 0.24;
 const LAST_MOVE_DEST_RATIO = 0.46;
 const SELECTION_RING_RATIO = 0.47;
 const CHECK_RING_RATIO = 0.48;
-const MAX_DPR = 2;
+const MAX_DPR = 2.5;
 const SKINS_BASE_PATH = '/assets/skins';
+
+const SELECT_LIFT_DURATION_MS = 140;
+const SELECT_LIFT_MAX_PX = 6;
+const SELECT_SCALE_BOOST = 0.07;
+
+const MOVE_FLIGHT_DURATION_MS = 220;
+const MOVE_FLIGHT_ARC_PX = 14;
+const MOVE_FLIGHT_SCALE_BOOST = 0.08;
+const REVEAL_FLIP_DURATION_MS = 240;
+const REVEAL_FLIP_LIFT_PX = 4;
+const MIN_FLIP_SCALE_X = 0.04;
+
+const ALL_PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
+  PieceType.HIDDEN,
+  PieceType.GENERAL,
+  PieceType.ADVISOR,
+  PieceType.ELEPHANT,
+  PieceType.HORSE,
+  PieceType.CHARIOT,
+  PieceType.CANNON,
+  PieceType.SOLDIER,
+];
+
+const ALL_PRELOAD_SIDES: readonly SideValue[] = [Side.RED, Side.BLACK];
 
 /** Metadata & fallback colors for a static board skin pack. */
 export interface BoardSkinMeta {
@@ -170,26 +195,91 @@ export interface RenderOptions {
   blackPieceSkinId?: number;
 }
 
+/** Parameters describing a move flight (and optional hidden reveal flip). */
+export interface MoveAnimationParams {
+  from: Position;
+  to: Position;
+  side: SideValue;
+  finalType: PieceTypeValue;
+  revealed: boolean;
+  finalIsHidden: boolean;
+}
+
 interface CachedImage {
   img: HTMLImageElement;
   loaded: boolean;
   failed: boolean;
 }
 
+interface LiftAnim {
+  key: string;
+  pos: Position;
+  startTime: number;
+  fromProgress: number;
+  toProgress: number;
+}
+
+interface ActiveMoveAnim {
+  from: Position;
+  to: Position;
+  side: SideValue;
+  finalType: PieceTypeValue;
+  revealed: boolean;
+  finalIsHidden: boolean;
+  startTime: number;
+  startLiftPx: number;
+}
+
+function posKey(pos: Position): string {
+  return `${pos.row},${pos.col}`;
+}
+
+function clamp01(value: number): number {
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
+}
+
+function easeOutCubic(t: number): number {
+  const inv = 1 - clamp01(t);
+  return 1 - inv * inv * inv;
+}
+
+function easeInOutQuad(t: number): number {
+  const c = clamp01(t);
+  return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
+}
+
+function evalLiftProgress(anim: LiftAnim, now: number): number {
+  const t = clamp01((now - anim.startTime) / SELECT_LIFT_DURATION_MS);
+  const eased = easeOutCubic(t);
+  return anim.fromProgress + (anim.toProgress - anim.fromProgress) * eased;
+}
+
 /**
- * HTML5 Canvas 9x10 Jieqi/Xiangqi renderer backed by static PNG skin assets.
- * Loads and caches board & piece PNGs asynchronously, triggers redraw on load,
- * and keeps move/selection indicators intentionally minimal and restrained.
+ * HTML5 Canvas 9x10 Jieqi/Xiangqi renderer backed by preloaded static PNG skin
+ * assets with smooth selection lift, arc flight, and 3D horizontal reveal flip
+ * animations. The requestAnimationFrame loop automatically stops at rest.
  */
 export class BoardRenderer {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly logicalWidth: number;
   private readonly logicalHeight: number;
-  private readonly padX = 48;
-  private readonly padY = 48;
+  private readonly padX: number;
+  private readonly padY: number;
   private readonly imageCache = new Map<string, CachedImage>();
+  private readonly preloadedBoardSkins = new Set<number>();
+  private readonly preloadedPieceSkins = new Set<number>();
+
   private lastRenderOpts: RenderOptions | null = null;
   private redrawScheduled = false;
+  private animRafId: number | null = null;
+  private destroyed = false;
+
+  private lastSelectedKey: string | null = null;
+  private selectedLift: LiftAnim | null = null;
+  private readonly fallingLifts = new Map<string, LiftAnim>();
+  private activeMoveAnim: ActiveMoveAnim | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -202,13 +292,102 @@ export class BoardRenderer {
     this.ctx = context;
     this.logicalWidth = canvas.width;
     this.logicalHeight = canvas.height;
+    this.padX = Math.round(this.logicalWidth * BASE_PAD_RATIO_X);
+    this.padY = Math.round(this.logicalHeight * BASE_PAD_RATIO_Y);
     this.setupHiDPI();
+    this.preloadSkin(DEFAULT_BOARD_SKIN_ID, DEFAULT_PIECE_SKIN_ID);
+  }
+
+  /**
+   * Eagerly preloads the board PNG and all 16 piece PNGs (7 face-up + 1 hidden
+   * back per side) for the specified skin IDs so first-time piece flips never
+   * flash an unloaded placeholder.
+   */
+  preloadSkin(
+    boardSkinId?: number,
+    pieceSkinId?: number,
+    secondaryPieceSkinId?: number,
+  ): void {
+    const boardMeta = resolveBoardSkin(boardSkinId);
+    if (!this.preloadedBoardSkins.has(boardMeta.id)) {
+      this.preloadedBoardSkins.add(boardMeta.id);
+      this.requestImage(getBoardAssetUrl(boardMeta.id));
+    }
+
+    const pieceIds = [
+      resolvePieceSkin(pieceSkinId).id,
+      resolvePieceSkin(secondaryPieceSkinId ?? pieceSkinId).id,
+    ];
+    for (const pid of pieceIds) {
+      if (this.preloadedPieceSkins.has(pid)) {
+        continue;
+      }
+      this.preloadedPieceSkins.add(pid);
+      for (const side of ALL_PRELOAD_SIDES) {
+        for (const pieceType of ALL_PRELOAD_PIECE_TYPES) {
+          this.requestImage(
+            getPieceAssetUrl(
+              pid,
+              side,
+              pieceType,
+              pieceType === PieceType.HIDDEN,
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  /** Starts a smooth flight (and optional 3D flip) animation for a move. */
+  animateMove(params: MoveAnimationParams): void {
+    const now = performance.now();
+    const fromKey = posKey(params.from);
+    let startLiftPx = 0;
+
+    if (this.selectedLift && this.selectedLift.key === fromKey) {
+      startLiftPx = evalLiftProgress(this.selectedLift, now) * SELECT_LIFT_MAX_PX;
+      this.selectedLift = null;
+      this.lastSelectedKey = null;
+    } else if (this.fallingLifts.has(fromKey)) {
+      const falling = this.fallingLifts.get(fromKey);
+      if (falling) {
+        startLiftPx = evalLiftProgress(falling, now) * SELECT_LIFT_MAX_PX;
+      }
+      this.fallingLifts.delete(fromKey);
+    }
+
+    this.activeMoveAnim = {
+      from: { ...params.from },
+      to: { ...params.to },
+      side: params.side,
+      finalType: params.finalType,
+      revealed: params.revealed,
+      finalIsHidden: params.finalIsHidden,
+      startTime: now,
+      startLiftPx,
+    };
+    this.ensureAnimLoop();
+  }
+
+  /** Cancels any in-flight move or lift animations (e.g., on undo or new room). */
+  cancelAnimations(): void {
+    this.activeMoveAnim = null;
+    this.selectedLift = null;
+    this.lastSelectedKey = null;
+    this.fallingLifts.clear();
+    this.stopAnimLoop();
+  }
+
+  /** Stops all animation frames when the host component unmounts. */
+  destroy(): void {
+    this.destroyed = true;
+    this.cancelAnimations();
   }
 
   private setupHiDPI(): void {
     const dpr = Math.max(1, Math.min(MAX_DPR, window.devicePixelRatio || 1));
-    this.canvas.width = this.logicalWidth * dpr;
-    this.canvas.height = this.logicalHeight * dpr;
+    this.canvas.width = Math.round(this.logicalWidth * dpr);
+    this.canvas.height = Math.round(this.logicalHeight * dpr);
     this.canvas.style.width = `${this.logicalWidth}px`;
     this.canvas.style.height = `${this.logicalHeight}px`;
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -243,11 +422,17 @@ export class BoardRenderer {
     }
 
     const img = new Image();
+    img.decoding = 'async';
     const entry: CachedImage = { img, loaded: false, failed: false };
     this.imageCache.set(url, entry);
 
     img.onload = () => {
       entry.loaded = true;
+      if (typeof img.decode === 'function') {
+        void img.decode().catch(() => {
+          // Ignore decode rejection on already-loaded image.
+        });
+      }
       this.scheduleRedraw();
     };
     img.onerror = () => {
@@ -258,18 +443,69 @@ export class BoardRenderer {
   }
 
   private scheduleRedraw(): void {
-    if (this.redrawScheduled) {
+    if (this.destroyed || this.redrawScheduled) {
       return;
     }
     this.redrawScheduled = true;
     window.requestAnimationFrame(() => {
       this.redrawScheduled = false;
+      if (this.destroyed) {
+        return;
+      }
       if (this.onAssetLoad) {
         this.onAssetLoad();
       } else if (this.lastRenderOpts) {
-        this.render(this.lastRenderOpts);
+        this.renderFrame(this.lastRenderOpts, performance.now());
       }
     });
+  }
+
+  private ensureAnimLoop(): void {
+    if (this.destroyed || this.animRafId !== null) {
+      return;
+    }
+    const tick = (now: number): void => {
+      this.animRafId = null;
+      if (this.destroyed || !this.lastRenderOpts) {
+        return;
+      }
+      this.renderFrame(this.lastRenderOpts, now);
+      if (this.hasActiveAnimations(now)) {
+        this.animRafId = window.requestAnimationFrame(tick);
+      }
+    };
+    this.animRafId = window.requestAnimationFrame(tick);
+  }
+
+  private stopAnimLoop(): void {
+    if (this.animRafId !== null) {
+      window.cancelAnimationFrame(this.animRafId);
+      this.animRafId = null;
+    }
+  }
+
+  private hasActiveAnimations(now: number): boolean {
+    if (this.activeMoveAnim !== null) {
+      const totalMs =
+        MOVE_FLIGHT_DURATION_MS +
+        (this.activeMoveAnim.revealed ? REVEAL_FLIP_DURATION_MS : 0);
+      if (now - this.activeMoveAnim.startTime < totalMs) {
+        return true;
+      }
+      this.activeMoveAnim = null;
+    }
+    if (
+      this.selectedLift !== null &&
+      now - this.selectedLift.startTime < SELECT_LIFT_DURATION_MS
+    ) {
+      return true;
+    }
+    for (const [key, anim] of this.fallingLifts) {
+      if (now - anim.startTime >= SELECT_LIFT_DURATION_MS) {
+        this.fallingLifts.delete(key);
+      }
+    }
+    return this.fallingLifts.size > 0;
   }
 
   /** Converts canvas client coordinates into standard board coords (0..9, 0..8). */
@@ -316,12 +552,70 @@ export class BoardRenderer {
     perspective: SideValue = Side.RED,
     boardSkinId: number = DEFAULT_BOARD_SKIN_ID,
   ): void {
+    this.cancelAnimations();
     this.render({ pieces: [], perspective, boardSkinId });
   }
 
-  /** Draws the complete static-asset board, subtle markers, and pieces. */
+  /** Draws the complete static-asset board, subtle markers, and animated pieces. */
   render(opts: RenderOptions): void {
     this.lastRenderOpts = opts;
+    this.preloadSkin(opts.boardSkinId, opts.redPieceSkinId, opts.blackPieceSkinId);
+
+    const now = performance.now();
+    this.syncSelectionAnimation(opts.selected ?? null, now);
+    this.renderFrame(opts, now);
+
+    if (this.hasActiveAnimations(now)) {
+      this.ensureAnimLoop();
+    } else {
+      this.stopAnimLoop();
+    }
+  }
+
+  private syncSelectionAnimation(selected: Position | null, now: number): void {
+    const nextKey = selected ? posKey(selected) : null;
+    if (nextKey === this.lastSelectedKey) {
+      return;
+    }
+
+    if (this.lastSelectedKey && this.selectedLift) {
+      const curProg = evalLiftProgress(this.selectedLift, now);
+      const skipDrop =
+        this.activeMoveAnim !== null &&
+        posKey(this.activeMoveAnim.from) === this.lastSelectedKey;
+      if (!skipDrop && curProg > 0.02) {
+        this.fallingLifts.set(this.lastSelectedKey, {
+          key: this.lastSelectedKey,
+          pos: { ...this.selectedLift.pos },
+          startTime: now,
+          fromProgress: curProg,
+          toProgress: 0,
+        });
+      }
+    }
+
+    if (selected && nextKey) {
+      let startProg = 0;
+      const existingFall = this.fallingLifts.get(nextKey);
+      if (existingFall) {
+        startProg = evalLiftProgress(existingFall, now);
+        this.fallingLifts.delete(nextKey);
+      }
+      this.selectedLift = {
+        key: nextKey,
+        pos: { ...selected },
+        startTime: now,
+        fromProgress: startProg,
+        toProgress: 1,
+      };
+    } else {
+      this.selectedLift = null;
+    }
+
+    this.lastSelectedKey = nextKey;
+  }
+
+  private renderFrame(opts: RenderOptions, now: number): void {
     const perspective = opts.perspective ?? Side.RED;
     const boardSkin = resolveBoardSkin(opts.boardSkinId);
     const ctx = this.ctx;
@@ -341,12 +635,36 @@ export class BoardRenderer {
       this.drawLastMoveMarker(opts.lastMove, perspective);
     }
 
-    // 3. Static PNG pieces (face-up or scroll-pattern hidden backs)
+    // Check if an active move animation is still running.
+    let anim = this.activeMoveAnim;
+    if (anim) {
+      const totalMs =
+        MOVE_FLIGHT_DURATION_MS + (anim.revealed ? REVEAL_FLIP_DURATION_MS : 0);
+      if (now - anim.startTime >= totalMs) {
+        this.activeMoveAnim = null;
+        anim = null;
+      }
+    }
+    const animatedDestKey = anim ? posKey(anim.to) : null;
+
+    // 3. Static PNG pieces (deferring the currently selected or flying piece to draw on top)
     const cellSize = Math.min(this.stepX, this.stepY);
     const drawSize = cellSize * PIECE_DRAW_RATIO;
-    const halfDraw = drawSize * 0.5;
+
+    let liftedSelectedPiece: {
+      piece: VisiblePiece;
+      x: number;
+      y: number;
+      liftProgress: number;
+      skinId: number | undefined;
+    } | null = null;
 
     for (const piece of opts.pieces) {
+      const key = posKey(piece);
+      if (animatedDestKey && key === animatedDestKey) {
+        continue;
+      }
+
       const pieceSkinId =
         piece.side === Side.RED ? opts.redPieceSkinId : opts.blackPieceSkinId;
       const { x, y } = this.toDisplayCoords(
@@ -354,48 +672,254 @@ export class BoardRenderer {
         perspective,
       );
 
-      const pieceUrl = getPieceAssetUrl(
-        pieceSkinId,
-        piece.side,
-        piece.type,
-        piece.is_hidden,
-      );
-      const pieceImg = this.requestImage(pieceUrl);
-      if (pieceImg) {
-        ctx.drawImage(pieceImg, x - halfDraw, y - halfDraw, drawSize, drawSize);
-      } else {
-        this.drawFallbackPiece(piece, x, y, cellSize * 0.42, resolvePieceSkin(pieceSkinId));
-      }
-
-      const isCheckedGeneral =
-        Boolean(opts.isCheck) &&
-        !piece.is_hidden &&
-        piece.type === PieceType.GENERAL &&
-        piece.side === opts.checkedSide;
-      if (isCheckedGeneral) {
-        this.drawSubtleRing(
+      if (this.selectedLift && this.selectedLift.key === key) {
+        liftedSelectedPiece = {
+          piece,
           x,
           y,
-          cellSize * CHECK_RING_RATIO,
-          'rgba(185, 56, 48, 0.88)',
-          2.2,
-          'rgba(185, 56, 48, 0.35)',
-        );
+          liftProgress: evalLiftProgress(this.selectedLift, now),
+          skinId: pieceSkinId,
+        };
+        continue;
       }
+
+      const falling = this.fallingLifts.get(key);
+      const liftProg = falling ? evalLiftProgress(falling, now) : 0;
+      const liftPx = liftProg * SELECT_LIFT_MAX_PX;
+      const scale = 1 + liftProg * SELECT_SCALE_BOOST;
+
+      this.drawPieceSprite({
+        x,
+        y,
+        drawSize,
+        side: piece.side,
+        type: piece.type,
+        isHidden: piece.is_hidden,
+        skinId: pieceSkinId,
+        liftPx,
+        scale,
+        scaleX: 1,
+        shadowStrength: liftProg,
+      });
+
+      this.drawCheckRingIfNeeded(piece, x, y - liftPx, cellSize, opts);
     }
 
-    // 4. Minimalist selection halo around the active piece
-    if (opts.selected) {
+    // 4. Draw lifted selected piece on top with gentle halo & drop shadow
+    if (liftedSelectedPiece) {
+      const { piece, x, y, liftProgress, skinId } = liftedSelectedPiece;
+      const liftPx = liftProgress * SELECT_LIFT_MAX_PX;
+      const scale = 1 + liftProgress * SELECT_SCALE_BOOST;
+
+      this.drawSubtleRing(
+        x,
+        y,
+        cellSize * SELECTION_RING_RATIO,
+        'rgba(255, 252, 240, 0.88)',
+        2,
+        'rgba(255, 250, 232, 0.38)',
+      );
+
+      this.drawPieceSprite({
+        x,
+        y,
+        drawSize,
+        side: piece.side,
+        type: piece.type,
+        isHidden: piece.is_hidden,
+        skinId,
+        liftPx,
+        scale,
+        scaleX: 1,
+        shadowStrength: liftProgress,
+      });
+
+      this.drawCheckRingIfNeeded(piece, x, y - liftPx, cellSize, opts);
+    } else if (opts.selected) {
       const { x, y } = this.toDisplayCoords(opts.selected, perspective);
       this.drawSubtleRing(
         x,
         y,
         cellSize * SELECTION_RING_RATIO,
-        'rgba(255, 252, 240, 0.9)',
+        'rgba(255, 252, 240, 0.88)',
         2,
-        'rgba(255, 250, 232, 0.4)',
+        'rgba(255, 250, 232, 0.38)',
       );
     }
+
+    // 5. Draw active flying / flipping piece above everything else
+    if (anim) {
+      this.drawActiveMoveAnim(anim, opts, perspective, cellSize, drawSize, now);
+    }
+  }
+
+  private drawActiveMoveAnim(
+    anim: ActiveMoveAnim,
+    opts: RenderOptions,
+    perspective: SideValue,
+    cellSize: number,
+    drawSize: number,
+    now: number,
+  ): void {
+    const elapsed = Math.max(0, now - anim.startTime);
+    const fromPt = this.toDisplayCoords(anim.from, perspective);
+    const toPt = this.toDisplayCoords(anim.to, perspective);
+    const skinId =
+      anim.side === Side.RED ? opts.redPieceSkinId : opts.blackPieceSkinId;
+
+    if (elapsed < MOVE_FLIGHT_DURATION_MS) {
+      const p = easeOutCubic(elapsed / MOVE_FLIGHT_DURATION_MS);
+      const x = fromPt.x + (toPt.x - fromPt.x) * p;
+      const y = fromPt.y + (toPt.y - fromPt.y) * p;
+      const arcLift =
+        anim.startLiftPx * (1 - p) + Math.sin(p * Math.PI) * MOVE_FLIGHT_ARC_PX;
+      const normalizedLift = clamp01(arcLift / MOVE_FLIGHT_ARC_PX);
+      const scale = 1 + normalizedLift * MOVE_FLIGHT_SCALE_BOOST;
+
+      this.drawPieceSprite({
+        x,
+        y,
+        drawSize,
+        side: anim.side,
+        type: anim.revealed ? PieceType.HIDDEN : anim.finalType,
+        isHidden: anim.revealed || anim.finalIsHidden,
+        skinId,
+        liftPx: arcLift,
+        scale,
+        scaleX: 1,
+        shadowStrength: normalizedLift,
+      });
+      return;
+    }
+
+    // Phase 2: 3D horizontal reveal flip (scaleX: 1 -> 0 -> 1)
+    const flipElapsed = elapsed - MOVE_FLIGHT_DURATION_MS;
+    const fp = easeInOutQuad(flipElapsed / REVEAL_FLIP_DURATION_MS);
+    const scaleX = Math.max(MIN_FLIP_SCALE_X, Math.abs(Math.cos(fp * Math.PI)));
+    const showingFace = fp >= 0.5;
+    const flipLift = Math.sin(fp * Math.PI) * REVEAL_FLIP_LIFT_PX;
+
+    this.drawPieceSprite({
+      x: toPt.x,
+      y: toPt.y,
+      drawSize,
+      side: anim.side,
+      type: showingFace ? anim.finalType : PieceType.HIDDEN,
+      isHidden: !showingFace,
+      skinId,
+      liftPx: flipLift,
+      scale: 1 + Math.sin(fp * Math.PI) * 0.04,
+      scaleX,
+      shadowStrength: Math.sin(fp * Math.PI) * 0.6,
+    });
+
+    if (showingFace && opts.isCheck && anim.finalType === PieceType.GENERAL) {
+      this.drawSubtleRing(
+        toPt.x,
+        toPt.y - flipLift,
+        cellSize * CHECK_RING_RATIO,
+        'rgba(185, 56, 48, 0.88)',
+        2.2,
+        'rgba(185, 56, 48, 0.35)',
+      );
+    }
+  }
+
+  private drawPieceSprite(params: {
+    x: number;
+    y: number;
+    drawSize: number;
+    side: SideValue;
+    type: PieceTypeValue;
+    isHidden: boolean;
+    skinId: number | undefined;
+    liftPx: number;
+    scale: number;
+    scaleX: number;
+    shadowStrength: number;
+  }): void {
+    const ctx = this.ctx;
+    const {
+      x,
+      y,
+      drawSize,
+      side,
+      type,
+      isHidden,
+      skinId,
+      liftPx,
+      scale,
+      scaleX,
+      shadowStrength,
+    } = params;
+
+    if (shadowStrength > 0.01) {
+      ctx.save();
+      const shadowRadius = drawSize * 0.43 * (1 - shadowStrength * 0.06);
+      ctx.fillStyle = `rgba(0, 0, 0, ${(0.28 * shadowStrength).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(
+        x + shadowStrength * 1.5,
+        y + 3 + liftPx * 0.38,
+        shadowRadius * Math.max(0.35, scaleX),
+        shadowRadius * 0.82,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const pieceUrl = getPieceAssetUrl(skinId, side, type, isHidden);
+    const pieceImg = this.requestImage(pieceUrl);
+
+    ctx.save();
+    ctx.translate(x, y - liftPx);
+    ctx.scale(scale * scaleX, scale);
+    const halfDraw = drawSize * 0.5;
+    if (pieceImg) {
+      ctx.drawImage(pieceImg, -halfDraw, -halfDraw, drawSize, drawSize);
+    } else {
+      // Soft neutral wood placeholder while PNG streams in (never flashes bright solid text)
+      this.drawSoftLoadingDisc(drawSize * 0.44);
+    }
+    ctx.restore();
+  }
+
+  private drawCheckRingIfNeeded(
+    piece: VisiblePiece,
+    x: number,
+    y: number,
+    cellSize: number,
+    opts: RenderOptions,
+  ): void {
+    const isCheckedGeneral =
+      Boolean(opts.isCheck) &&
+      !piece.is_hidden &&
+      piece.type === PieceType.GENERAL &&
+      piece.side === opts.checkedSide;
+    if (isCheckedGeneral) {
+      this.drawSubtleRing(
+        x,
+        y,
+        cellSize * CHECK_RING_RATIO,
+        'rgba(185, 56, 48, 0.88)',
+        2.2,
+        'rgba(185, 56, 48, 0.35)',
+      );
+    }
+  }
+
+  private drawSoftLoadingDisc(radius: number): void {
+    const ctx = this.ctx;
+    ctx.fillStyle = 'rgba(186, 152, 110, 0.34)';
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(116, 86, 54, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
   }
 
   private drawFallbackBoard(skin: BoardSkinMeta): void {
@@ -430,33 +954,6 @@ export class BoardRenderer {
     }
   }
 
-  private drawFallbackPiece(
-    piece: VisiblePiece,
-    x: number,
-    y: number,
-    radius: number,
-    skin: PieceSkinMeta,
-  ): void {
-    const ctx = this.ctx;
-    const ink = piece.side === Side.RED ? skin.fallbackRed : skin.fallbackBlack;
-    ctx.save();
-    ctx.fillStyle = skin.fallbackFace;
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = ink;
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-    if (!piece.is_hidden) {
-      ctx.fillStyle = ink;
-      ctx.font = 'bold 20px "STKaiti", "SimSun", serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(pieceLabel(piece.side, piece.type, false), x, y + 1);
-    }
-    ctx.restore();
-  }
-
   private drawLastMoveMarker(move: Move, perspective: SideValue): void {
     const ctx = this.ctx;
     const fromPt = this.toDisplayCoords(move.from, perspective);
@@ -467,7 +964,13 @@ export class BoardRenderer {
     // Soft origin circle matching ref/3.jpg subtle point indicator
     ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
     ctx.beginPath();
-    ctx.arc(fromPt.x, fromPt.y, cellSize * LAST_MOVE_ORIGIN_RATIO, 0, Math.PI * 2);
+    ctx.arc(
+      fromPt.x,
+      fromPt.y,
+      cellSize * LAST_MOVE_ORIGIN_RATIO,
+      0,
+      Math.PI * 2,
+    );
     ctx.fill();
 
     ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';

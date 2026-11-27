@@ -30,6 +30,7 @@ export const CmdId = {
   RESIGN_REQ: 305,
   GAME_OVER_NOTIFY: 308,
   ROOM_SNAPSHOT_REQ: 309,
+  UNDO_REQ: 310,
   SHOP_LIST_REQ: 401,
   SHOP_LIST_RESP: 402,
   SHOP_BUY_REQ: 403,
@@ -203,7 +204,9 @@ export interface RoomSnapshot {
   black_player: PlayerView;
   pieces: VisiblePiece[];
   red_captured: PieceTypeValue[];
+  red_captured_hidden?: boolean[];
   black_captured: PieceTypeValue[];
+  black_captured_hidden?: boolean[];
 }
 
 /** Move broadcast sent to both room participants after C++ validation. */
@@ -215,6 +218,7 @@ export interface MoveBroadcast {
   revealed_piece: PieceTypeValue;
   captured: boolean;
   captured_piece: PieceTypeValue;
+  captured_was_hidden?: boolean;
   is_check: boolean;
   snapshot: RoomSnapshot;
 }
