@@ -75,7 +75,7 @@ export class WsClient {
 
   private openSocket(): void {
     this.clearTimers();
-    this.callbacks.onStatusChange('connecting', `正在连接 ${this.url}`);
+    this.callbacks.onStatusChange('connecting', '连接中');
 
     const sock = new WebSocket(this.url);
     this.ws = sock;
@@ -83,7 +83,7 @@ export class WsClient {
     sock.onopen = () => {
       if (this.ws !== sock) return;
       this.reconnectAttempt = 0;
-      this.callbacks.onStatusChange('connected', `已连接 ${this.url}`);
+      this.callbacks.onStatusChange('connected', '');
       this.heartbeatTimer = window.setInterval(() => {
         this.send(CmdId.HEARTBEAT_REQ, {});
       }, HEARTBEAT_INTERVAL_MS);
@@ -94,7 +94,7 @@ export class WsClient {
       try {
         const env = JSON.parse(ev.data) as WsEnvelope;
         if (env.cmd === CmdId.KICK_OUT_NOTIFY) {
-          this.disconnect('kicked', env.message || '账号在其他设备登录，已被强制下线');
+          this.disconnect('kicked', env.message || '账号已在其他设备登录');
         }
         this.callbacks.onEnvelope(env);
       } catch {
@@ -119,7 +119,10 @@ export class WsClient {
         BASE_RECONNECT_DELAY_MS * Math.pow(2, this.reconnectAttempt),
       );
       this.reconnectAttempt++;
-      this.callbacks.onStatusChange('disconnected', `连接断开，${Math.round(delayMs / 1000)}s 后自动重连...`);
+      this.callbacks.onStatusChange(
+        'disconnected',
+        `网络断开，${Math.round(delayMs / 1000)} 秒后重连`,
+      );
       this.reconnectTimer = window.setTimeout(() => {
         if (this.shouldReconnect) {
           this.openSocket();

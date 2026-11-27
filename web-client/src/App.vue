@@ -2,9 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   BoardRenderer,
-  getSkinPreviewStyle,
-  resolveBoardTheme,
-  resolvePieceTheme,
+  getPieceAssetUrl,
+  getSkinPreviewImageUrl,
 } from './game/boardRenderer';
 import {
   AiDifficulty,
@@ -29,6 +28,8 @@ import {
   type Move,
   type MoveBroadcast,
   PieceType,
+  type PieceTypeValue,
+  type PlayerView,
   type Position,
   type RoomSnapshot,
   RoomState,
@@ -47,23 +48,20 @@ import {
 } from './game/types';
 import { type ConnectionStatus, WsClient } from './net/wsClient';
 
+type ThemeMode = 'dark' | 'light';
+type DrawerTab = 'account' | 'create' | 'join' | 'rank' | 'chat' | 'shop';
+
 const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
+const STORAGE_THEME_KEY = 'xiangqi_theme';
 
-const DEFAULT_STEP_TIME_MS = 30_000;
-const DEFAULT_TOTAL_TIME_MS = 600_000;
 const DEFAULT_ELO = 1200;
 const DEFAULT_MATCH_ESTIMATED_SEC = 8;
 const SECONDS_PER_MINUTE = 60;
 const CLOCK_TICK_MS = 1_000;
-const MAX_LOG_ENTRIES = 40;
 const MAX_CHAT_HISTORY = 80;
 const LEADERBOARD_TOP_N = 20;
-const MATCH_TIER_ONE_SEC = 5;
-const MATCH_TIER_TWO_SEC = 10;
-const MATCH_TIER_ONE_RADIUS = 50;
-const MATCH_TIER_TWO_RADIUS = 150;
-const MATCH_TIER_MAX_RADIUS = 300;
+const TOAST_DURATION_MS = 2_800;
 const RANDOM_NICK_MIN = 1000;
 const RANDOM_NICK_SPAN = 9000;
 
@@ -81,9 +79,14 @@ const defaultWsUrl = (() => {
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 let renderer: BoardRenderer | null = null;
 
-const wsUrl = ref(defaultWsUrl);
+const theme = ref<ThemeMode>('dark');
+const sidebarVisible = ref(true);
+const activeDrawer = ref<DrawerTab | null>(null);
+
 const connStatus = ref<ConnectionStatus>('disconnected');
-const statusDetail = ref('未连接 Gateway');
+const connNotice = ref('');
+const toastText = ref('');
+let toastTimer: number | null = null;
 
 const nicknameInput = ref('');
 const loggedIn = ref(false);
@@ -101,7 +104,6 @@ const mySkins = ref<SkinLoadout>({
 });
 
 const selectedAiDifficulty = ref<AiDifficultyValue>(AiDifficulty.MEDIUM);
-const shopOpen = ref(false);
 const shopCategory = ref<SkinCategoryValue>(SkinCategory.UNSPECIFIED);
 const shopItems = ref<SkinItem[]>([]);
 const pendingOrderNos = ref<Record<number, string>>({});
@@ -114,12 +116,12 @@ const createRoomIdInput = ref('');
 const joinRoomIdInput = ref('');
 
 const snapshot = ref<RoomSnapshot | null>(null);
+const lastMatchId = ref<string>('');
 const selectedPos = ref<Position | null>(null);
 const lastMove = ref<Move | null>(null);
 const isCheck = ref(false);
 const manualFlip = ref(false);
 const lastSettlement = ref<GameOverNotify | null>(null);
-const logs = ref<string[]>([]);
 
 const activeChatChannel = ref<ChatChannelValue>(ChatChannel.WORLD);
 const chatInput = ref('');
@@ -129,17 +131,56 @@ const roomMessages = ref<ChatBroadcast[]>([]);
 const leaderboardEntries = ref<LeaderboardEntry[]>([]);
 const selfRank = ref<number>(0);
 
-// 本地展示倒计时（每秒递减，收到服务端快照/广播立即校准）
-const redStepLeftMs = ref(DEFAULT_STEP_TIME_MS);
-const redTotalLeftMs = ref(DEFAULT_TOTAL_TIME_MS);
-const blackStepLeftMs = ref(DEFAULT_STEP_TIME_MS);
-const blackTotalLeftMs = ref(DEFAULT_TOTAL_TIME_MS);
+const redStepLeftMs = ref(0);
+const redTotalLeftMs = ref(0);
+const blackStepLeftMs = ref(0);
+const blackTotalLeftMs = ref(0);
 let clockTimer: number | null = null;
 let matchTimer: number | null = null;
 
-function appendLog(msg: string): void {
-  const ts = new Date().toLocaleTimeString();
-  logs.value = [`[${ts}] ${msg}`, ...logs.value].slice(0, MAX_LOG_ENTRIES);
+function showToast(msg: string): void {
+  toastText.value = msg;
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    toastText.value = '';
+    toastTimer = null;
+  }, TOAST_DURATION_MS);
+}
+
+function applyTheme(mode: ThemeMode): void {
+  theme.value = mode;
+  document.documentElement.dataset.theme = mode;
+  try {
+    localStorage.setItem(STORAGE_THEME_KEY, mode);
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+function toggleTheme(): void {
+  applyTheme(theme.value === 'dark' ? 'light' : 'dark');
+}
+
+function toggleDrawer(tab: DrawerTab): void {
+  if (activeDrawer.value === tab) {
+    activeDrawer.value = null;
+    return;
+  }
+  activeDrawer.value = tab;
+  if (tab === 'rank' && loggedIn.value) {
+    requestLeaderboard();
+  } else if (tab === 'shop' && loggedIn.value) {
+    requestShopList();
+  }
+}
+
+function toggleSidebar(): void {
+  sidebarVisible.value = !sidebarVisible.value;
+  if (!sidebarVisible.value) {
+    activeDrawer.value = null;
+  }
 }
 
 const mySide = computed<SideValue>(() => {
@@ -168,15 +209,83 @@ const hasActiveRoom = computed(
   () => snapshot.value !== null && snapshot.value.state !== RoomState.FINISHED,
 );
 
-const matchRadiusHint = computed(() => {
-  if (matchElapsedSec.value < MATCH_TIER_ONE_SEC) {
-    return `±${MATCH_TIER_ONE_RADIUS} ELO`;
-  }
-  if (matchElapsedSec.value < MATCH_TIER_TWO_SEC) {
-    return `±${MATCH_TIER_TWO_RADIUS} ELO`;
-  }
-  return `±${MATCH_TIER_MAX_RADIUS} ELO`;
+const isUnlimitedGame = computed(() => {
+  if (!snapshot.value) return false;
+  return (
+    snapshot.value.red_player.step_left_ms === 0 &&
+    snapshot.value.red_player.total_left_ms === 0 &&
+    snapshot.value.black_player.step_left_ms === 0 &&
+    snapshot.value.black_player.total_left_ms === 0
+  );
 });
+
+const exportableMatchId = computed(
+  () => snapshot.value?.match_id || lastMatchId.value || '',
+);
+
+const topSide = computed<SideValue>(() =>
+  perspective.value === Side.BLACK ? Side.RED : Side.BLACK,
+);
+
+const bottomSide = computed<SideValue>(() =>
+  perspective.value === Side.BLACK ? Side.BLACK : Side.RED,
+);
+
+interface SeatBarData {
+  side: SideValue;
+  sideLabel: string;
+  nickname: string;
+  online: boolean;
+  seated: boolean;
+  isTurn: boolean;
+  stepLeftMs: number;
+  totalLeftMs: number;
+  capturedPieces: PieceTypeValue[];
+  capturedSide: SideValue;
+  capturedSkinId: number;
+}
+
+function buildSeatBar(side: SideValue): SeatBarData {
+  const snap = snapshot.value;
+  const isRed = side === Side.RED;
+  const player: PlayerView | undefined = snap
+    ? isRed
+      ? snap.red_player
+      : snap.black_player
+    : undefined;
+  const seated = Boolean(player && player.uid !== 0);
+  const capturedPieces = snap
+    ? isRed
+      ? snap.red_captured || []
+      : snap.black_captured || []
+    : [];
+  const capturedSide: SideValue = isRed ? Side.BLACK : Side.RED;
+  const capturedSkinId =
+    capturedSide === Side.RED ? redPieceSkinId.value : blackPieceSkinId.value;
+
+  return {
+    side,
+    sideLabel: isRed ? '红' : '黑',
+    nickname: seated
+      ? player?.nickname || (isRed ? '红方' : '黑方')
+      : side === bottomSide.value && loggedIn.value
+        ? myNickname.value
+        : '等待入座',
+    online: seated ? Boolean(player?.online) : false,
+    seated,
+    isTurn: Boolean(
+      snap && snap.state === RoomState.PLAYING && snap.current_turn === side,
+    ),
+    stepLeftMs: isRed ? redStepLeftMs.value : blackStepLeftMs.value,
+    totalLeftMs: isRed ? redTotalLeftMs.value : blackTotalLeftMs.value,
+    capturedPieces,
+    capturedSide,
+    capturedSkinId,
+  };
+}
+
+const topSeat = computed<SeatBarData>(() => buildSeatBar(topSide.value));
+const bottomSeat = computed<SeatBarData>(() => buildSeatBar(bottomSide.value));
 
 const visibleChatMessages = computed<ChatBroadcast[]>(() =>
   activeChatChannel.value === ChatChannel.ROOM
@@ -184,20 +293,31 @@ const visibleChatMessages = computed<ChatBroadcast[]>(() =>
     : worldMessages.value,
 );
 
-const roomStatusText = computed(() => {
-  if (!snapshot.value) return '尚未加入房间';
-  if (snapshot.value.state === RoomState.WAITING) return '等待对手加入...';
+const boardStatusText = computed(() => {
+  if (!snapshot.value) {
+    return loggedIn.value ? '选择「匹配」或「人机」开始对局' : '请在右侧「账号」登录开始对局';
+  }
+  if (snapshot.value.state === RoomState.WAITING) {
+    return `房间 ${snapshot.value.room_id} · 等待对手加入`;
+  }
   if (snapshot.value.state === RoomState.FINISHED) {
+    if (settlementSummary.value) {
+      return settlementSummary.value;
+    }
     const winText =
       snapshot.value.winner === Side.RED
         ? '红方胜'
         : snapshot.value.winner === Side.BLACK
           ? '黑方胜'
           : '和棋';
-    return `对局结束：${winText}（${gameOverReasonLabel(snapshot.value.game_over_reason)}）`;
+    return `${winText}（${gameOverReasonLabel(snapshot.value.game_over_reason)}）`;
   }
-  const turnText = snapshot.value.current_turn === Side.RED ? '红方走子' : '黑方走子';
-  return isCheck.value ? `${turnText} · 将军！` : turnText;
+  const turnText =
+    snapshot.value.current_turn === Side.RED ? '红方行棋' : '黑方行棋';
+  const stepText = `第 ${snapshot.value.move_count} 步`;
+  return isCheck.value
+    ? `${turnText} · 将军 · ${stepText}`
+    : `${turnText} · ${stepText}`;
 });
 
 const visibleShopItems = computed<SkinItem[]>(() => {
@@ -209,10 +329,16 @@ const visibleShopItems = computed<SkinItem[]>(() => {
 
 const activeBoardSkinId = computed<number>(() => {
   if (snapshot.value) {
-    if (mySide.value === Side.RED && snapshot.value.red_player.skins?.board_skin_id) {
+    if (
+      mySide.value === Side.RED &&
+      snapshot.value.red_player.skins?.board_skin_id
+    ) {
       return snapshot.value.red_player.skins.board_skin_id;
     }
-    if (mySide.value === Side.BLACK && snapshot.value.black_player.skins?.board_skin_id) {
+    if (
+      mySide.value === Side.BLACK &&
+      snapshot.value.black_player.skins?.board_skin_id
+    ) {
       return snapshot.value.black_player.skins.board_skin_id;
     }
   }
@@ -243,17 +369,25 @@ const settlementSummary = computed(() => {
         ? '黑方胜'
         : '和棋';
   const reasonText = gameOverReasonLabel(over.reason);
-  const redDelta = formatSignedDelta(over.red_elo_delta ?? 0);
-  const blackDelta = formatSignedDelta(over.black_elo_delta ?? 0);
+  const myDelta =
+    myUid.value === over.red_uid
+      ? over.red_elo_delta ?? 0
+      : myUid.value === over.black_uid
+        ? over.black_elo_delta ?? 0
+        : 0;
   const myReward =
     myUid.value === over.red_uid
       ? over.red_points_reward ?? 0
       : myUid.value === over.black_uid
         ? over.black_points_reward ?? 0
         : 0;
-  const rewardPart = myReward > 0 ? ` · 本局奖励 +${myReward} 积分` : '';
-  return `${winText}（${reasonText}） · 红方 ELO ${redDelta} / 黑方 ELO ${blackDelta}${rewardPart}`;
+  const rewardPart = myReward > 0 ? ` · 积分 +${myReward}` : '';
+  return `${winText}（${reasonText}） · ELO ${formatSignedDelta(myDelta)}${rewardPart}`;
 });
+
+const showConnectionBanner = computed(
+  () => connStatus.value === 'kicked' || (connStatus.value === 'disconnected' && connNotice.value !== ''),
+);
 
 function formatSignedDelta(delta: number): string {
   return delta >= 0 ? `+${delta}` : `${delta}`;
@@ -312,7 +446,10 @@ function redrawBoard(): void {
 }
 
 function generateClientOrderNo(skinId: number): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+  if (
+    typeof crypto !== 'undefined' &&
+    typeof crypto.randomUUID === 'function'
+  ) {
     return `ord-${skinId}-${crypto.randomUUID()}`;
   }
   const suffix = Math.floor(Math.random() * 1_000_000_000);
@@ -322,12 +459,6 @@ function generateClientOrderNo(skinId: number): string {
 function requestShopList(): void {
   if (!wsClient.isOpen() || !loggedIn.value) return;
   wsClient.send(CmdId.SHOP_LIST_REQ, { category: SkinCategory.UNSPECIFIED });
-}
-
-function openShopDrawer(): void {
-  if (!loggedIn.value) return;
-  shopOpen.value = true;
-  requestShopList();
 }
 
 function handleBuySkin(skinId: number): void {
@@ -346,30 +477,28 @@ function handleEquipSkin(skinId: number): void {
   wsClient.send(CmdId.SKIN_EQUIP_REQ, { skin_id: skinId });
 }
 
-function difficultyLabel(diff: AiDifficultyValue): string {
-  switch (diff) {
-    case AiDifficulty.EASY:
-      return '入门';
-    case AiDifficulty.MASTER:
-      return '大师';
-    default:
-      return '进阶';
-  }
-}
-
-function skinLoadoutLabel(skins?: SkinLoadout): string {
-  if (!skins) return '';
-  const board = resolveBoardTheme(skins.board_skin_id).name;
-  const piece = resolvePieceTheme(skins.piece_skin_id).name;
-  return `${board} / ${piece}`;
-}
-
 function requestLeaderboard(): void {
   if (!wsClient.isOpen()) return;
   wsClient.send(CmdId.LEADERBOARD_REQ, {
     mode: GameMode.JIEQI,
     top_n: LEADERBOARD_TOP_N,
   });
+}
+
+function handleSaveReplay(): void {
+  const matchId = exportableMatchId.value;
+  if (!matchId) {
+    showToast('暂无可保存的对局棋谱');
+    return;
+  }
+  const url = `/api/replays/${encodeURIComponent(matchId)}?download=1`;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `xiangqi-${matchId}.json`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  showToast('正在保存棋谱 JSON');
 }
 
 function handleEnvelope(env: WsEnvelope): void {
@@ -386,7 +515,7 @@ function handleEnvelope(env: WsEnvelope): void {
     if (env.cmd === CmdId.SHOP_BUY_REQ || env.cmd === CmdId.SHOP_BUY_RESP) {
       pendingOrderNos.value = {};
     }
-    appendLog(`提示(${env.code}): ${env.message || '操作失败'}`);
+    showToast(env.message || '操作失败');
     return;
   }
 
@@ -408,9 +537,6 @@ function handleEnvelope(env: WsEnvelope): void {
       loggedIn.value = true;
       sessionStorage.setItem(STORAGE_JWT_KEY, data.token);
       sessionStorage.setItem(STORAGE_NICKNAME_KEY, data.nickname);
-      appendLog(
-        `登录成功：${data.nickname} (${data.rank_title} · ELO ${data.elo} · 积分 ${myPoints.value})`,
-      );
       requestLeaderboard();
       requestShopList();
       redrawBoard();
@@ -427,7 +553,6 @@ function handleEnvelope(env: WsEnvelope): void {
         isMatching.value = true;
         matchEstimatedSec.value = resp.estimated_wait_sec;
         startMatchTimer();
-        appendLog(`已进入在线匹配队列（当前排队 ${resp.queue_size} 人）`);
       } else {
         isMatching.value = false;
         stopMatchTimer();
@@ -440,7 +565,7 @@ function handleEnvelope(env: WsEnvelope): void {
       isMatching.value = false;
       stopMatchTimer();
       if (resp.cancelled) {
-        appendLog('已取消在线匹配');
+        showToast('已取消匹配');
       }
       break;
     }
@@ -453,19 +578,22 @@ function handleEnvelope(env: WsEnvelope): void {
       isCheck.value = false;
       lastSettlement.value = null;
       roomMessages.value = [];
-      const sideText = found.your_side === Side.RED ? '执红先手' : '执黑后手';
-      appendLog(
-        `匹配成功！房间 ${found.room_id}（${sideText}），对手：${found.opponent.nickname} (${found.opponent.rank_title} · ELO ${found.opponent.elo})`,
-      );
+      if (found.match_id) {
+        lastMatchId.value = found.match_id;
+      }
       break;
     }
 
     case CmdId.CHAT_BROADCAST: {
       const msg = env.payload as ChatBroadcast;
       if (msg.channel === ChatChannel.ROOM) {
-        roomMessages.value = [...roomMessages.value, msg].slice(-MAX_CHAT_HISTORY);
+        roomMessages.value = [...roomMessages.value, msg].slice(
+          -MAX_CHAT_HISTORY,
+        );
       } else {
-        worldMessages.value = [...worldMessages.value, msg].slice(-MAX_CHAT_HISTORY);
+        worldMessages.value = [...worldMessages.value, msg].slice(
+          -MAX_CHAT_HISTORY,
+        );
       }
       break;
     }
@@ -474,7 +602,9 @@ function handleEnvelope(env: WsEnvelope): void {
       const resp = env.payload as LeaderboardResp;
       leaderboardEntries.value = resp.entries || [];
       selfRank.value = resp.self_rank || 0;
-      const selfEntry = leaderboardEntries.value.find((e) => e.uid === myUid.value);
+      const selfEntry = leaderboardEntries.value.find(
+        (e) => e.uid === myUid.value,
+      );
       if (selfEntry) {
         myElo.value = selfEntry.elo;
         myRankTitle.value = selfEntry.rank_title;
@@ -486,26 +616,24 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.ROOM_SNAPSHOT_NOTIFY: {
       const snap = env.payload as RoomSnapshot;
-      const isNewRoom = !snapshot.value || snapshot.value.room_id !== snap.room_id;
+      const isNewRoom =
+        !snapshot.value || snapshot.value.room_id !== snap.room_id;
       snapshot.value = snap;
+      if (snap.match_id) {
+        lastMatchId.value = snap.match_id;
+      }
       selectedPos.value = null;
       syncClocksFromSnapshot(snap);
       if (isNewRoom) {
         roomMessages.value = [];
         lastSettlement.value = null;
+        if (activeDrawer.value === 'create' || activeDrawer.value === 'join') {
+          activeDrawer.value = null;
+        }
       }
       if (snap.state !== RoomState.PLAYING) {
         isCheck.value = false;
       }
-      appendLog(
-        `已同步房间 ${snap.room_id} 快照 (v${snap.seq_version}, 状态=${
-          snap.state === RoomState.WAITING
-            ? '等待中'
-            : snap.state === RoomState.PLAYING
-              ? '对局中'
-              : '已结束'
-        })`,
-      );
       redrawBoard();
       break;
     }
@@ -513,30 +641,13 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.MOVE_BROADCAST: {
       const bc = env.payload as MoveBroadcast;
       snapshot.value = bc.snapshot;
+      if (bc.snapshot.match_id) {
+        lastMatchId.value = bc.snapshot.match_id;
+      }
       lastMove.value = bc.move;
       selectedPos.value = null;
       isCheck.value = bc.is_check;
       syncClocksFromSnapshot(bc.snapshot);
-
-      const actorSide =
-        bc.actor_uid === bc.snapshot.red_player.uid ? Side.RED : Side.BLACK;
-      const sideName = actorSide === Side.RED ? '红方' : '黑方';
-      const parts = [
-        `${sideName} (${bc.move.from.row},${bc.move.from.col})→(${bc.move.to.row},${bc.move.to.col})`,
-      ];
-      if (bc.revealed) {
-        parts.push(`翻出【${pieceLabel(actorSide, bc.revealed_piece, false)}】`);
-      }
-      if (bc.captured) {
-        const oppSide = actorSide === Side.RED ? Side.BLACK : Side.RED;
-        parts.push(
-          `吃【${pieceLabel(oppSide, bc.captured_piece, bc.captured_piece === PieceType.HIDDEN)}】`,
-        );
-      }
-      if (bc.is_check) {
-        parts.push('将军！');
-      }
-      appendLog(parts.join(' · '));
       redrawBoard();
       break;
     }
@@ -545,9 +656,13 @@ function handleEnvelope(env: WsEnvelope): void {
       const over = env.payload as GameOverNotify;
       isCheck.value = false;
       lastSettlement.value = over;
+      if (over.match_id) {
+        lastMatchId.value = over.match_id;
+      }
       if (snapshot.value && snapshot.value.room_id === over.room_id) {
         snapshot.value = {
           ...snapshot.value,
+          match_id: over.match_id || snapshot.value.match_id,
           state: RoomState.FINISHED,
           winner: over.winner,
           game_over_reason: over.reason,
@@ -572,23 +687,6 @@ function handleEnvelope(env: WsEnvelope): void {
         if (over.winner === Side.BLACK) myWins.value += 1;
         else if (over.winner === Side.RED) myLosses.value += 1;
       }
-      const winText =
-        over.winner === Side.RED ? '红方获胜' : over.winner === Side.BLACK ? '黑方获胜' : '和棋';
-      const myDelta =
-        myUid.value === over.red_uid
-          ? over.red_elo_delta ?? 0
-          : myUid.value === over.black_uid
-            ? over.black_elo_delta ?? 0
-            : 0;
-      const myReward =
-        myUid.value === over.red_uid
-          ? over.red_points_reward ?? 0
-          : myUid.value === over.black_uid
-            ? over.black_points_reward ?? 0
-            : 0;
-      appendLog(
-        `终局：${winText}（${gameOverReasonLabel(over.reason)}），ELO ${formatSignedDelta(myDelta)}，积分 +${myReward}`,
-      );
       requestLeaderboard();
       requestShopList();
       redrawBoard();
@@ -619,7 +717,7 @@ function handleEnvelope(env: WsEnvelope): void {
       const nextPending = { ...pendingOrderNos.value };
       delete nextPending[resp.skin_id];
       pendingOrderNos.value = nextPending;
-      appendLog(`兑换成功（订单 ${resp.order_no}），剩余积分 ${resp.remaining_points}`);
+      showToast(`兑换成功，剩余 ${resp.remaining_points} 积分`);
       requestShopList();
       break;
     }
@@ -627,7 +725,7 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.SKIN_EQUIP_RESP: {
       const resp = env.payload as SkinEquipResp;
       mySkins.value = { ...resp.skins };
-      appendLog(`已装备新皮肤 (#${resp.skin_id})，棋盘视觉已实时刷新`);
+      showToast('皮肤已更新');
       requestShopList();
       redrawBoard();
       break;
@@ -637,7 +735,7 @@ function handleEnvelope(env: WsEnvelope): void {
       loggedIn.value = false;
       isMatching.value = false;
       stopMatchTimer();
-      appendLog(`强制下线：${env.message || '账号在其他地方登录'}`);
+      connNotice.value = env.message || '账号已在其他设备登录';
       break;
     }
   }
@@ -646,7 +744,7 @@ function handleEnvelope(env: WsEnvelope): void {
 const wsClient = new WsClient({
   onStatusChange(status, detail) {
     connStatus.value = status;
-    statusDetail.value = detail || status;
+    connNotice.value = status === 'connected' ? '' : detail || '';
     if (status === 'disconnected') {
       isMatching.value = false;
       stopMatchTimer();
@@ -671,14 +769,22 @@ function handleLogin(): void {
   myToken.value = '';
   sessionStorage.removeItem(STORAGE_JWT_KEY);
   if (!wsClient.isOpen()) {
-    wsClient.connect(wsUrl.value.trim());
+    wsClient.connect(defaultWsUrl);
     return;
   }
   wsClient.send(CmdId.LOGIN_REQ, { nickname: nick });
 }
 
+function ensureLoggedIn(): boolean {
+  if (loggedIn.value) return true;
+  activeDrawer.value = 'account';
+  showToast('请先登录账号');
+  return false;
+}
+
 function handleStartMatch(): void {
-  if (!loggedIn.value || isMatching.value || hasActiveRoom.value) return;
+  if (!ensureLoggedIn()) return;
+  if (isMatching.value || hasActiveRoom.value) return;
   wsClient.send(CmdId.MATCH_START_REQ, {
     mode: GameMode.JIEQI,
     match_type: MatchType.RANKED_PVP,
@@ -686,13 +792,11 @@ function handleStartMatch(): void {
 }
 
 function handleStartPvE(): void {
-  if (!loggedIn.value || isMatching.value || hasActiveRoom.value) return;
+  if (!ensureLoggedIn()) return;
+  if (isMatching.value || hasActiveRoom.value) return;
   lastMove.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
-  appendLog(
-    `发起 C++ 揭棋 AI 人机对战（难度：${difficultyLabel(selectedAiDifficulty.value)}）`,
-  );
   wsClient.send(CmdId.MATCH_START_REQ, {
     mode: GameMode.JIEQI,
     match_type: MatchType.PVE_AI,
@@ -706,7 +810,7 @@ function handleCancelMatch(): void {
 }
 
 function handleCreateRoom(): void {
-  if (!loggedIn.value) return;
+  if (!ensureLoggedIn()) return;
   lastMove.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
@@ -717,10 +821,10 @@ function handleCreateRoom(): void {
 }
 
 function handleJoinRoom(): void {
-  if (!loggedIn.value) return;
+  if (!ensureLoggedIn()) return;
   const rid = joinRoomIdInput.value.trim();
   if (!rid) {
-    appendLog('请先输入房间号');
+    showToast('请输入房间号');
     return;
   }
   lastMove.value = null;
@@ -729,22 +833,17 @@ function handleJoinRoom(): void {
   wsClient.send(CmdId.ROOM_JOIN_REQ, { room_id: rid });
 }
 
-function handlePullSnapshot(): void {
-  if (!snapshot.value) return;
-  wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, { room_id: snapshot.value.room_id });
-}
-
 function handleResign(): void {
   if (!snapshot.value || snapshot.value.state !== RoomState.PLAYING) return;
   wsClient.send(CmdId.RESIGN_REQ, { room_id: snapshot.value.room_id });
 }
 
 function handleSendChat(): void {
-  if (!loggedIn.value) return;
+  if (!ensureLoggedIn()) return;
   const content = chatInput.value.trim();
   if (!content) return;
   if (activeChatChannel.value === ChatChannel.ROOM && !hasActiveRoom.value) {
-    appendLog('尚未进入活跃对局，无法发送房间聊天');
+    showToast('当前不在活跃房间中');
     return;
   }
   wsClient.send(CmdId.CHAT_SEND_REQ, {
@@ -762,7 +861,7 @@ function handleBoardClick(ev: MouseEvent): void {
   if (!renderer || !snapshot.value) return;
   if (snapshot.value.state !== RoomState.PLAYING) return;
   if (!isMyTurn.value) {
-    appendLog('当前尚未轮到您走子');
+    showToast('当前尚未轮到您行棋');
     return;
   }
 
@@ -773,14 +872,12 @@ function handleBoardClick(ev: MouseEvent): void {
     (p) => p.row === pos.row && p.col === pos.col,
   );
 
-  // 点击己方棋子 -> 选中或切换选中
   if (clickedPiece && clickedPiece.side === mySide.value) {
     selectedPos.value = pos;
     redrawBoard();
     return;
   }
 
-  // 已选中己方棋子且点击空位或敌方棋子 -> 向 C++ 权威引擎提交落子
   if (selectedPos.value) {
     wsClient.send(CmdId.MOVE_REQ, {
       room_id: snapshot.value.room_id,
@@ -788,6 +885,14 @@ function handleBoardClick(ev: MouseEvent): void {
       to: pos,
     });
   }
+}
+
+function handleCapturedImageSrc(
+  skinId: number,
+  side: SideValue,
+  pieceType: PieceTypeValue,
+): string {
+  return getPieceAssetUrl(skinId, side, pieceType, pieceType === PieceType.HIDDEN);
 }
 
 watch([perspective, activeBoardSkinId, redPieceSkinId, blackPieceSkinId], () => {
@@ -801,6 +906,17 @@ watch(hasActiveRoom, (active) => {
 });
 
 onMounted(() => {
+  let initialTheme: ThemeMode = 'dark';
+  try {
+    const saved = localStorage.getItem(STORAGE_THEME_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      initialTheme = saved;
+    }
+  } catch {
+    // Fallback to dark theme.
+  }
+  applyTheme(initialTheme);
+
   const savedToken = sessionStorage.getItem(STORAGE_JWT_KEY) || '';
   const savedNick = sessionStorage.getItem(STORAGE_NICKNAME_KEY) || '';
   if (savedNick) {
@@ -809,22 +925,34 @@ onMounted(() => {
   }
   if (savedToken) {
     myToken.value = savedToken;
-    wsClient.connect(wsUrl.value.trim());
   }
+  wsClient.connect(defaultWsUrl);
 
   if (canvasRef.value) {
-    renderer = new BoardRenderer(canvasRef.value);
-    renderer.drawEmptyBoard(Side.RED);
+    renderer = new BoardRenderer(canvasRef.value, () => redrawBoard());
+    renderer.drawEmptyBoard(Side.RED, activeBoardSkinId.value);
   }
 
   clockTimer = window.setInterval(() => {
-    if (!snapshot.value || snapshot.value.state !== RoomState.PLAYING) return;
+    if (
+      !snapshot.value ||
+      snapshot.value.state !== RoomState.PLAYING ||
+      isUnlimitedGame.value
+    ) {
+      return;
+    }
     if (snapshot.value.current_turn === Side.RED) {
       redStepLeftMs.value = Math.max(0, redStepLeftMs.value - CLOCK_TICK_MS);
       redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - CLOCK_TICK_MS);
     } else if (snapshot.value.current_turn === Side.BLACK) {
-      blackStepLeftMs.value = Math.max(0, blackStepLeftMs.value - CLOCK_TICK_MS);
-      blackTotalLeftMs.value = Math.max(0, blackTotalLeftMs.value - CLOCK_TICK_MS);
+      blackStepLeftMs.value = Math.max(
+        0,
+        blackStepLeftMs.value - CLOCK_TICK_MS,
+      );
+      blackTotalLeftMs.value = Math.max(
+        0,
+        blackTotalLeftMs.value - CLOCK_TICK_MS,
+      );
     }
   }, CLOCK_TICK_MS);
 });
@@ -833,903 +961,1426 @@ onBeforeUnmount(() => {
   if (clockTimer !== null) {
     window.clearInterval(clockTimer);
   }
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+  }
   stopMatchTimer();
   wsClient.disconnect();
 });
 </script>
 
 <template>
-  <main class="arena-shell">
-    <header class="top-bar">
-      <div>
-        <h1>Xiangqi Arena · 揭棋实时对战</h1>
-        <p class="subtitle">C++20 权威引擎防透视 · Go Gateway/Match/Lobby · H5 Canvas</p>
-      </div>
-      <div class="header-right">
-        <div v-if="loggedIn" class="profile-pill">
-          <strong>{{ myNickname }}</strong>
-          <span>{{ myRankTitle }}</span>
-          <span>ELO {{ myElo }}</span>
-          <span>{{ myWins }}胜 {{ myLosses }}负</span>
-          <span class="points-tag">积分 {{ myPoints }}</span>
-        </div>
-        <button v-if="loggedIn" class="btn shop-btn" @click="openShopDrawer">
-          积分商城
-        </button>
-        <div class="status-pill" :data-status="connStatus">
-          <span class="dot" />
-          <span>{{ statusDetail }}</span>
-        </div>
-      </div>
-    </header>
+  <div class="app-root" :data-theme="theme">
+    <!-- Minimalist top navigation bar -->
+    <header class="nav-bar">
+      <div class="nav-left">
+        <span class="brand">Xiangqi Arena</span>
 
-    <section class="control-bar">
-      <div class="control-group">
-        <input v-model="wsUrl" class="input url-input" placeholder="ws://localhost:8080/ws" />
-        <input
-          v-model="nicknameInput"
-          class="input"
-          placeholder="输入昵称"
-          @keyup.enter="handleLogin"
-        />
-        <button class="btn primary" @click="handleLogin">
-          {{ loggedIn ? `切换账号 (#${myUid})` : '连接并登录' }}
-        </button>
-      </div>
-
-      <div v-if="loggedIn" class="control-group">
-        <button
-          v-if="!isMatching"
-          class="btn match-btn"
-          :disabled="hasActiveRoom"
-          @click="handleStartMatch"
-        >
-          在线匹配
-        </button>
-        <button v-else class="btn danger" @click="handleCancelMatch">
-          取消匹配 ({{ matchElapsedSec }}s · 扩圈 {{ matchRadiusHint }})
-        </button>
-        <span v-if="isMatching" class="match-hint">
-          约 {{ matchEstimatedSec }}s 无人匹配将自动安排拟人化棋友对局
-        </span>
-
-        <span class="divider">|</span>
-
-        <label class="pve-label">人机对战</label>
-        <select
-          v-model.number="selectedAiDifficulty"
-          class="input select-input"
-          :disabled="isMatching || hasActiveRoom"
-        >
-          <option :value="AiDifficulty.EASY">入门 AI</option>
-          <option :value="AiDifficulty.MEDIUM">进阶 AI</option>
-          <option :value="AiDifficulty.MASTER">大师 AI (多线程)</option>
-        </select>
-        <button
-          class="btn pve-btn"
-          :disabled="isMatching || hasActiveRoom"
-          @click="handleStartPvE"
-        >
-          人机开局
-        </button>
-
-        <span class="divider">|</span>
-
-        <input
-          v-model="createRoomIdInput"
-          class="input room-input"
-          placeholder="房间号(可留空自动生成)"
-        />
-        <button class="btn accent" :disabled="isMatching" @click="handleCreateRoom">
-          创建房间 (执红)
-        </button>
-        <input
-          v-model="joinRoomIdInput"
-          class="input room-input"
-          placeholder="输入房间号加入"
-          @keyup.enter="handleJoinRoom"
-        />
-        <button class="btn" :disabled="isMatching" @click="handleJoinRoom">加入房间 (执黑)</button>
-      </div>
-    </section>
-
-    <section class="arena-grid">
-      <div class="board-stage">
-        <canvas ref="canvasRef" width="540" height="600" @click="handleBoardClick" />
-      </div>
-
-      <aside class="side-panel">
-        <div class="card">
-          <div class="card-title">对局状态</div>
-          <div class="room-meta">
-            <span>房间号：<strong>{{ snapshot?.room_id || '-' }}</strong></span>
-            <span>步数：<strong>{{ snapshot?.move_count ?? 0 }}</strong></span>
-            <span>
-              我方：
-              <strong>
-                {{ mySide === Side.RED ? '红方' : mySide === Side.BLACK ? '黑方' : '观战/未入座' }}
-              </strong>
-            </span>
-          </div>
-          <div class="turn-banner" :class="{ check: isCheck, active: isMyTurn }">
-            {{ roomStatusText }}
-          </div>
-          <div v-if="settlementSummary" class="settlement-banner">
-            {{ settlementSummary }}
-          </div>
-        </div>
-
-        <div class="card players-card">
-          <div class="player-row red">
-            <div>
-              <strong>红方 · {{ snapshot?.red_player.nickname || '等待入座' }}</strong>
-              <span class="online-tag" :class="{ off: snapshot && !snapshot.red_player.online }">
-                {{ !snapshot ? '-' : snapshot.red_player.online ? '在线' : '掉线中' }}
-              </span>
-              <div v-if="snapshot?.red_player.skins" class="skin-sub">
-                {{ skinLoadoutLabel(snapshot.red_player.skins) }}
-              </div>
-            </div>
-            <div class="clock">
-              步时 {{ formatMs(redStepLeftMs) }} / 局时 {{ formatMs(redTotalLeftMs) }}
-            </div>
-          </div>
-
-          <div class="player-row black">
-            <div>
-              <strong>黑方 · {{ snapshot?.black_player.nickname || '等待对手' }}</strong>
-              <span
-                class="online-tag"
-                :class="{
-                  off: snapshot && snapshot.black_player.uid !== 0 && !snapshot.black_player.online,
-                }"
-              >
-                {{
-                  !snapshot || snapshot.black_player.uid === 0
-                    ? '空位'
-                    : snapshot.black_player.online
-                      ? '在线'
-                      : '掉线中'
-                }}
-              </span>
-              <div v-if="snapshot?.black_player.skins" class="skin-sub">
-                {{ skinLoadoutLabel(snapshot.black_player.skins) }}
-              </div>
-            </div>
-            <div class="clock">
-              步时 {{ formatMs(blackStepLeftMs) }} / 局时 {{ formatMs(blackTotalLeftMs) }}
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-title">吃子池（未翻暗子以「暗」脱敏）</div>
-          <div class="captured-row">
-            <span class="cap-label red-text">红方吃子：</span>
-            <span v-if="!snapshot?.red_captured.length" class="muted">暂无</span>
-            <span
-              v-for="(t, idx) in snapshot?.red_captured || []"
-              :key="`rc-${idx}`"
-              class="cap-chip black-chip"
-            >
-              {{ pieceLabel(Side.BLACK, t, t === PieceType.HIDDEN) }}
-            </span>
-          </div>
-          <div class="captured-row">
-            <span class="cap-label black-text">黑方吃子：</span>
-            <span v-if="!snapshot?.black_captured.length" class="muted">暂无</span>
-            <span
-              v-for="(t, idx) in snapshot?.black_captured || []"
-              :key="`bc-${idx}`"
-              class="cap-chip red-chip"
-            >
-              {{ pieceLabel(Side.RED, t, t === PieceType.HIDDEN) }}
-            </span>
-          </div>
-        </div>
-
-        <div class="card actions-row">
+        <div class="nav-actions">
           <button
-            class="btn danger"
+            v-if="!isMatching"
+            class="nav-btn"
+            :disabled="hasActiveRoom"
+            @click="handleStartMatch"
+          >
+            匹配
+          </button>
+          <button v-else class="nav-btn active" @click="handleCancelMatch">
+            取消匹配 {{ matchElapsedSec }}s
+          </button>
+
+          <div class="nav-pve-group">
+            <select
+              v-model.number="selectedAiDifficulty"
+              class="nav-select"
+              :disabled="isMatching || hasActiveRoom"
+              aria-label="人机难度"
+            >
+              <option :value="AiDifficulty.EASY">入门</option>
+              <option :value="AiDifficulty.MEDIUM">进阶</option>
+              <option :value="AiDifficulty.MASTER">大师</option>
+            </select>
+            <button
+              class="nav-btn"
+              :disabled="isMatching || hasActiveRoom"
+              @click="handleStartPvE"
+            >
+              人机
+            </button>
+          </div>
+
+          <button
+            class="nav-btn"
             :disabled="!snapshot || snapshot.state !== RoomState.PLAYING"
             @click="handleResign"
           >
             认输
           </button>
-          <button class="btn" :disabled="!snapshot" @click="handlePullSnapshot">
-            拉取快照
+
+          <button class="nav-btn" @click="manualFlip = !manualFlip">翻转</button>
+
+          <button
+            class="nav-btn"
+            :disabled="!exportableMatchId"
+            @click="handleSaveReplay"
+          >
+            保存棋谱
           </button>
-          <button class="btn" @click="manualFlip = !manualFlip">翻转视角</button>
-        </div>
-
-        <div class="card log-card">
-          <div class="card-title">对局动态</div>
-          <ul class="log-list">
-            <li v-if="!logs.length" class="muted">连接 Gateway 并点击「在线匹配」或创建房间即可开局。</li>
-            <li v-for="(line, i) in logs" :key="i">{{ line }}</li>
-          </ul>
-        </div>
-      </aside>
-    </section>
-
-    <section class="community-grid">
-      <div class="card chat-card">
-        <div class="card-header-row">
-          <div class="card-title">即时聊天室</div>
-          <div class="tab-group">
-            <button
-              class="tab-btn"
-              :class="{ active: activeChatChannel === ChatChannel.WORLD }"
-              @click="activeChatChannel = ChatChannel.WORLD"
-            >
-              世界频道
-            </button>
-            <button
-              class="tab-btn"
-              :class="{ active: activeChatChannel === ChatChannel.ROOM }"
-              :disabled="!hasActiveRoom"
-              @click="activeChatChannel = ChatChannel.ROOM"
-            >
-              房间频道
-            </button>
-          </div>
-        </div>
-
-        <ul class="chat-list">
-          <li v-if="!visibleChatMessages.length" class="muted">
-            {{ activeChatChannel === ChatChannel.WORLD ? '世界频道暂无消息，打个招呼吧。' : '房间内暂无聊天消息。' }}
-          </li>
-          <li v-for="(msg, idx) in visibleChatMessages" :key="`${msg.sent_at_ms}-${idx}`">
-            <span class="chat-time">[{{ formatTimeMs(msg.sent_at_ms) }}]</span>
-            <strong class="chat-sender">{{ msg.sender_nickname }}：</strong>
-            <span>{{ msg.content }}</span>
-          </li>
-        </ul>
-
-        <div class="chat-input-row">
-          <input
-            v-model="chatInput"
-            class="input chat-input"
-            :disabled="!loggedIn"
-            :placeholder="activeChatChannel === ChatChannel.WORLD ? '发送世界消息...' : '发送房间消息...'"
-            @keyup.enter="handleSendChat"
-          />
-          <button class="btn primary" :disabled="!loggedIn" @click="handleSendChat">发送</button>
         </div>
       </div>
 
-      <div class="card leaderboard-card">
-        <div class="card-header-row">
-          <div class="card-title">
-            ELO 排行榜
-            <span v-if="selfRank > 0" class="self-rank-badge">我的排名：第 {{ selfRank }} 名</span>
-          </div>
-          <button class="btn small-btn" :disabled="!loggedIn" @click="requestLeaderboard">
-            刷新榜单
-          </button>
+      <div class="nav-right">
+        <span v-if="isMatching" class="nav-hint">
+          预计 {{ matchEstimatedSec }}s
+        </span>
+        <button
+          class="icon-btn"
+          :title="theme === 'dark' ? '切换浅色' : '切换深色'"
+          :aria-label="theme === 'dark' ? '切换浅色' : '切换深色'"
+          @click="toggleTheme"
+        >
+          <!-- Sun icon (shown in dark mode) -->
+          <svg
+            v-if="theme === 'dark'"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="12" r="4" />
+            <path
+              d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
+            />
+          </svg>
+          <!-- Moon icon (shown in light mode) -->
+          <svg
+            v-else
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </button>
+
+        <button
+          class="icon-btn"
+          :class="{ active: sidebarVisible }"
+          :title="sidebarVisible ? '隐藏侧栏' : '显示侧栏'"
+          :aria-label="sidebarVisible ? '隐藏侧栏' : '显示侧栏'"
+          @click="toggleSidebar"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <line x1="15" y1="4" x2="15" y2="20" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Gentle banner only when actually disconnected or kicked -->
+    <div v-if="showConnectionBanner" class="notice-bar">
+      <span>{{ connNotice }}</span>
+      <button
+        v-if="connStatus === 'kicked'"
+        class="notice-action"
+        @click="activeDrawer = 'account'"
+      >
+        重新登录
+      </button>
+    </div>
+
+    <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
+
+    <!-- Centered main play stage -->
+    <main class="stage-wrap" @click.self="activeDrawer = null">
+      <div class="board-column">
+        <!-- Subtle status line above board -->
+        <div class="status-line" :class="{ check: isCheck }">
+          <span>{{ boardStatusText }}</span>
+          <span v-if="snapshot?.room_id" class="room-tag">
+            #{{ snapshot.room_id }}
+          </span>
         </div>
 
-        <table class="lb-table">
+        <!-- Top player bar + compact mini captured pieces (ref/3.jpg) -->
+        <div class="player-bar" :class="{ active: topSeat.isTurn }">
+          <div class="player-left">
+            <div class="avatar-circle" :data-side="topSeat.side">
+              {{ topSeat.sideLabel }}
+            </div>
+            <div class="player-info">
+              <div class="player-name-row">
+                <span class="player-name">{{ topSeat.nickname }}</span>
+                <span
+                  v-if="topSeat.seated"
+                  class="presence-dot"
+                  :class="{ online: topSeat.online }"
+                />
+              </div>
+              <div class="captured-strip">
+                <img
+                  v-for="(pt, idx) in topSeat.capturedPieces"
+                  :key="`top-cap-${idx}`"
+                  :src="
+                    handleCapturedImageSrc(
+                      topSeat.capturedSkinId,
+                      topSeat.capturedSide,
+                      pt,
+                    )
+                  "
+                  :alt="
+                    pieceLabel(
+                      topSeat.capturedSide,
+                      pt,
+                      pt === PieceType.HIDDEN,
+                    )
+                  "
+                  class="captured-mini"
+                  :class="{ hidden: pt === PieceType.HIDDEN }"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div v-if="snapshot && topSeat.seated" class="clock-area">
+            <span v-if="isUnlimitedGame" class="unlimited-tag">不限时</span>
+            <span v-else class="clock-text">
+              {{ formatMs(topSeat.stepLeftMs) }} · {{ formatMs(topSeat.totalLeftMs) }}
+            </span>
+          </div>
+        </div>
+
+        <!-- Static-asset wooden Xiangqi/Jieqi canvas -->
+        <div class="board-frame">
+          <canvas
+            ref="canvasRef"
+            width="540"
+            height="600"
+            @click="handleBoardClick"
+          />
+        </div>
+
+        <!-- Bottom player bar + compact mini captured pieces (ref/3.jpg) -->
+        <div class="player-bar" :class="{ active: bottomSeat.isTurn }">
+          <div class="player-left">
+            <div class="avatar-circle" :data-side="bottomSeat.side">
+              {{ bottomSeat.sideLabel }}
+            </div>
+            <div class="player-info">
+              <div class="player-name-row">
+                <span class="player-name">{{ bottomSeat.nickname }}</span>
+                <span
+                  v-if="bottomSeat.seated"
+                  class="presence-dot"
+                  :class="{ online: bottomSeat.online }"
+                />
+              </div>
+              <div class="captured-strip">
+                <img
+                  v-for="(pt, idx) in bottomSeat.capturedPieces"
+                  :key="`bot-cap-${idx}`"
+                  :src="
+                    handleCapturedImageSrc(
+                      bottomSeat.capturedSkinId,
+                      bottomSeat.capturedSide,
+                      pt,
+                    )
+                  "
+                  :alt="
+                    pieceLabel(
+                      bottomSeat.capturedSide,
+                      pt,
+                      pt === PieceType.HIDDEN,
+                    )
+                  "
+                  class="captured-mini"
+                  :class="{ hidden: pt === PieceType.HIDDEN }"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div v-if="snapshot && bottomSeat.seated" class="clock-area">
+            <span v-if="isUnlimitedGame" class="unlimited-tag">不限时</span>
+            <span v-else class="clock-text">
+              {{ formatMs(bottomSeat.stepLeftMs) }} ·
+              {{ formatMs(bottomSeat.totalLeftMs) }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Transparent monochrome vector right sidebar (default visible) -->
+    <nav
+      v-if="sidebarVisible"
+      class="vector-sidebar"
+      aria-label="功能侧栏"
+    >
+      <button
+        class="rail-item"
+        :class="{ active: activeDrawer === 'account' }"
+        @click="toggleDrawer('account')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <circle cx="12" cy="8" r="4" />
+          <path d="M4 20c1.5-3.8 4.8-5.5 8-5.5s6.5 1.7 8 5.5" />
+        </svg>
+        <span>账号</span>
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ active: activeDrawer === 'create' }"
+        @click="toggleDrawer('create')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="4" y="4" width="16" height="16" rx="3" />
+          <line x1="12" y1="8" x2="12" y2="16" />
+          <line x1="8" y1="12" x2="16" y2="12" />
+        </svg>
+        <span>建房</span>
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ active: activeDrawer === 'join' }"
+        @click="toggleDrawer('join')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+          <polyline points="10 17 15 12 10 7" />
+          <line x1="15" y1="12" x2="3" y2="12" />
+        </svg>
+        <span>进房</span>
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ active: activeDrawer === 'rank' }"
+        @click="toggleDrawer('rank')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="4" y="13" width="4" height="7" rx="1" />
+          <rect x="10" y="6" width="4" height="14" rx="1" />
+          <rect x="16" y="10" width="4" height="10" rx="1" />
+        </svg>
+        <span>排行</span>
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ active: activeDrawer === 'chat' }"
+        @click="toggleDrawer('chat')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path
+            d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
+          />
+        </svg>
+        <span>聊天</span>
+      </button>
+
+      <button
+        class="rail-item"
+        :class="{ active: activeDrawer === 'shop' }"
+        @click="toggleDrawer('shop')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" />
+          <line x1="3" y1="6" x2="21" y2="6" />
+          <path d="M16 10a4 4 0 0 1-8 0" />
+        </svg>
+        <span>商城</span>
+      </button>
+    </nav>
+
+    <!-- Restrained translucent side drawer -->
+    <aside v-if="activeDrawer" class="side-drawer">
+      <div class="drawer-header">
+        <span class="drawer-title">
+          {{
+            activeDrawer === 'account'
+              ? '账号'
+              : activeDrawer === 'create'
+                ? '创建房间'
+                : activeDrawer === 'join'
+                  ? '加入房间'
+                  : activeDrawer === 'rank'
+                    ? 'ELO 排行'
+                    : activeDrawer === 'chat'
+                      ? '聊天'
+                      : '积分商城'
+          }}
+        </span>
+        <button
+          class="drawer-close"
+          aria-label="关闭抽屉"
+          @click="activeDrawer = null"
+        >
+          ×
+        </button>
+      </div>
+
+      <!-- Account drawer -->
+      <div v-if="activeDrawer === 'account'" class="drawer-body">
+        <div v-if="loggedIn" class="profile-summary">
+          <div class="profile-row">
+            <span class="label">昵称</span>
+            <strong>{{ myNickname }}</strong>
+          </div>
+          <div class="profile-row">
+            <span class="label">段位</span>
+            <span>{{ myRankTitle }}</span>
+          </div>
+          <div class="profile-row">
+            <span class="label">ELO</span>
+            <strong>{{ myElo }}</strong>
+          </div>
+          <div class="profile-row">
+            <span class="label">战绩</span>
+            <span>{{ myWins }} 胜 {{ myLosses }} 负</span>
+          </div>
+          <div class="profile-row">
+            <span class="label">积分</span>
+            <strong>{{ myPoints }}</strong>
+          </div>
+        </div>
+        <div class="form-stack">
+          <input
+            v-model="nicknameInput"
+            class="field-input"
+            placeholder="输入昵称"
+            @keyup.enter="handleLogin"
+          />
+          <button class="solid-btn" @click="handleLogin">
+            {{ loggedIn ? '切换账号' : '登录' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Create room drawer -->
+      <div v-else-if="activeDrawer === 'create'" class="drawer-body">
+        <p class="drawer-desc">创建手动对局房间（执红先手），将房间号发给好友即可对弈。</p>
+        <div class="form-stack">
+          <input
+            v-model="createRoomIdInput"
+            class="field-input"
+            placeholder="房间号（留空自动生成）"
+            @keyup.enter="handleCreateRoom"
+          />
+          <button
+            class="solid-btn"
+            :disabled="isMatching"
+            @click="handleCreateRoom"
+          >
+            创建房间
+          </button>
+        </div>
+      </div>
+
+      <!-- Join room drawer -->
+      <div v-else-if="activeDrawer === 'join'" class="drawer-body">
+        <p class="drawer-desc">输入好友分享的房间号加入对局（执黑后手）。</p>
+        <div class="form-stack">
+          <input
+            v-model="joinRoomIdInput"
+            class="field-input"
+            placeholder="输入房间号"
+            @keyup.enter="handleJoinRoom"
+          />
+          <button
+            class="solid-btn"
+            :disabled="isMatching"
+            @click="handleJoinRoom"
+          >
+            加入房间
+          </button>
+        </div>
+      </div>
+
+      <!-- Leaderboard drawer -->
+      <div v-else-if="activeDrawer === 'rank'" class="drawer-body">
+        <div class="drawer-toolbar">
+          <span class="muted-text">
+            {{ selfRank > 0 ? `我的排名：第 ${selfRank} 名` : '实时榜单' }}
+          </span>
+          <button
+            class="ghost-btn"
+            :disabled="!loggedIn"
+            @click="requestLeaderboard"
+          >
+            刷新
+          </button>
+        </div>
+        <table class="rank-table">
           <thead>
             <tr>
-              <th>排名</th>
-              <th>昵称</th>
-              <th>段位</th>
+              <th>#</th>
+              <th>棋手</th>
               <th>ELO</th>
               <th>胜/负</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!leaderboardEntries.length">
-              <td colspan="5" class="muted center-cell">暂无排行数据</td>
+              <td colspan="4" class="empty-cell">暂无数据</td>
             </tr>
             <tr
               v-for="entry in leaderboardEntries"
               :key="entry.uid"
-              :class="{ 'self-row': entry.uid === myUid }"
+              :class="{ self: entry.uid === myUid }"
             >
-              <td>#{{ entry.rank }}</td>
+              <td>{{ entry.rank }}</td>
               <td>{{ entry.nickname }}</td>
-              <td>{{ entry.rank_title }}</td>
               <td><strong>{{ entry.elo }}</strong></td>
-              <td>{{ entry.wins }} / {{ entry.losses }}</td>
+              <td>{{ entry.wins }}/{{ entry.losses }}</td>
             </tr>
           </tbody>
         </table>
       </div>
-    </section>
 
-    <div v-if="shopOpen" class="shop-overlay" @click.self="shopOpen = false">
-      <section class="shop-drawer">
-        <div class="shop-header">
-          <div>
-            <h2>积分商城与皮肤工坊</h2>
-            <p class="shop-sub">当前积分余额：<strong>{{ myPoints }}</strong>（胜 +100 / 和 +40 / 负 +20）</p>
-          </div>
-          <button class="btn small-btn" @click="shopOpen = false">关闭</button>
+      <!-- Chat drawer -->
+      <div v-else-if="activeDrawer === 'chat'" class="drawer-body chat-body">
+        <div class="segmented">
+          <button
+            class="seg-btn"
+            :class="{ active: activeChatChannel === ChatChannel.WORLD }"
+            @click="activeChatChannel = ChatChannel.WORLD"
+          >
+            世界
+          </button>
+          <button
+            class="seg-btn"
+            :class="{ active: activeChatChannel === ChatChannel.ROOM }"
+            :disabled="!hasActiveRoom"
+            @click="activeChatChannel = ChatChannel.ROOM"
+          >
+            房间
+          </button>
         </div>
 
-        <div class="tab-group shop-tabs">
+        <ul class="chat-feed">
+          <li v-if="!visibleChatMessages.length" class="empty-cell">
+            暂无消息
+          </li>
+          <li
+            v-for="(msg, idx) in visibleChatMessages"
+            :key="`${msg.sent_at_ms}-${idx}`"
+          >
+            <span class="chat-meta">{{ formatTimeMs(msg.sent_at_ms) }}</span>
+            <strong>{{ msg.sender_nickname }}：</strong>
+            <span>{{ msg.content }}</span>
+          </li>
+        </ul>
+
+        <div class="chat-compose">
+          <input
+            v-model="chatInput"
+            class="field-input"
+            :disabled="!loggedIn"
+            placeholder="输入消息..."
+            @keyup.enter="handleSendChat"
+          />
           <button
-            class="tab-btn"
+            class="solid-btn compact"
+            :disabled="!loggedIn"
+            @click="handleSendChat"
+          >
+            发送
+          </button>
+        </div>
+      </div>
+
+      <!-- Shop drawer -->
+      <div v-else-if="activeDrawer === 'shop'" class="drawer-body">
+        <div class="drawer-toolbar">
+          <span class="muted-text">积分：<strong>{{ myPoints }}</strong></span>
+          <button class="ghost-btn" :disabled="!loggedIn" @click="requestShopList">
+            刷新
+          </button>
+        </div>
+
+        <div class="segmented">
+          <button
+            class="seg-btn"
             :class="{ active: shopCategory === SkinCategory.UNSPECIFIED }"
             @click="shopCategory = SkinCategory.UNSPECIFIED"
           >
-            全部皮肤
+            全部
           </button>
           <button
-            class="tab-btn"
+            class="seg-btn"
             :class="{ active: shopCategory === SkinCategory.BOARD }"
             @click="shopCategory = SkinCategory.BOARD"
           >
-            棋盘主题
+            棋盘
           </button>
           <button
-            class="tab-btn"
+            class="seg-btn"
             :class="{ active: shopCategory === SkinCategory.PIECE }"
             @click="shopCategory = SkinCategory.PIECE"
           >
-            棋子材质
+            棋子
           </button>
-          <button class="btn small-btn" @click="requestShopList">刷新</button>
         </div>
 
-        <div class="skin-grid">
-          <article
+        <div class="shop-list">
+          <div
             v-for="item in visibleShopItems"
             :key="item.skin_id"
-            class="skin-card"
+            class="shop-row"
             :class="{ equipped: item.equipped }"
           >
-            <div
-              class="skin-swatch"
+            <img
+              :src="getSkinPreviewImageUrl(item.skin_id)"
+              :alt="item.name"
+              class="shop-thumb"
               :class="{ round: item.category === SkinCategory.PIECE }"
-              :style="getSkinPreviewStyle(item.skin_id)"
-            >
-              <span>{{ item.category === SkinCategory.BOARD ? '楚河' : '帅' }}</span>
-            </div>
-            <div class="skin-meta">
-              <div class="skin-name">{{ item.name }}</div>
-              <div class="skin-price">
-                {{ item.price_points === 0 ? '默认免费' : `${item.price_points} 积分` }}
+            />
+            <div class="shop-info">
+              <div class="shop-name">{{ item.name }}</div>
+              <div class="shop-price">
+                {{ item.price_points === 0 ? '免费' : `${item.price_points} 积分` }}
               </div>
             </div>
-            <div class="skin-actions">
-              <span v-if="item.equipped" class="equipped-badge">已装备</span>
+            <div class="shop-action">
+              <span v-if="item.equipped" class="equipped-text">使用中</span>
               <button
                 v-else-if="item.owned"
-                class="btn primary small-btn"
+                class="ghost-btn"
                 @click="handleEquipSkin(item.skin_id)"
               >
                 装备
               </button>
               <button
                 v-else
-                class="btn match-btn small-btn"
+                class="solid-btn compact"
                 :disabled="myPoints < item.price_points"
                 @click="handleBuySkin(item.skin_id)"
               >
-                {{ myPoints < item.price_points ? '积分不足' : '立即兑换' }}
+                兑换
               </button>
             </div>
-          </article>
+          </div>
         </div>
-      </section>
-    </div>
-  </main>
+      </div>
+    </aside>
+  </div>
 </template>
 
 <style scoped>
-.arena-shell {
+.app-root {
+  --bg-page: #121316;
+  --bg-nav: rgba(18, 19, 22, 0.9);
+  --bg-surface: #1a1c20;
+  --bg-drawer: rgba(24, 26, 31, 0.92);
+  --bg-input: #14161a;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: rgba(255, 255, 255, 0.11);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-primary: #e4e5e7;
+  --text-secondary: #9ba0a9;
+  --text-muted: #6f747d;
+  --icon-color: #a1a5ae;
+  --icon-hover: #f3f4f6;
+  --solid-bg: #e4e5e7;
+  --solid-text: #121316;
+  --check-accent: #c9584f;
+
+  min-height: 100vh;
+  background: var(--bg-page);
+  color: var(--text-primary);
   font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  max-width: 1120px;
-  margin: 0 auto;
-  padding: 20px;
-  color: #1f2937;
-}
-.top-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-bottom: 14px;
-}
-.top-bar h1 {
-  margin: 0;
-  font-size: 22px;
-}
-.subtitle {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: #6b7280;
-}
-.header-right {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.profile-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  font-size: 13px;
-  color: #1e40af;
-}
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  font-size: 13px;
-  background: #f3f4f6;
-}
-.status-pill .dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #9ca3af;
-}
-.status-pill[data-status='connected'] .dot {
-  background: #16a34a;
-}
-.status-pill[data-status='connecting'] .dot {
-  background: #d97706;
-}
-.status-pill[data-status='kicked'] .dot {
-  background: #dc2626;
-}
-.control-bar {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  background: #f9fafb;
-  border: 1px solid #e5e7eb;
-  border-radius: 10px;
-  padding: 12px;
-  margin-bottom: 16px;
+  transition: background-color 0.2s ease, color 0.2s ease;
 }
-.control-group {
+
+.app-root[data-theme='light'] {
+  --bg-page: #f5f4f0;
+  --bg-nav: rgba(245, 244, 240, 0.92);
+  --bg-surface: #ffffff;
+  --bg-drawer: rgba(255, 255, 255, 0.94);
+  --bg-input: #f2f1ed;
+  --bg-hover: rgba(0, 0, 0, 0.05);
+  --bg-active: rgba(0, 0, 0, 0.09);
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.16);
+  --text-primary: #18191c;
+  --text-secondary: #555961;
+  --text-muted: #7c818a;
+  --icon-color: #555961;
+  --icon-hover: #111315;
+  --solid-bg: #1d1f24;
+  --solid-text: #f5f4f0;
+  --check-accent: #a6342c;
+}
+
+/* Minimalist top bar (50px) */
+.nav-bar {
+  height: 50px;
+  padding: 0 20px;
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
   align-items: center;
-}
-.divider {
-  color: #d1d5db;
-  margin: 0 2px;
-}
-.match-hint {
-  font-size: 12px;
-  color: #6b7280;
-}
-.input {
-  padding: 7px 10px;
-  border: 1px solid #d1d5db;
-  border-radius: 6px;
-  font-size: 14px;
-}
-.url-input {
-  width: 240px;
-}
-.room-input {
-  width: 170px;
-}
-.btn {
-  padding: 7px 14px;
-  border-radius: 6px;
-  border: 1px solid #d1d5db;
-  background: #ffffff;
-  cursor: pointer;
-  font-size: 14px;
-}
-.small-btn {
-  padding: 4px 10px;
-  font-size: 12px;
-}
-.btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.btn.primary {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #fff;
-}
-.btn.match-btn {
-  background: #059669;
-  border-color: #059669;
-  color: #fff;
-  font-weight: 600;
-}
-.btn.accent {
-  background: #b91c1c;
-  border-color: #b91c1c;
-  color: #fff;
-}
-.btn.danger {
-  background: #dc2626;
-  border-color: #dc2626;
-  color: #fff;
-}
-.arena-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 20px;
-  align-items: flex-start;
-  margin-bottom: 16px;
-}
-.board-stage canvas {
-  display: block;
-  border: 2px solid #5c3a21;
-  border-radius: 8px;
-  cursor: pointer;
-  box-shadow: 0 8px 24px rgba(92, 58, 33, 0.18);
-}
-.side-panel {
-  flex: 1;
-  min-width: 300px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.community-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
-  gap: 16px;
-}
-.card {
-  background: #ffffff;
-  border: 1px solid #e5e7eb;
-  border-radius: 10px;
-  padding: 12px 14px;
-}
-.card-header-row {
-  display: flex;
   justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.card-title {
-  font-weight: 600;
-  font-size: 14px;
-  margin-bottom: 8px;
-  color: #374151;
-}
-.card-header-row .card-title {
-  margin-bottom: 0;
-}
-.room-meta {
-  display: flex;
-  flex-wrap: wrap;
   gap: 12px;
-  font-size: 13px;
-  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-nav);
+  backdrop-filter: blur(10px);
+  position: sticky;
+  top: 0;
+  z-index: 20;
 }
-.turn-banner {
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: #f3f4f6;
-  font-weight: 600;
-  text-align: center;
-}
-.turn-banner.active {
-  background: #dbeafe;
-  color: #1e40af;
-}
-.turn-banner.check {
-  background: #fee2e2;
-  color: #b91c1c;
-}
-.settlement-banner {
-  margin-top: 8px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: #ecfdf5;
-  border: 1px solid #a7f3d0;
-  color: #065f46;
-  font-size: 13px;
-  font-weight: 600;
-  text-align: center;
-}
-.players-card {
+
+.nav-left {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.player-row {
-  display: flex;
-  justify-content: space-between;
   align-items: center;
-  padding: 8px 10px;
-  border-radius: 6px;
-  font-size: 13px;
+  gap: 18px;
+  min-width: 0;
+  overflow-x: auto;
 }
-.player-row.red {
-  background: #fef2f2;
-  border-left: 4px solid #b91c1c;
-}
-.player-row.black {
-  background: #f3f4f6;
-  border-left: 4px solid #1f2937;
-}
-.online-tag {
-  margin-left: 8px;
-  font-size: 12px;
-  color: #15803d;
-}
-.online-tag.off {
-  color: #dc2626;
-}
-.clock {
-  font-variant-numeric: tabular-nums;
+
+.brand {
+  font-size: 14px;
   font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-primary);
+  white-space: nowrap;
 }
-.captured-row {
+
+.nav-actions {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  margin-bottom: 6px;
-  font-size: 13px;
-}
-.cap-chip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  font-size: 13px;
-  font-weight: 700;
-}
-.red-chip {
-  background: #fef2f2;
-  border: 1px solid #b91c1c;
-  color: #b91c1c;
-}
-.black-chip {
-  background: #f3f4f6;
-  border: 1px solid #1f2937;
-  color: #1f2937;
-}
-.red-text {
-  color: #b91c1c;
-  font-weight: 600;
-}
-.black-text {
-  color: #1f2937;
-  font-weight: 600;
-}
-.actions-row {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.log-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  max-height: 150px;
-  overflow-y: auto;
-  font-size: 12px;
-  line-height: 1.6;
-}
-.tab-group {
-  display: inline-flex;
   gap: 6px;
 }
-.tab-btn {
-  padding: 4px 10px;
+
+.nav-pve-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-subtle);
   border-radius: 6px;
-  border: 1px solid #d1d5db;
-  background: #f9fafb;
+  overflow: hidden;
+}
+
+.nav-pve-group .nav-btn {
+  border: none;
+  border-radius: 0;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.nav-select {
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+  outline: none;
+}
+
+.nav-select option {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.nav-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.nav-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.nav-btn.active {
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+}
+
+.nav-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.nav-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.nav-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-right: 4px;
+}
+
+.icon-btn {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--icon-color);
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.icon-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.icon-btn:hover {
+  color: var(--icon-hover);
+  background: var(--bg-hover);
+}
+
+.icon-btn.active {
+  color: var(--icon-hover);
+}
+
+/* Gentle disconnect/kicked notice & ephemeral toast */
+.notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.notice-action {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-primary);
   font-size: 12px;
   cursor: pointer;
 }
-.tab-btn.active {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
+
+.toast-pill {
+  position: fixed;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 12px;
+  z-index: 40;
+  pointer-events: none;
 }
-.tab-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.chat-list {
-  list-style: none;
-  margin: 0 0 10px;
-  padding: 8px;
-  height: 180px;
-  overflow-y: auto;
-  border: 1px solid #f3f4f6;
-  border-radius: 6px;
-  background: #fafafa;
-  font-size: 13px;
-  line-height: 1.6;
-}
-.chat-time {
-  color: #9ca3af;
-  font-size: 11px;
-  margin-right: 4px;
-}
-.chat-sender {
-  color: #1f2937;
-}
-.chat-input-row {
+
+/* Centered main board stage */
+.stage-wrap {
+  flex: 1;
   display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px 72px 22px 20px;
+}
+
+.board-column {
+  width: min(540px, 100%);
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
-.chat-input {
-  flex: 1;
-}
-.self-rank-badge {
-  margin-left: 8px;
-  font-size: 12px;
-  font-weight: 500;
-  color: #2563eb;
-}
-.lb-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.lb-table th,
-.lb-table td {
-  padding: 6px 8px;
-  border-bottom: 1px solid #f3f4f6;
-  text-align: left;
-}
-.lb-table th {
-  color: #6b7280;
-  font-weight: 600;
-}
-.lb-table tr.self-row {
-  background: #eff6ff;
-}
-.center-cell {
-  text-align: center;
-}
-.muted {
-  color: #9ca3af;
-}
-.points-tag {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: #fef3c7;
-  color: #92400e;
-  font-weight: 700;
-}
-.btn.shop-btn {
-  background: #d97706;
-  border-color: #d97706;
-  color: #ffffff;
-  font-weight: 600;
-}
-.btn.pve-btn {
-  background: #7c3aed;
-  border-color: #7c3aed;
-  color: #ffffff;
-  font-weight: 600;
-}
-.pve-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: #4b5563;
-}
-.select-input {
-  background: #ffffff;
-}
-.skin-sub {
-  margin-top: 2px;
-  font-size: 11px;
-  color: #6b7280;
-}
-.shop-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.45);
+
+.status-line {
   display: flex;
-  justify-content: flex-end;
-  z-index: 40;
-}
-.shop-drawer {
-  width: min(460px, 94vw);
-  height: 100%;
-  background: #ffffff;
-  padding: 20px;
-  box-shadow: -8px 0 32px rgba(15, 23, 42, 0.22);
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  overflow-y: auto;
-}
-.shop-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-}
-.shop-header h2 {
-  margin: 0;
-  font-size: 18px;
-}
-.shop-sub {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: #4b5563;
-}
-.shop-tabs {
   align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 0 2px;
+  min-height: 18px;
 }
-.skin-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 12px;
+
+.status-line.check {
+  color: var(--check-accent);
+  font-weight: 500;
 }
-.skin-card {
-  border: 1px solid #e5e7eb;
-  border-radius: 10px;
-  padding: 12px;
+
+.room-tag {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Compact top & bottom player bars with mini captured piece strip (ref/3.jpg) */
+.player-bar {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 0.15s ease;
+}
+
+.player-bar.active {
+  border-color: var(--border-strong);
+}
+
+.player-left {
+  display: flex;
   align-items: center;
   gap: 10px;
-  background: #fafafa;
+  min-width: 0;
+  flex: 1;
 }
-.skin-card.equipped {
-  border-color: #2563eb;
-  background: #eff6ff;
-}
-.skin-swatch {
-  width: 84px;
-  height: 58px;
-  border-radius: 8px;
-  border: 2px solid;
+
+.avatar-circle {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-family: 'KaiTi', 'STKaiti', serif;
-  font-weight: 700;
-  font-size: 18px;
-  color: #1f2937;
-  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.14);
-}
-.skin-swatch.round {
-  width: 58px;
-  height: 58px;
-  border-radius: 50%;
-}
-.skin-meta {
-  text-align: center;
-}
-.skin-name {
-  font-weight: 600;
   font-size: 14px;
+  font-weight: 600;
+  flex-shrink: 0;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
 }
-.skin-price {
+
+.avatar-circle[data-side='1'] {
+  color: #c2554a;
+}
+
+.player-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.player-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.player-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.presence-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.presence-dot.online {
+  background: #6c9a76;
+}
+
+.captured-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-height: 22px;
+}
+
+.captured-mini {
+  width: 22px;
+  height: 22px;
+  display: block;
+  object-fit: contain;
+  user-select: none;
+}
+
+.captured-mini.hidden {
+  filter: brightness(0.62) saturate(0.55);
+  opacity: 0.82;
+}
+
+.clock-area {
+  flex-shrink: 0;
   font-size: 12px;
-  color: #b45309;
-  margin-top: 2px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
-.skin-actions {
+
+.unlimited-tag {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.clock-text {
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.board-frame {
+  width: 100%;
   display: flex;
   justify-content: center;
 }
-.equipped-badge {
-  display: inline-block;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: #dbeafe;
-  color: #1d4ed8;
-  font-size: 12px;
+
+.board-frame canvas {
+  display: block;
+  width: 100% !important;
+  height: auto !important;
+  border-radius: 6px;
+  cursor: pointer;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.35);
+}
+
+/* Transparent monochrome vector right sidebar */
+.vector-sidebar {
+  position: fixed;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  z-index: 30;
+}
+
+.rail-item {
+  width: 48px;
+  padding: 7px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--icon-color);
+  font-size: 11px;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.rail-item svg {
+  width: 20px;
+  height: 20px;
+}
+
+.rail-item:hover {
+  color: var(--icon-hover);
+  background: var(--bg-hover);
+}
+
+.rail-item.active {
+  color: var(--icon-hover);
+  background: var(--bg-active);
+}
+
+/* Translucent floating drawer beside the right sidebar */
+.side-drawer {
+  position: fixed;
+  top: 64px;
+  right: 72px;
+  bottom: 20px;
+  width: min(320px, calc(100vw - 92px));
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.28);
+  z-index: 25;
+  overflow: hidden;
+}
+
+.drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.drawer-title {
+  font-size: 13px;
   font-weight: 600;
+  color: var(--text-primary);
+}
+
+.drawer-close {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.drawer-close:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.drawer-body {
+  flex: 1;
+  padding: 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.drawer-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.drawer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.muted-text {
+  color: var(--text-secondary);
+}
+
+.profile-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 13px;
+}
+
+.profile-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.profile-row .label {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 13px;
+  outline: none;
+}
+
+.field-input:focus {
+  border-color: var(--border-strong);
+}
+
+.solid-btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 6px;
+  border: none;
+  background: var(--solid-bg);
+  color: var(--solid-text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.solid-btn.compact {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.solid-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.ghost-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ghost-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.ghost-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.segmented {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.seg-btn {
+  flex: 1;
+  height: 26px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.seg-btn.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.seg-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.rank-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.rank-table th,
+.rank-table td {
+  padding: 7px 6px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.rank-table th {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.rank-table tr.self {
+  background: var(--bg-hover);
+}
+
+.empty-cell {
+  text-align: center;
+  color: var(--text-muted);
+  padding: 18px 0;
+  font-size: 12px;
+}
+
+.chat-body {
+  height: 100%;
+}
+
+.chat-feed {
+  flex: 1;
+  list-style: none;
+  margin: 0;
+  padding: 8px 10px;
+  overflow-y: auto;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.chat-meta {
+  color: var(--text-muted);
+  font-size: 11px;
+  margin-right: 5px;
+}
+
+.chat-compose {
+  display: flex;
+  gap: 6px;
+}
+
+.shop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shop-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.shop-row.equipped {
+  border-color: var(--border-strong);
+}
+
+.shop-thumb {
+  width: 40px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.shop-thumb.round {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  border-radius: 50%;
+}
+
+.shop-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.shop-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.shop-price {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.equipped-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 680px) {
+  .stage-wrap {
+    padding: 12px 60px 18px 10px;
+  }
+  .vector-sidebar {
+    right: 6px;
+  }
+  .side-drawer {
+    right: 60px;
+  }
 }
 </style>
