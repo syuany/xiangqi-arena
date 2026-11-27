@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
@@ -37,7 +38,9 @@ int main() {
     service.EnqueueRoomEvent(ev);
   });
 
-  const std::string listen_addr = "0.0.0.0:50051";
+  const char* env_addr = std::getenv("BATTLE_SERVER_ADDR");
+  const std::string listen_addr =
+      (env_addr != nullptr && env_addr[0] != '\0') ? env_addr : "0.0.0.0:50051";
   grpc::ServerBuilder builder;
   builder.AddListeningPort(listen_addr, grpc::InsecureServerCredentials());
   builder.RegisterService(&service);

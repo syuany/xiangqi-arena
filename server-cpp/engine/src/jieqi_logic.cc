@@ -539,8 +539,8 @@ MoveResult JieqiLogic::ApplyMove(Side actor, const Move& move) {
 
   if (dst.side != Side::kNone) {
     res.captured = true;
-    // 按揭棋规则：被吃掉移出棋盘的暗子在吃子栏展示真实子力，并通过
-    // captured_was_hidden 区分明吃与暗吃；棋盘上未吃暗子仍严格保密。
+    // 按真实揭棋非对称规则：服务端记录真实子力与暗吃标志，由
+    // BuildSnapshot(viewer) 按观看视角隔离脱敏（仅吃子方可见对方被吃暗子）。
     res.captured_piece = dst.real_type;
     res.captured_was_hidden = dst.is_hidden;
     if (actor == Side::kRed) {
@@ -623,15 +623,40 @@ bool JieqiLogic::IsGameOver(Side* winner) const {
   return game_over_;
 }
 
-BoardSnapshot JieqiLogic::BuildSnapshot(Side /*viewer*/) const {
+BoardSnapshot JieqiLogic::BuildSnapshot(Side viewer) const {
   BoardSnapshot snap{};
   snap.mode = GameMode::kJieqi;
   snap.seq_version = seq_version_;
   snap.current_turn = current_turn_;
   snap.move_count = move_count_;
-  snap.red_captured = red_captured_;
+
+  // 非对称揭棋防透视：
+  // - red_captured（红方吃掉的黑子）仅红方视角可见真实暗子身份，
+  //   黑方及观战者视角一律将暗吃条目脱敏为 PieceType::kHidden。
+  // - black_captured（黑方吃掉的红子）仅黑方视角可见真实暗子身份，
+  //   红方及观战者视角一律将暗吃条目脱敏为 PieceType::kHidden。
+  snap.red_captured.reserve(red_captured_.size());
+  for (size_t i = 0; i < red_captured_.size(); ++i) {
+    const bool was_hidden =
+        i < red_captured_hidden_.size() && red_captured_hidden_[i];
+    if (was_hidden && viewer != Side::kRed) {
+      snap.red_captured.push_back(PieceType::kHidden);
+    } else {
+      snap.red_captured.push_back(red_captured_[i]);
+    }
+  }
   snap.red_captured_hidden = red_captured_hidden_;
-  snap.black_captured = black_captured_;
+
+  snap.black_captured.reserve(black_captured_.size());
+  for (size_t i = 0; i < black_captured_.size(); ++i) {
+    const bool was_hidden =
+        i < black_captured_hidden_.size() && black_captured_hidden_[i];
+    if (was_hidden && viewer != Side::kBlack) {
+      snap.black_captured.push_back(PieceType::kHidden);
+    } else {
+      snap.black_captured.push_back(black_captured_[i]);
+    }
+  }
   snap.black_captured_hidden = black_captured_hidden_;
   snap.pieces.reserve(32);
 

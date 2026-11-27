@@ -80,10 +80,10 @@ func RoomSnapshotToPikafishFEN(snap *RoomSnapshot, sideToMove Side) string {
 	}
 
 	// RedCaptured holds Black pieces captured by Red; BlackCaptured holds Red
-	// pieces captured by Black. Captured hidden pieces now reveal their real
-	// piece type in the captured tray and are deducted from the unknown pool
-	// (with non-negative clamping via `rem > 0` below). Legacy PieceHidden
-	// entries remain safely ignored.
+	// pieces captured by Black. Under asymmetric Jieqi Fog-of-War, the viewer
+	// only sees the real piece type for opponent hidden pieces it captured;
+	// own hidden pieces captured by the opponent arrive as PieceHidden and are
+	// skipped so they remain in the unknown pool.
 	for _, pt := range snap.RedCaptured {
 		if pt != PieceNone && pt != PieceHidden && pt != PieceGeneral {
 			blackRevealed[pt]++

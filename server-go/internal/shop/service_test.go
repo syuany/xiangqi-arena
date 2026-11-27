@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -303,5 +304,97 @@ func TestRewardMatchConcurrentIdempotency(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFileBackedRepositoryPersistenceAcrossRestartAndDevPoints(t *testing.T) {
+	ctx := context.Background()
+	statePath := filepath.Join(t.TempDir(), "state", "shop.json")
+
+	// 1. 首次启动：发奖、购买皮肤、装备皮肤、为 dev 账号保底 999,999 积分。
+	repo1, err := NewFileBackedRepository(statePath)
+	if err != nil {
+		t.Fatalf("NewFileBackedRepository(init) error = %v", err)
+	}
+	svc1 := NewService(WithRepository(repo1))
+
+	const playerUID int64 = 7001
+	const devUID int64 = 7002
+
+	if _, err := svc1.RewardMatch(ctx, "persist-match-1", playerUID, -90001, 1); err != nil {
+		t.Fatalf("RewardMatch error = %v", err)
+	}
+	// playerUID 初始 1000 + 胜场 100 = 1100，购买皮肤 2（500 积分）后剩余 600。
+	ord, err := svc1.BuySkin(ctx, BuyRequest{
+		UID:           playerUID,
+		SkinID:        2,
+		ClientOrderNo: "ord-persist-2",
+	})
+	if err != nil {
+		t.Fatalf("BuySkin(2) error = %v", err)
+	}
+	if ord.RemainingPoints != 600 {
+		t.Fatalf("remaining points = %d, want 600", ord.RemainingPoints)
+	}
+	if _, _, err := svc1.EquipSkin(ctx, playerUID, 2); err != nil {
+		t.Fatalf("EquipSkin(2) error = %v", err)
+	}
+
+	devPts, err := svc1.EnsureMinPoints(ctx, devUID, DevAccountMinPoints)
+	if err != nil {
+		t.Fatalf("EnsureMinPoints(dev) error = %v", err)
+	}
+	if devPts != DevAccountMinPoints {
+		t.Fatalf("dev points = %d, want %d", devPts, DevAccountMinPoints)
+	}
+
+	// 2. 模拟进程重启：从同一 JSON 文件重建仓库。
+	repo2, err := NewFileBackedRepository(statePath)
+	if err != nil {
+		t.Fatalf("NewFileBackedRepository(reload) error = %v", err)
+	}
+	svc2 := NewService(WithRepository(repo2))
+
+	gotPts, err := svc2.GetPoints(ctx, playerUID)
+	if err != nil || gotPts != 600 {
+		t.Fatalf("reloaded player points = (%d, %v), want (600, nil)", gotPts, err)
+	}
+	gotLoadout, err := svc2.GetLoadout(ctx, playerUID)
+	if err != nil || gotLoadout.BoardSkinID != 2 || gotLoadout.PieceSkinID != DefaultPieceSkinID {
+		t.Fatalf("reloaded loadout = (%+v, %v), want board=2 piece=%d", gotLoadout, err, DefaultPieceSkinID)
+	}
+	_, skins, err := svc2.ListSkins(ctx, playerUID, CategoryBoard)
+	if err != nil {
+		t.Fatalf("reloaded ListSkins error = %v", err)
+	}
+	var skin2Owned, skin2Equipped bool
+	for _, s := range skins {
+		if s.SkinID == 2 {
+			skin2Owned = s.Owned
+			skin2Equipped = s.Equipped
+		}
+	}
+	if !skin2Owned || !skin2Equipped {
+		t.Fatalf("reloaded skin 2 state = (owned=%v, equipped=%v), want (true, true)", skin2Owned, skin2Equipped)
+	}
+
+	// 幂等订单与已发奖对局在重启后仍保持幂等，不二次扣款/发奖。
+	replayOrd, err := svc2.BuySkin(ctx, BuyRequest{
+		UID:           playerUID,
+		SkinID:        2,
+		ClientOrderNo: "ord-persist-2",
+	})
+	if err != nil || !replayOrd.IdempotentHit || replayOrd.RemainingPoints != 600 {
+		t.Fatalf("reloaded idempotent buy = (%+v, %v), want idempotent hit with 600 pts", replayOrd, err)
+	}
+	dupReward, err := svc2.RewardMatch(ctx, "persist-match-1", playerUID, -90001, 1)
+	if err != nil || dupReward.Applied {
+		t.Fatalf("reloaded duplicate reward = (%+v, %v), want Applied=false", dupReward, err)
+	}
+
+	// dev 账号重启后积分仍保留 999,999。
+	gotDevPts, err := svc2.GetPoints(ctx, devUID)
+	if err != nil || gotDevPts != DevAccountMinPoints {
+		t.Fatalf("reloaded dev points = (%d, %v), want (%d, nil)", gotDevPts, err, DevAccountMinPoints)
 	}
 }

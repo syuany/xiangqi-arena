@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"net/http"
+	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -13,6 +15,7 @@ import (
 
 	"xiangqi-arena/internal/config"
 	"xiangqi-arena/internal/gateway"
+	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/logging"
 	"xiangqi-arena/internal/match"
 	"xiangqi-arena/internal/metrics"
@@ -110,14 +113,48 @@ func main() {
 		fallback = match.DefaultBotFallbackAfter
 	}
 	pool := match.NewPool(match.WithBotFallbackAfter(fallback))
-	shopSvc := shop.NewService()
+
+	var (
+		userStore *lobby.UserStore
+		shopSvc   *shop.Service
+	)
+	if cfg.DataDir != "" {
+		if mkErr := os.MkdirAll(cfg.DataDir, 0o755); mkErr != nil {
+			logger.Fatal("failed to create DATA_DIR",
+				zap.String("data_dir", cfg.DataDir),
+				zap.Error(mkErr),
+			)
+		}
+		usersFile := filepath.Join(cfg.DataDir, "users.json")
+		userStore = lobby.NewUserStore(lobby.WithStateFile(usersFile))
+		if loadErr := userStore.LoadErr(); loadErr != nil {
+			logger.Fatal("failed to load persisted user store",
+				zap.String("users_file", usersFile),
+				zap.Error(loadErr),
+			)
+		}
+		shopFile := filepath.Join(cfg.DataDir, "shop.json")
+		shopRepo, repoErr := shop.NewFileBackedRepository(shopFile)
+		if repoErr != nil {
+			logger.Fatal("failed to load persisted shop repository",
+				zap.String("shop_file", shopFile),
+				zap.Error(repoErr),
+			)
+		}
+		shopSvc = shop.NewService(shop.WithRepository(shopRepo))
+	} else {
+		userStore = lobby.NewUserStore()
+		shopSvc = shop.NewService()
+	}
 
 	gwServer := gateway.NewServer(
 		hub,
 		router,
 		battleBackend,
 		gateway.WithAIBackend(aiBackend),
+		gateway.WithUserStore(userStore),
 		gateway.WithShopService(shopSvc),
+		gateway.WithDevAccounts(cfg.DevAccounts...),
 		gateway.WithReplayRecorder(replayRecorder),
 		gateway.WithJWTSecret(cfg.JWTSecret),
 		gateway.WithMatchPool(pool),
@@ -172,6 +209,8 @@ func main() {
 			zap.String("addr", cfg.GatewayAddr),
 			zap.String("battle", battleBackend.Target()),
 			zap.String("ai", aiBackend.Target()),
+			zap.String("data_dir", cfg.DataDir),
+			zap.Strings("dev_accounts", cfg.DevAccounts),
 			zap.String("replay_dir", cfg.ReplayDir),
 			zap.Int("online", hub.OnlineCount()),
 		)

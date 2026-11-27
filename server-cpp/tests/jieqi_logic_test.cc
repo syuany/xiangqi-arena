@@ -514,4 +514,110 @@ TEST(JieqiLogicTest, UndoMultiStepRestoresHiddenAndCaptured) {
   EXPECT_FALSE(logic.UndoLastMove());
 }
 
+TEST(JieqiLogicTest, AsymmetricCapturedHiddenFogOfWar) {
+  JieqiLogic logic;
+  logic.LoadCustomBoard(
+      {
+          {.side = Side::kRed, .real_type = PieceType::kGeneral, .pos = {9, 4}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kGeneral,
+           .pos = {0, 3}},
+          {.side = Side::kRed,
+           .real_type = PieceType::kChariot,
+           .is_hidden = false,
+           .pos = {5, 0}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kHorse,
+           .initial_slot_type = PieceType::kSoldier,
+           .is_hidden = true,
+           .pos = {5, 2}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kSoldier,
+           .is_hidden = false,
+           .pos = {5, 5}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kChariot,
+           .is_hidden = false,
+           .pos = {2, 8}},
+          {.side = Side::kRed,
+           .real_type = PieceType::kCannon,
+           .initial_slot_type = PieceType::kSoldier,
+           .is_hidden = true,
+           .pos = {6, 8}},
+          {.side = Side::kBlack,
+           .real_type = PieceType::kElephant,
+           .initial_slot_type = PieceType::kSoldier,
+           .is_hidden = true,
+           .pos = {3, 4}},
+      },
+      Side::kRed);
+
+  // 1. 红车吃掉黑暗子（真实为马）：仅红方可见真实子力，黑方与观战者均为
+  // kHidden
+  auto r1 = logic.ApplyMove(Side::kRed, Move{{5, 0}, {5, 2}});
+  ASSERT_TRUE(r1.ok);
+  EXPECT_TRUE(r1.captured);
+  EXPECT_EQ(r1.captured_piece, PieceType::kHorse);
+  EXPECT_TRUE(r1.captured_was_hidden);
+
+  // 2. 黑车吃掉红暗子（真实为炮）：仅黑方可见真实子力，红方与观战者均为
+  // kHidden
+  auto b1 = logic.ApplyMove(Side::kBlack, Move{{2, 8}, {6, 8}});
+  ASSERT_TRUE(b1.ok);
+  EXPECT_TRUE(b1.captured);
+  EXPECT_EQ(b1.captured_piece, PieceType::kCannon);
+  EXPECT_TRUE(b1.captured_was_hidden);
+
+  // 3. 红车再吃掉黑明卒：所有视角均可见明吃子真实兵种
+  auto r2 = logic.ApplyMove(Side::kRed, Move{{5, 2}, {5, 5}});
+  ASSERT_TRUE(r2.ok);
+  EXPECT_TRUE(r2.captured);
+  EXPECT_EQ(r2.captured_piece, PieceType::kSoldier);
+  EXPECT_FALSE(r2.captured_was_hidden);
+
+  const auto red_snap = logic.BuildSnapshot(Side::kRed);
+  ASSERT_EQ(red_snap.red_captured.size(), 2U);
+  ASSERT_EQ(red_snap.red_captured_hidden.size(), 2U);
+  EXPECT_EQ(red_snap.red_captured[0], PieceType::kHorse);
+  EXPECT_TRUE(red_snap.red_captured_hidden[0]);
+  EXPECT_EQ(red_snap.red_captured[1], PieceType::kSoldier);
+  EXPECT_FALSE(red_snap.red_captured_hidden[1]);
+  ASSERT_EQ(red_snap.black_captured.size(), 1U);
+  ASSERT_EQ(red_snap.black_captured_hidden.size(), 1U);
+  EXPECT_EQ(red_snap.black_captured[0], PieceType::kHidden);
+  EXPECT_TRUE(red_snap.black_captured_hidden[0]);
+
+  const auto black_snap = logic.BuildSnapshot(Side::kBlack);
+  ASSERT_EQ(black_snap.red_captured.size(), 2U);
+  ASSERT_EQ(black_snap.red_captured_hidden.size(), 2U);
+  EXPECT_EQ(black_snap.red_captured[0], PieceType::kHidden);
+  EXPECT_TRUE(black_snap.red_captured_hidden[0]);
+  EXPECT_EQ(black_snap.red_captured[1], PieceType::kSoldier);
+  EXPECT_FALSE(black_snap.red_captured_hidden[1]);
+  ASSERT_EQ(black_snap.black_captured.size(), 1U);
+  ASSERT_EQ(black_snap.black_captured_hidden.size(), 1U);
+  EXPECT_EQ(black_snap.black_captured[0], PieceType::kCannon);
+  EXPECT_TRUE(black_snap.black_captured_hidden[0]);
+
+  const auto spec_snap = logic.BuildSnapshot(Side::kNone);
+  ASSERT_EQ(spec_snap.red_captured.size(), 2U);
+  EXPECT_EQ(spec_snap.red_captured[0], PieceType::kHidden);
+  EXPECT_EQ(spec_snap.red_captured[1], PieceType::kSoldier);
+  ASSERT_EQ(spec_snap.black_captured.size(), 1U);
+  EXPECT_EQ(spec_snap.black_captured[0], PieceType::kHidden);
+
+  // 棋盘上未翻暗子在所有视角下均为 kHidden
+  for (const auto& snap : {red_snap, black_snap, spec_snap}) {
+    bool found_board_hidden = false;
+    for (const auto& p : snap.pieces) {
+      if (p.pos == Position{3, 4}) {
+        EXPECT_TRUE(p.is_hidden);
+        EXPECT_EQ(p.visible_type, PieceType::kHidden);
+        found_board_hidden = true;
+      }
+    }
+    EXPECT_TRUE(found_board_hidden);
+  }
+}
+
 }  // namespace

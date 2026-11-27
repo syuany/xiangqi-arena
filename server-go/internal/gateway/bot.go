@@ -269,21 +269,7 @@ func (s *Server) runBotLoop(ctx context.Context, runner *botRunner, roomID strin
 				moved = true
 				s.attachSnapshotSkins(ctx, outcome.Snapshot)
 				s.recordReplayMove(roomID, botUID, botSide, mv, outcome)
-				bc := MoveBroadcast{
-					RoomID:            roomID,
-					ActorUID:          botUID,
-					Move:              mv,
-					Revealed:          outcome.Revealed,
-					RevealedPiece:     outcome.RevealedPiece,
-					Captured:          outcome.Captured,
-					CapturedPiece:     outcome.CapturedPiece,
-					CapturedWasHidden: outcome.CapturedWasHidden,
-					IsCheck:           outcome.IsCheck,
-					Snapshot:          outcome.Snapshot,
-				}
-				if frame, mErr := MarshalEnvelope(CmdMoveBroadcast, 0, ErrOK, "", bc); mErr == nil {
-					s.broadcastToRoom(roomID, frame)
-				}
+				s.broadcastMoveOutcome(ctx, roomID, botUID, 0, mv, outcome)
 
 				if outcome.GameOver {
 					redUID, blackUID := s.playersOfRoom(roomID)

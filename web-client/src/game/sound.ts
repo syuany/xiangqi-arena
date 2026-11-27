@@ -1,10 +1,10 @@
 /**
  * Synthesized wooden Xiangqi/Jieqi sound effects powered by Web Audio API.
  *
- * Generates crisp hardwood tap, heavy capture thud, hidden-piece flip chime,
- * light selection touch, and restrained check warning without external audio
- * files. All AudioContext operations degrade silently if blocked by autoplay
- * policies or unsupported in the current environment.
+ * Generates crisp hardwood tap, heavy capture thud, light selection touch,
+ * and restrained check warning without external audio files. All AudioContext
+ * operations degrade silently if blocked by autoplay policies or unsupported
+ * in the current environment.
  */
 
 const STORAGE_SOUND_MUTED_KEY = 'xiangqi_sound_muted';
@@ -104,31 +104,6 @@ export class SoundEngine {
         clickGain: 0.14,
         decaySec: 0.06,
         filterFreq: 1850,
-      });
-    } catch {
-      // Never throw from optional audio feedback.
-    }
-  }
-
-  /** Plays a crisp two-stage wooden flip sound when revealing a hidden piece. */
-  playReveal(captured = false): void {
-    const ctx = this.ensureContext();
-    if (!ctx) return;
-    try {
-      const now = ctx.currentTime;
-      if (captured) {
-        this.playCapture();
-      } else {
-        this.playMove();
-      }
-      // Crisp wooden flip snap aligned with the mid-flip animation turn.
-      this.triggerWoodKnock(ctx, now + 0.14, {
-        bodyFreq: 640,
-        overtoneFreq: 1760,
-        bodyGain: 0.16,
-        clickGain: 0.16,
-        decaySec: 0.075,
-        filterFreq: 2400,
       });
     } catch {
       // Never throw from optional audio feedback.

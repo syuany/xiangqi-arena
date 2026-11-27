@@ -3,9 +3,13 @@ package shop
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -26,6 +30,8 @@ const (
 const (
 	// DefaultInitialPoints is the starting balance granted to new users.
 	DefaultInitialPoints int64 = 1000
+	// DevAccountMinPoints is the minimum balance guaranteed for configured dev accounts.
+	DevAccountMinPoints int64 = 999999
 	// DefaultBoardSkinID is the default owned and equipped board theme.
 	DefaultBoardSkinID int64 = 1
 	// DefaultPieceSkinID is the default owned and equipped piece theme.
@@ -92,14 +98,14 @@ type Order struct {
 
 // MatchReward summarizes the idempotent post-match points settlement.
 type MatchReward struct {
-	MatchID          string
-	RedUID           int64
-	BlackUID         int64
-	RedReward        int64
-	BlackReward      int64
-	RedTotalPoints   int64
-	BlackTotalPoints int64
-	Applied          bool
+	MatchID          string `json:"match_id"`
+	RedUID           int64  `json:"red_uid"`
+	BlackUID         int64  `json:"black_uid"`
+	RedReward        int64  `json:"red_reward"`
+	BlackReward      int64  `json:"black_reward"`
+	RedTotalPoints   int64  `json:"red_total_points"`
+	BlackTotalPoints int64  `json:"black_total_points"`
+	Applied          bool   `json:"applied"`
 }
 
 // Repository abstracts atomic wallet, catalog, inventory, and order persistence.
@@ -109,6 +115,7 @@ type Repository interface {
 	EquipSkinTx(ctx context.Context, uid, skinID int64) (SkinCategory, Loadout, error)
 	GetLoadout(ctx context.Context, uid int64) (Loadout, error)
 	GetPoints(ctx context.Context, uid int64) (int64, error)
+	EnsureMinPoints(ctx context.Context, uid, minPoints int64) (int64, error)
 	RewardMatchTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error)
 }
 
@@ -139,10 +146,24 @@ type memoryUserAccount struct {
 	equipped map[SkinCategory]int64
 }
 
-// MemoryRepository is a zero-dependency thread-safe in-memory Repository
-// preloaded with the 6 skins from deploy/sql/001_init.sql.
+type persistedShopAccount struct {
+	Points   int64                  `json:"points"`
+	Owned    []int64                `json:"owned"`
+	Equipped map[SkinCategory]int64 `json:"equipped"`
+}
+
+type persistedShopState struct {
+	Accounts       map[int64]persistedShopAccount `json:"accounts"`
+	Orders         map[string]Order               `json:"orders"`
+	SettledMatches map[string]MatchReward         `json:"settled_matches"`
+}
+
+// MemoryRepository is a zero-dependency thread-safe Repository preloaded with
+// the 6 skins from deploy/sql/001_init.sql and optional atomic JSON file
+// persistence across restarts.
 type MemoryRepository struct {
 	mu             sync.Mutex
+	stateFile      string
 	catalog        map[int64]skinCatalogEntry
 	catalogOrder   []int64
 	accounts       map[int64]*memoryUserAccount
@@ -150,7 +171,7 @@ type MemoryRepository struct {
 	settledMatches map[string]MatchReward
 }
 
-// NewMemoryRepository creates a MemoryRepository seeded with default skins.
+// NewMemoryRepository creates an in-memory MemoryRepository seeded with default skins.
 func NewMemoryRepository() *MemoryRepository {
 	seeds := defaultCatalogSkins()
 	catalog := make(map[int64]skinCatalogEntry, len(seeds))
@@ -168,7 +189,152 @@ func NewMemoryRepository() *MemoryRepository {
 	}
 }
 
-func (r *MemoryRepository) ensureAccountLocked(uid int64) *memoryUserAccount {
+// NewFileBackedRepository creates a MemoryRepository backed by an atomic JSON
+// state file at filePath. Existing wallet points, owned/equipped skins,
+// idempotent orders, and settled match rewards are loaded automatically on startup.
+func NewFileBackedRepository(filePath string) (*MemoryRepository, error) {
+	repo := NewMemoryRepository()
+	cleaned := strings.TrimSpace(filePath)
+	if cleaned == "" {
+		return repo, nil
+	}
+	repo.stateFile = cleaned
+	if err := repo.loadFromDisk(); err != nil {
+		return nil, err
+	}
+	return repo, nil
+}
+
+func (r *MemoryRepository) loadFromDisk() error {
+	raw, err := os.ReadFile(r.stateFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read shop state file %q: %w", r.stateFile, err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var st persistedShopState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return fmt.Errorf("parse shop state file %q: %w", r.stateFile, err)
+	}
+	for uid, pa := range st.Accounts {
+		if uid <= 0 {
+			continue
+		}
+		owned := make(map[int64]bool, len(pa.Owned)+2)
+		owned[DefaultBoardSkinID] = true
+		owned[DefaultPieceSkinID] = true
+		for _, sid := range pa.Owned {
+			if sid > 0 {
+				owned[sid] = true
+			}
+		}
+		equipped := make(map[SkinCategory]int64, len(pa.Equipped)+2)
+		equipped[CategoryBoard] = DefaultBoardSkinID
+		equipped[CategoryPiece] = DefaultPieceSkinID
+		for cat, sid := range pa.Equipped {
+			if sid > 0 && owned[sid] {
+				equipped[cat] = sid
+			}
+		}
+		r.accounts[uid] = &memoryUserAccount{
+			points:   pa.Points,
+			owned:    owned,
+			equipped: equipped,
+		}
+	}
+	for ordNo, ord := range st.Orders {
+		if ordNo != "" {
+			r.orders[ordNo] = ord
+		}
+	}
+	for matchID, reward := range st.SettledMatches {
+		if matchID != "" {
+			r.settledMatches[matchID] = reward
+		}
+	}
+	return nil
+}
+
+func (r *MemoryRepository) persistLocked() error {
+	if r.stateFile == "" {
+		return nil
+	}
+	st := persistedShopState{
+		Accounts:       make(map[int64]persistedShopAccount, len(r.accounts)),
+		Orders:         make(map[string]Order, len(r.orders)),
+		SettledMatches: make(map[string]MatchReward, len(r.settledMatches)),
+	}
+	for uid, acc := range r.accounts {
+		owned := make([]int64, 0, len(acc.owned))
+		for sid, ok := range acc.owned {
+			if ok {
+				owned = append(owned, sid)
+			}
+		}
+		sort.Slice(owned, func(i, j int) bool { return owned[i] < owned[j] })
+		equipped := make(map[SkinCategory]int64, len(acc.equipped))
+		for cat, sid := range acc.equipped {
+			equipped[cat] = sid
+		}
+		st.Accounts[uid] = persistedShopAccount{
+			Points:   acc.points,
+			Owned:    owned,
+			Equipped: equipped,
+		}
+	}
+	for k, v := range r.orders {
+		st.Orders[k] = v
+	}
+	for k, v := range r.settledMatches {
+		st.SettledMatches[k] = v
+	}
+
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal shop state: %w", err)
+	}
+	return atomicWriteFile(r.stateFile, raw)
+}
+
+func atomicWriteFile(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create state dir %q: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".shop-state-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp state file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp state file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp state file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp state file: %w", err)
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return fmt.Errorf("rename temp state file to %q: %w", targetPath, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func (r *MemoryRepository) ensureAccountLocked(uid int64) (*memoryUserAccount, bool) {
 	acc, ok := r.accounts[uid]
 	if !ok {
 		acc = &memoryUserAccount{
@@ -183,8 +349,9 @@ func (r *MemoryRepository) ensureAccountLocked(uid int64) *memoryUserAccount {
 			},
 		}
 		r.accounts[uid] = acc
+		return acc, true
 	}
-	return acc
+	return acc, false
 }
 
 func (r *MemoryRepository) loadoutLocked(acc *memoryUserAccount) Loadout {
@@ -211,7 +378,12 @@ func (r *MemoryRepository) ListSkins(_ context.Context, uid int64, category Skin
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	acc := r.ensureAccountLocked(uid)
+	acc, created := r.ensureAccountLocked(uid)
+	if created {
+		if err := r.persistLocked(); err != nil {
+			return 0, nil, err
+		}
+	}
 	items := make([]SkinItem, 0, len(r.catalogOrder))
 	for _, id := range r.catalogOrder {
 		entry := r.catalog[id]
@@ -243,9 +415,12 @@ func (r *MemoryRepository) BuySkinTx(_ context.Context, req BuyRequest) (Order, 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	acc := r.ensureAccountLocked(req.UID)
+	acc, created := r.ensureAccountLocked(req.UID)
 	if existing, dup := r.orders[req.ClientOrderNo]; dup {
 		if existing.UID == req.UID && existing.SkinID == req.SkinID {
+			if created {
+				_ = r.persistLocked()
+			}
 			existing.RemainingPoints = acc.points
 			existing.IdempotentHit = true
 			return existing, nil
@@ -275,6 +450,9 @@ func (r *MemoryRepository) BuySkinTx(_ context.Context, req BuyRequest) (Order, 
 		RemainingPoints: acc.points,
 	}
 	r.orders[req.ClientOrderNo] = order
+	if err := r.persistLocked(); err != nil {
+		return Order{}, err
+	}
 	return order, nil
 }
 
@@ -287,7 +465,7 @@ func (r *MemoryRepository) EquipSkinTx(_ context.Context, uid, skinID int64) (Sk
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	acc := r.ensureAccountLocked(uid)
+	acc, _ := r.ensureAccountLocked(uid)
 	skin, ok := r.catalog[skinID]
 	if !ok || !skin.Active {
 		return CategoryUnspecified, Loadout{}, ErrSkinNotFound
@@ -296,6 +474,9 @@ func (r *MemoryRepository) EquipSkinTx(_ context.Context, uid, skinID int64) (Sk
 		return CategoryUnspecified, Loadout{}, ErrSkinNotOwned
 	}
 	acc.equipped[skin.Category] = skinID
+	if err := r.persistLocked(); err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
 	return skin.Category, r.loadoutLocked(acc), nil
 }
 
@@ -306,7 +487,12 @@ func (r *MemoryRepository) GetLoadout(_ context.Context, uid int64) (Loadout, er
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	acc := r.ensureAccountLocked(uid)
+	acc, created := r.ensureAccountLocked(uid)
+	if created {
+		if err := r.persistLocked(); err != nil {
+			return DefaultLoadout(), err
+		}
+	}
 	return r.loadoutLocked(acc), nil
 }
 
@@ -317,7 +503,34 @@ func (r *MemoryRepository) GetPoints(_ context.Context, uid int64) (int64, error
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	acc := r.ensureAccountLocked(uid)
+	acc, created := r.ensureAccountLocked(uid)
+	if created {
+		if err := r.persistLocked(); err != nil {
+			return 0, err
+		}
+	}
+	return acc.points, nil
+}
+
+// EnsureMinPoints raises the user's wallet balance to at least minPoints and
+// persists the updated balance when changed.
+func (r *MemoryRepository) EnsureMinPoints(_ context.Context, uid, minPoints int64) (int64, error) {
+	if uid <= 0 || minPoints < 0 {
+		return 0, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	acc, created := r.ensureAccountLocked(uid)
+	changed := created
+	if acc.points < minPoints {
+		acc.points = minPoints
+		changed = true
+	}
+	if changed {
+		if err := r.persistLocked(); err != nil {
+			return 0, err
+		}
+	}
 	return acc.points, nil
 }
 
@@ -342,19 +555,22 @@ func (r *MemoryRepository) RewardMatchTx(_ context.Context, matchID string, redU
 		Applied:  true,
 	}
 	if redUID > 0 {
-		acc := r.ensureAccountLocked(redUID)
+		acc, _ := r.ensureAccountLocked(redUID)
 		acc.points += redDelta
 		res.RedReward = redDelta
 		res.RedTotalPoints = acc.points
 	}
 	if blackUID > 0 && blackUID != redUID {
-		acc := r.ensureAccountLocked(blackUID)
+		acc, _ := r.ensureAccountLocked(blackUID)
 		acc.points += blackDelta
 		res.BlackReward = blackDelta
 		res.BlackTotalPoints = acc.points
 	}
 
 	r.settledMatches[matchID] = res
+	if err := r.persistLocked(); err != nil {
+		return MatchReward{}, err
+	}
 	return res, nil
 }
 
@@ -688,6 +904,36 @@ func (r *MySQLRepository) GetPoints(ctx context.Context, uid int64) (int64, erro
 	defer func() { _ = tx.Rollback() }()
 
 	if err := r.ensureWalletTx(ctx, tx, uid); err != nil {
+		return 0, err
+	}
+	var points int64
+	if err := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, uid).Scan(&points); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return points, nil
+}
+
+// EnsureMinPoints raises the user's MySQL wallet balance to at least minPoints.
+func (r *MySQLRepository) EnsureMinPoints(ctx context.Context, uid, minPoints int64) (int64, error) {
+	if r.db == nil || uid <= 0 || minPoints < 0 {
+		return 0, ErrInvalidParam
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := r.ensureWalletTx(ctx, tx, uid); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_wallets SET points = ?, version = version + 1 WHERE uid = ? AND points < ?`,
+		minPoints, uid, minPoints,
+	); err != nil {
 		return 0, err
 	}
 	var points int64

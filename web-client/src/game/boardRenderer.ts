@@ -20,19 +20,19 @@ const HIT_RADIUS_RATIO = 0.48;
 const PIECE_DRAW_RATIO = 0.94;
 const LAST_MOVE_ORIGIN_RATIO = 0.24;
 const LAST_MOVE_DEST_RATIO = 0.46;
-const SELECTION_RING_RATIO = 0.47;
 const CHECK_RING_RATIO = 0.48;
 const MAX_DPR = 2.5;
 const SKINS_BASE_PATH = '/assets/skins';
 
-const SELECT_LIFT_DURATION_MS = 140;
+const SELECT_LIFT_DURATION_MS = 110;
 const SELECT_LIFT_MAX_PX = 6;
 const SELECT_SCALE_BOOST = 0.07;
 
-const MOVE_FLIGHT_DURATION_MS = 220;
-const MOVE_FLIGHT_ARC_PX = 14;
-const MOVE_FLIGHT_SCALE_BOOST = 0.08;
-const REVEAL_FLIP_DURATION_MS = 240;
+const MOVE_FLIGHT_DURATION_MS = 110;
+const ROLLBACK_FLIGHT_DURATION_MS = 95;
+const MOVE_FLIGHT_ARC_PX = 12;
+const MOVE_FLIGHT_SCALE_BOOST = 0.07;
+const REVEAL_FLIP_DURATION_MS = 150;
 const REVEAL_FLIP_LIFT_PX = 4;
 const MIN_FLIP_SCALE_X = 0.04;
 
@@ -205,6 +205,15 @@ export interface MoveAnimationParams {
   finalIsHidden: boolean;
 }
 
+/** Parameters describing an immediate local optimistic move or rollback. */
+export interface OptimisticMoveParams {
+  from: Position;
+  to: Position;
+  side: SideValue;
+  type: PieceTypeValue;
+  isHidden: boolean;
+}
+
 interface CachedImage {
   img: HTMLImageElement;
   loaded: boolean;
@@ -227,11 +236,18 @@ interface ActiveMoveAnim {
   revealed: boolean;
   finalIsHidden: boolean;
   startTime: number;
+  flightDurationMs: number;
   startLiftPx: number;
+  startOverrideFrac?: number;
+  originToPos?: Position;
 }
 
 function posKey(pos: Position): string {
   return `${pos.row},${pos.col}`;
+}
+
+function samePos(a: Position, b: Position): boolean {
+  return a.row === b.row && a.col === b.col;
 }
 
 function clamp01(value: number): number {
@@ -243,6 +259,12 @@ function clamp01(value: number): number {
 function easeOutCubic(t: number): number {
   const inv = 1 - clamp01(t);
   return 1 - inv * inv * inv;
+}
+
+function easeOutQuart(t: number): number {
+  const inv = 1 - clamp01(t);
+  const inv2 = inv * inv;
+  return 1 - inv2 * inv2;
 }
 
 function easeInOutQuad(t: number): number {
@@ -341,20 +363,7 @@ export class BoardRenderer {
   /** Starts a smooth flight (and optional 3D flip) animation for a move. */
   animateMove(params: MoveAnimationParams): void {
     const now = performance.now();
-    const fromKey = posKey(params.from);
-    let startLiftPx = 0;
-
-    if (this.selectedLift && this.selectedLift.key === fromKey) {
-      startLiftPx = evalLiftProgress(this.selectedLift, now) * SELECT_LIFT_MAX_PX;
-      this.selectedLift = null;
-      this.lastSelectedKey = null;
-    } else if (this.fallingLifts.has(fromKey)) {
-      const falling = this.fallingLifts.get(fromKey);
-      if (falling) {
-        startLiftPx = evalLiftProgress(falling, now) * SELECT_LIFT_MAX_PX;
-      }
-      this.fallingLifts.delete(fromKey);
-    }
+    const startLiftPx = this.consumeLiftPx(params.from, now);
 
     this.activeMoveAnim = {
       from: { ...params.from },
@@ -364,9 +373,128 @@ export class BoardRenderer {
       revealed: params.revealed,
       finalIsHidden: params.finalIsHidden,
       startTime: now,
+      flightDurationMs: MOVE_FLIGHT_DURATION_MS,
       startLiftPx,
     };
     this.ensureAnimLoop();
+  }
+
+  /**
+   * Immediately launches a snappy local optimistic flight from the currently
+   * lifted piece to the clicked destination with zero network RTT wait.
+   */
+  startOptimisticMove(params: OptimisticMoveParams): void {
+    const now = performance.now();
+    const startLiftPx = this.consumeLiftPx(params.from, now);
+
+    this.activeMoveAnim = {
+      from: { ...params.from },
+      to: { ...params.to },
+      side: params.side,
+      finalType: params.type,
+      revealed: false,
+      finalIsHidden: params.isHidden,
+      startTime: now,
+      flightDurationMs: MOVE_FLIGHT_DURATION_MS,
+      startLiftPx,
+    };
+    this.ensureAnimLoop();
+  }
+
+  /**
+   * Reconciles a server-confirmed MoveBroadcast with an in-flight or already
+   * landed local optimistic animation without ever replaying the flight from
+   * the origin square.
+   */
+  confirmOptimisticMove(params: MoveAnimationParams): void {
+    const now = performance.now();
+    const anim = this.activeMoveAnim;
+    if (anim && samePos(anim.from, params.from) && samePos(anim.to, params.to)) {
+      const elapsed = now - anim.startTime;
+      if (elapsed < anim.flightDurationMs) {
+        // Still flying: seamlessly upgrade in place without resetting startTime.
+        anim.finalType = params.finalType;
+        anim.revealed = params.revealed;
+        anim.finalIsHidden = params.finalIsHidden;
+        this.ensureAnimLoop();
+        return;
+      }
+    }
+
+    // Optimistic flight already completed (piece sits cleanly at `to`).
+    if (params.revealed) {
+      this.activeMoveAnim = {
+        from: { ...params.to },
+        to: { ...params.to },
+        side: params.side,
+        finalType: params.finalType,
+        revealed: true,
+        finalIsHidden: params.finalIsHidden,
+        startTime: now,
+        flightDurationMs: 0,
+        startLiftPx: 0,
+      };
+      this.ensureAnimLoop();
+    } else {
+      this.activeMoveAnim = null;
+    }
+  }
+
+  /**
+   * Smoothly returns a rejected optimistic piece back to its authoritative
+   * origin square without teleporting.
+   */
+  rollbackOptimisticMove(params: OptimisticMoveParams): void {
+    const now = performance.now();
+    let startOverrideFrac = 1;
+    let startLiftPx = 0;
+
+    const anim = this.activeMoveAnim;
+    if (
+      anim &&
+      anim.flightDurationMs > 0 &&
+      samePos(anim.from, params.from) &&
+      samePos(anim.to, params.to)
+    ) {
+      const elapsed = Math.max(0, now - anim.startTime);
+      const p = easeOutQuart(elapsed / anim.flightDurationMs);
+      startOverrideFrac = clamp01(p);
+      startLiftPx =
+        anim.startLiftPx * (1 - p) + Math.sin(p * Math.PI) * MOVE_FLIGHT_ARC_PX;
+    }
+
+    this.activeMoveAnim = {
+      from: { ...params.to },
+      to: { ...params.from },
+      side: params.side,
+      finalType: params.type,
+      revealed: false,
+      finalIsHidden: params.isHidden,
+      startTime: now,
+      flightDurationMs: ROLLBACK_FLIGHT_DURATION_MS,
+      startLiftPx,
+      startOverrideFrac,
+      originToPos: { ...params.to },
+    };
+    this.ensureAnimLoop();
+  }
+
+  private consumeLiftPx(from: Position, now: number): number {
+    const fromKey = posKey(from);
+    if (this.selectedLift && this.selectedLift.key === fromKey) {
+      const px = evalLiftProgress(this.selectedLift, now) * SELECT_LIFT_MAX_PX;
+      this.selectedLift = null;
+      this.lastSelectedKey = null;
+      return px;
+    }
+    if (this.fallingLifts.has(fromKey)) {
+      const falling = this.fallingLifts.get(fromKey);
+      this.fallingLifts.delete(fromKey);
+      if (falling) {
+        return evalLiftProgress(falling, now) * SELECT_LIFT_MAX_PX;
+      }
+    }
+    return 0;
   }
 
   /** Cancels any in-flight move or lift animations (e.g., on undo or new room). */
@@ -487,7 +615,7 @@ export class BoardRenderer {
   private hasActiveAnimations(now: number): boolean {
     if (this.activeMoveAnim !== null) {
       const totalMs =
-        MOVE_FLIGHT_DURATION_MS +
+        this.activeMoveAnim.flightDurationMs +
         (this.activeMoveAnim.revealed ? REVEAL_FLIP_DURATION_MS : 0);
       if (now - this.activeMoveAnim.startTime < totalMs) {
         return true;
@@ -639,7 +767,7 @@ export class BoardRenderer {
     let anim = this.activeMoveAnim;
     if (anim) {
       const totalMs =
-        MOVE_FLIGHT_DURATION_MS + (anim.revealed ? REVEAL_FLIP_DURATION_MS : 0);
+        anim.flightDurationMs + (anim.revealed ? REVEAL_FLIP_DURATION_MS : 0);
       if (now - anim.startTime >= totalMs) {
         this.activeMoveAnim = null;
         anim = null;
@@ -705,20 +833,11 @@ export class BoardRenderer {
       this.drawCheckRingIfNeeded(piece, x, y - liftPx, cellSize, opts);
     }
 
-    // 4. Draw lifted selected piece on top with gentle halo & drop shadow
+    // 4. Draw lifted selected piece on top with clean lift, subtle scale, and soft shadow
     if (liftedSelectedPiece) {
       const { piece, x, y, liftProgress, skinId } = liftedSelectedPiece;
       const liftPx = liftProgress * SELECT_LIFT_MAX_PX;
       const scale = 1 + liftProgress * SELECT_SCALE_BOOST;
-
-      this.drawSubtleRing(
-        x,
-        y,
-        cellSize * SELECTION_RING_RATIO,
-        'rgba(255, 252, 240, 0.88)',
-        2,
-        'rgba(255, 250, 232, 0.38)',
-      );
 
       this.drawPieceSprite({
         x,
@@ -735,16 +854,6 @@ export class BoardRenderer {
       });
 
       this.drawCheckRingIfNeeded(piece, x, y - liftPx, cellSize, opts);
-    } else if (opts.selected) {
-      const { x, y } = this.toDisplayCoords(opts.selected, perspective);
-      this.drawSubtleRing(
-        x,
-        y,
-        cellSize * SELECTION_RING_RATIO,
-        'rgba(255, 252, 240, 0.88)',
-        2,
-        'rgba(255, 250, 232, 0.38)',
-      );
     }
 
     // 5. Draw active flying / flipping piece above everything else
@@ -762,13 +871,21 @@ export class BoardRenderer {
     now: number,
   ): void {
     const elapsed = Math.max(0, now - anim.startTime);
-    const fromPt = this.toDisplayCoords(anim.from, perspective);
     const toPt = this.toDisplayCoords(anim.to, perspective);
+    let fromPt = this.toDisplayCoords(anim.from, perspective);
+    if (anim.originToPos && anim.startOverrideFrac !== undefined) {
+      const origDestPt = this.toDisplayCoords(anim.originToPos, perspective);
+      const frac = anim.startOverrideFrac;
+      fromPt = {
+        x: toPt.x + (origDestPt.x - toPt.x) * frac,
+        y: toPt.y + (origDestPt.y - toPt.y) * frac,
+      };
+    }
     const skinId =
       anim.side === Side.RED ? opts.redPieceSkinId : opts.blackPieceSkinId;
 
-    if (elapsed < MOVE_FLIGHT_DURATION_MS) {
-      const p = easeOutCubic(elapsed / MOVE_FLIGHT_DURATION_MS);
+    if (anim.flightDurationMs > 0 && elapsed < anim.flightDurationMs) {
+      const p = easeOutQuart(elapsed / anim.flightDurationMs);
       const x = fromPt.x + (toPt.x - fromPt.x) * p;
       const y = fromPt.y + (toPt.y - fromPt.y) * p;
       const arcLift =
@@ -793,7 +910,7 @@ export class BoardRenderer {
     }
 
     // Phase 2: 3D horizontal reveal flip (scaleX: 1 -> 0 -> 1)
-    const flipElapsed = elapsed - MOVE_FLIGHT_DURATION_MS;
+    const flipElapsed = elapsed - anim.flightDurationMs;
     const fp = easeInOutQuad(flipElapsed / REVEAL_FLIP_DURATION_MS);
     const scaleX = Math.max(MIN_FLIP_SCALE_X, Math.abs(Math.cos(fp * Math.PI)));
     const showingFace = fp >= 0.5;

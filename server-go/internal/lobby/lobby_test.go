@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -143,6 +144,64 @@ func TestUserStoreLoginAndIdempotentSettlement(t *testing.T) {
 	gotBlack, ok := store.GetByUID(black.UID)
 	if !ok || gotBlack.ELO != 1184 || gotBlack.Wins != 0 || gotBlack.Losses != 1 {
 		t.Errorf("black after duplicate settle = %+v (ok=%v), want ELO=1184 Wins=0 Losses=1", gotBlack, ok)
+	}
+}
+
+func TestUserStorePersistenceAcrossRestart(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state", "users.json")
+
+	// 1. 首次启动：注册玩家并结算一场对局。
+	store1 := NewUserStore(WithStateFile(statePath))
+	if err := store1.LoadErr(); err != nil {
+		t.Fatalf("LoadErr(init) = %v, want nil", err)
+	}
+	red, err := store1.LoginOrRegister("持久红方")
+	if err != nil {
+		t.Fatalf("LoginOrRegister red: %v", err)
+	}
+	black, err := store1.LoginOrRegister("持久黑方")
+	if err != nil {
+		t.Fatalf("LoginOrRegister black: %v", err)
+	}
+	_, applied, err := store1.SettleMatch("persist-m-1", red.UID, black.UID, red.ELO, black.ELO, 1)
+	if err != nil || !applied {
+		t.Fatalf("SettleMatch = (applied=%v, err=%v), want (true, nil)", applied, err)
+	}
+
+	// 2. 模拟进程重启：从同一文件重建 UserStore。
+	store2 := NewUserStore(WithStateFile(statePath))
+	if err := store2.LoadErr(); err != nil {
+		t.Fatalf("LoadErr(reload) = %v, want nil", err)
+	}
+
+	// 同昵称再次登录应恢复同一 UID 与战绩。
+	redReloaded, err := store2.LoginOrRegister("持久红方")
+	if err != nil {
+		t.Fatalf("reloaded LoginOrRegister red: %v", err)
+	}
+	if redReloaded.UID != red.UID || redReloaded.ELO != 1216 || redReloaded.Wins != 1 {
+		t.Fatalf("reloaded red = %+v, want UID=%d ELO=1216 Wins=1", redReloaded, red.UID)
+	}
+
+	// 新注册用户必须分配不冲突的新 UID。
+	fresh, err := store2.LoginOrRegister("重启后新人")
+	if err != nil {
+		t.Fatalf("LoginOrRegister fresh: %v", err)
+	}
+	if fresh.UID <= black.UID {
+		t.Fatalf("fresh UID = %d, want > %d", fresh.UID, black.UID)
+	}
+
+	// 已结算 match_id 重启后依然严格幂等。
+	_, appliedAgain, err := store2.SettleMatch("persist-m-1", red.UID, black.UID, redReloaded.ELO, 1184, 1)
+	if err != nil || appliedAgain {
+		t.Fatalf("reloaded duplicate SettleMatch = (applied=%v, err=%v), want (false, nil)", appliedAgain, err)
+	}
+
+	// AllUsers 可用于重启后重建排行榜。
+	all := store2.AllUsers()
+	if len(all) != 3 {
+		t.Fatalf("len(AllUsers) = %d, want 3", len(all))
 	}
 }
 

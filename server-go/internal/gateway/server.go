@@ -253,6 +253,19 @@ func WithShopService(svc *shop.Service) ServerOption {
 	}
 }
 
+// WithDevAccounts 配置开发者测试账号昵称集合（不区分大小写），登录时自动确保积分不低于 999,999。
+func WithDevAccounts(accounts ...string) ServerOption {
+	return func(s *Server) {
+		set := make(map[string]struct{}, len(accounts))
+		for _, name := range accounts {
+			if trimmed := strings.ToLower(strings.TrimSpace(name)); trimmed != "" {
+				set[trimmed] = struct{}{}
+			}
+		}
+		s.devAccounts = set
+	}
+}
+
 // WithAITimeBudgetMs 限制单步 AI 搜索最大时间预算（毫秒），便于测试环境加速。
 func WithAITimeBudgetMs(ms int32) ServerOption {
 	return func(s *Server) {
@@ -306,6 +319,7 @@ type Server struct {
 	leaderboard lobby.LeaderboardStore
 	shop        *shop.Service
 	replays     *replay.Recorder
+	devAccounts map[string]struct{}
 
 	readTimeout      time.Duration
 	botThinkMin      time.Duration
@@ -344,6 +358,7 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		chat:             lobby.NewChatService(),
 		leaderboard:      lobby.NewMemoryLeaderboard(),
 		shop:             shop.NewService(),
+		devAccounts:      map[string]struct{}{"dev": {}},
 		readTimeout:      defaultReadTimeout,
 		botThinkMin:      defaultBotThinkMin,
 		botThinkMax:      defaultBotThinkMax,
@@ -376,6 +391,13 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 	if s.ai == nil && battle != nil {
 		if aiBackend, ok := battle.(rpc.AIBackend); ok {
 			s.ai = aiBackend
+		}
+	}
+
+	// 启动时从持久化 UserStore 自动重建排行榜。
+	if s.users != nil {
+		for _, u := range s.users.AllUsers() {
+			s.syncUserToLeaderboard(s.ctx, u)
 		}
 	}
 
@@ -628,6 +650,10 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	s.syncOnlineMetric()
 	s.syncUserToLeaderboard(ctx, user)
 
+	if s.isDevAccount(user.Nickname) && s.shop != nil {
+		_, _ = s.shop.EnsureMinPoints(ctx, user.UID, shop.DevAccountMinPoints)
+	}
+
 	activeRoom := s.roomOfUID(user.UID)
 	points := s.userPoints(ctx, user.UID)
 	loadout := s.userSkinLoadout(ctx, user.UID)
@@ -653,7 +679,8 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		_ = s.battle.UpdatePresence(ctx, activeRoom, user.UID, true)
 		if snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID); snapErr == nil && snap != nil {
 			s.attachSnapshotSkins(ctx, snap)
-			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", snap); mErr == nil {
+			sanitized := sanitizeSnapshotForViewer(snap, user.UID)
+			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitized); mErr == nil {
 				_ = sess.Send(snapFrame)
 			}
 		}
@@ -806,7 +833,7 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 		_ = sess.Send(frame)
 	}
 
-	s.broadcastRoomSnapshot(roomID, 0, snap)
+	s.broadcastRoomSnapshotForRoom(ctx, roomID, user.UID, 0, snap)
 	s.startBotForRoom(roomID, botUID, rpc.SideBlack, diff)
 	return nil
 }
@@ -942,7 +969,7 @@ func (s *Server) onMatchFound(res match.Result) {
 	}
 
 	s.attachSnapshotSkins(ctx, snap)
-	s.broadcastRoomSnapshot(res.RoomID, 0, snap)
+	s.broadcastRoomSnapshotForRoom(ctx, res.RoomID, res.RedUID, 0, snap)
 
 	if res.BlackIsBot {
 		s.startBotForRoom(res.RoomID, res.BlackUID, rpc.SideBlack, rpc.AIDifficultyMedium)
@@ -1116,7 +1143,7 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 		redELO:   redUser.ELO,
 	})
 	s.attachSnapshotSkins(ctx, snap)
-	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", snap)
+	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(snap, sess.UID()))
 	if err != nil {
 		return err
 	}
@@ -1149,7 +1176,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 			_ = s.battle.UpdatePresence(ctx, roomID, sess.UID(), true)
 			s.updateRoomPlayers(roomID, existing.MatchID, existing.RedPlayer.UID, existing.BlackPlayer.UID)
 			s.attachSnapshotSkins(ctx, existing)
-			frame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", existing)
+			frame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(existing, sess.UID()))
 			if mErr != nil {
 				return mErr
 			}
@@ -1166,7 +1193,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 		s.startReplayForRoom(roomID, snap)
 	}
 	s.attachSnapshotSkins(ctx, snap)
-	s.broadcastRoomSnapshot(roomID, seq, snap)
+	s.broadcastRoomSnapshotForRoom(ctx, roomID, sess.UID(), seq, snap)
 	return nil
 }
 
@@ -1199,7 +1226,7 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 		return nil
 	}
 	s.attachSnapshotSkins(ctx, snap)
-	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", snap)
+	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(snap, sess.UID()))
 	if err != nil {
 		return err
 	}
@@ -1242,21 +1269,7 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		s.attachSnapshotSkins(ctx, outcome.Snapshot)
 	}
 	s.recordReplayMove(roomID, sess.UID(), s.sideOfPlayer(roomID, sess.UID(), outcome.Snapshot), move, outcome)
-	bc := MoveBroadcast{
-		RoomID:            roomID,
-		ActorUID:          sess.UID(),
-		Move:              move,
-		Revealed:          outcome.Revealed,
-		RevealedPiece:     outcome.RevealedPiece,
-		Captured:          outcome.Captured,
-		CapturedPiece:     outcome.CapturedPiece,
-		CapturedWasHidden: outcome.CapturedWasHidden,
-		IsCheck:           outcome.IsCheck,
-		Snapshot:          outcome.Snapshot,
-	}
-	if frame, mErr := MarshalEnvelope(CmdMoveBroadcast, seq, ErrOK, "", bc); mErr == nil {
-		s.broadcastToRoom(roomID, frame)
-	}
+	s.broadcastMoveOutcome(ctx, roomID, sess.UID(), seq, move, outcome)
 
 	if outcome.GameOver {
 		redUID, blackUID := s.playersOfRoom(roomID)
@@ -1400,7 +1413,7 @@ func (s *Server) handleUndo(ctx context.Context, sess Session, seq uint64, paylo
 	}
 	s.undoReplayMoves(roomID, undone, afterSnap)
 	s.attachSnapshotSkins(ctx, afterSnap)
-	s.broadcastRoomSnapshot(roomID, seq, afterSnap)
+	s.broadcastRoomSnapshotForRoom(ctx, roomID, sess.UID(), seq, afterSnap)
 	return nil
 }
 
@@ -1572,12 +1585,167 @@ func (s *Server) syncUserToLeaderboard(ctx context.Context, u lobby.User) {
 	})
 }
 
-func (s *Server) broadcastRoomSnapshot(roomID string, seq uint64, snap *rpc.RoomSnapshot) {
-	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", snap)
-	if err != nil {
+func (s *Server) isDevAccount(nickname string) bool {
+	if len(s.devAccounts) == 0 {
+		return false
+	}
+	_, ok := s.devAccounts[strings.ToLower(strings.TrimSpace(nickname))]
+	return ok
+}
+
+func (s *Server) humanRecipientsOfRoom(roomID string, snap *rpc.RoomSnapshot) []int64 {
+	redUID, blackUID := s.playersOfRoom(roomID)
+	if snap != nil {
+		if redUID == 0 {
+			redUID = snap.RedPlayer.UID
+		}
+		if blackUID == 0 {
+			blackUID = snap.BlackPlayer.UID
+		}
+	}
+	recipients := make([]int64, 0, 2)
+	if redUID > 0 {
+		recipients = append(recipients, redUID)
+	}
+	if blackUID > 0 && blackUID != redUID {
+		recipients = append(recipients, blackUID)
+	}
+	return recipients
+}
+
+func (s *Server) snapshotForViewer(ctx context.Context, roomID string, viewerUID int64, fallback *rpc.RoomSnapshot) *rpc.RoomSnapshot {
+	var snap *rpc.RoomSnapshot
+	if s.battle != nil {
+		reqCtx := ctx
+		if reqCtx == nil || reqCtx.Err() != nil {
+			reqCtx = s.ctx
+		}
+		fetchCtx, cancel := context.WithTimeout(reqCtx, 3*time.Second)
+		fetched, err := s.battle.GetSnapshot(fetchCtx, roomID, viewerUID)
+		cancel()
+		if err == nil && fetched != nil {
+			s.attachSnapshotSkins(reqCtx, fetched)
+			snap = fetched
+		}
+	}
+	if snap == nil {
+		snap = fallback
+	}
+	return sanitizeSnapshotForViewer(snap, viewerUID)
+}
+
+// sanitizeSnapshotForViewer enforces asymmetric Jieqi Fog-of-War as a
+// defense-in-depth layer:
+//   - Unrevealed board pieces are always PieceHidden.
+//   - RedCaptured hidden entries are visible only to Red; Black and spectators see PieceHidden.
+//   - BlackCaptured hidden entries are visible only to Black; Red and spectators see PieceHidden.
+func sanitizeSnapshotForViewer(snap *rpc.RoomSnapshot, viewerUID int64) *rpc.RoomSnapshot {
+	if snap == nil {
+		return nil
+	}
+	cp := *snap
+	if snap.RedPlayer.Skins != nil {
+		skinsCopy := *snap.RedPlayer.Skins
+		cp.RedPlayer.Skins = &skinsCopy
+	}
+	if snap.BlackPlayer.Skins != nil {
+		skinsCopy := *snap.BlackPlayer.Skins
+		cp.BlackPlayer.Skins = &skinsCopy
+	}
+	cp.Pieces = make([]rpc.VisiblePiece, len(snap.Pieces))
+	for i, p := range snap.Pieces {
+		if p.IsHidden {
+			p.Type = rpc.PieceHidden
+		}
+		cp.Pieces[i] = p
+	}
+	cp.RedCaptured = append([]rpc.PieceType(nil), snap.RedCaptured...)
+	cp.RedCapturedHidden = append([]bool(nil), snap.RedCapturedHidden...)
+	cp.BlackCaptured = append([]rpc.PieceType(nil), snap.BlackCaptured...)
+	cp.BlackCapturedHidden = append([]bool(nil), snap.BlackCapturedHidden...)
+
+	viewerSide := rpc.SideNone
+	if viewerUID != 0 && viewerUID == cp.RedPlayer.UID {
+		viewerSide = rpc.SideRed
+	} else if viewerUID != 0 && viewerUID == cp.BlackPlayer.UID {
+		viewerSide = rpc.SideBlack
+	}
+
+	if viewerSide != rpc.SideRed {
+		for i := range cp.RedCaptured {
+			if i < len(cp.RedCapturedHidden) && cp.RedCapturedHidden[i] {
+				cp.RedCaptured[i] = rpc.PieceHidden
+			}
+		}
+	}
+	if viewerSide != rpc.SideBlack {
+		for i := range cp.BlackCaptured {
+			if i < len(cp.BlackCapturedHidden) && cp.BlackCapturedHidden[i] {
+				cp.BlackCaptured[i] = rpc.PieceHidden
+			}
+		}
+	}
+	return &cp
+}
+
+func (s *Server) broadcastRoomSnapshotForRoom(ctx context.Context, roomID string, actorUID int64, actorSeq uint64, actorSnap *rpc.RoomSnapshot) {
+	recipients := s.humanRecipientsOfRoom(roomID, actorSnap)
+	for _, uid := range recipients {
+		seq := uint64(0)
+		var viewerSnap *rpc.RoomSnapshot
+		if uid == actorUID && actorSnap != nil {
+			seq = actorSeq
+			viewerSnap = sanitizeSnapshotForViewer(actorSnap, uid)
+		} else {
+			viewerSnap = s.snapshotForViewer(ctx, roomID, uid, actorSnap)
+		}
+		if viewerSnap == nil {
+			continue
+		}
+		if frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", viewerSnap); err == nil {
+			s.hub.SendTo(uid, frame)
+		}
+	}
+}
+
+func (s *Server) broadcastMoveOutcome(ctx context.Context, roomID string, actorUID int64, actorSeq uint64, move rpc.Move, outcome *rpc.MoveOutcome) {
+	if outcome == nil {
 		return
 	}
-	s.broadcastToRoom(roomID, frame)
+	recipients := s.humanRecipientsOfRoom(roomID, outcome.Snapshot)
+	for _, uid := range recipients {
+		seq := uint64(0)
+		capturedPiece := outcome.CapturedPiece
+		var viewerSnap *rpc.RoomSnapshot
+		if uid == actorUID {
+			seq = actorSeq
+			if outcome.Snapshot != nil {
+				viewerSnap = sanitizeSnapshotForViewer(outcome.Snapshot, uid)
+			} else {
+				viewerSnap = s.snapshotForViewer(ctx, roomID, uid, nil)
+			}
+		} else {
+			if outcome.Captured && outcome.CapturedWasHidden {
+				capturedPiece = rpc.PieceHidden
+			}
+			viewerSnap = s.snapshotForViewer(ctx, roomID, uid, outcome.Snapshot)
+		}
+		bc := MoveBroadcast{
+			RoomID:            roomID,
+			ActorUID:          actorUID,
+			Move:              move,
+			Revealed:          outcome.Revealed,
+			RevealedPiece:     outcome.RevealedPiece,
+			Captured:          outcome.Captured,
+			CapturedPiece:     capturedPiece,
+			CapturedWasHidden: outcome.CapturedWasHidden,
+			IsCheck:           outcome.IsCheck,
+			Snapshot:          viewerSnap,
+		}
+		if frame, err := MarshalEnvelope(CmdMoveBroadcast, seq, ErrOK, "", bc); err == nil {
+			s.hub.SendTo(uid, frame)
+		}
+	}
 }
 
 func (s *Server) broadcastToRoom(roomID string, frame []byte) {
@@ -1842,11 +2010,11 @@ func (s *Server) handleSkinEquip(ctx context.Context, sess Session, seq uint64, 
 	}
 	_ = sess.Send(frame)
 
-	// 换肤后若玩家正在活跃对局房间内，立即刷新并向双方推送带最新皮肤的快照。
+	// 换肤后若玩家正在活跃对局房间内，立即按各自视角刷新并向双方推送带最新皮肤的快照。
 	if roomID := s.roomOfUID(sess.UID()); roomID != "" && s.battle != nil {
 		if snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && snap != nil {
 			s.attachSnapshotSkins(ctx, snap)
-			s.broadcastRoomSnapshot(roomID, 0, snap)
+			s.broadcastRoomSnapshotForRoom(ctx, roomID, sess.UID(), 0, snap)
 		}
 	}
 	return nil

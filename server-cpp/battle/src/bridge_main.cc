@@ -430,15 +430,20 @@ int main() {
         continue;
       }
 
-      // 严格防透视：AI 仅接收 FullSnapshotFor(0) 脱敏局面，绝不接触暗子真实身份
-      const auto view = room->FullSnapshotFor(0);
+      // 严格防透视：AI 仅接收自身视角的脱敏局面（仅可见自己吃掉的对方暗子，
+      // 不可见对手吃掉的己方暗子及棋盘上任何未翻暗子真实身份）。
+      const auto probe = room->FullSnapshotFor(0);
       const int raw_side = static_cast<int>(GetInt(req, "ai_side", 0));
-      xiangqi::Side ai_side = view.board.current_turn;
+      xiangqi::Side ai_side = probe.board.current_turn;
       if (raw_side == static_cast<int>(xiangqi::Side::kRed)) {
         ai_side = xiangqi::Side::kRed;
       } else if (raw_side == static_cast<int>(xiangqi::Side::kBlack)) {
         ai_side = xiangqi::Side::kBlack;
       }
+      const int64_t ai_viewer_uid = (ai_side == xiangqi::Side::kRed)
+                                        ? probe.red_player.uid
+                                        : probe.black_player.uid;
+      const auto view = room->FullSnapshotFor(ai_viewer_uid);
 
       const int raw_diff = static_cast<int>(GetInt(req, "difficulty", 2));
       xiangqi::ai::SearchConfig ai_cfg{};

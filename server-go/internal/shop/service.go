@@ -157,6 +157,21 @@ func (s *Service) GetPoints(ctx context.Context, uid int64) (int64, error) {
 	return s.repo.GetPoints(ctx, uid)
 }
 
+// EnsureMinPoints acquires the per-user lock and guarantees the player's wallet
+// holds at least minPoints (used for developer test accounts).
+func (s *Service) EnsureMinPoints(ctx context.Context, uid, minPoints int64) (int64, error) {
+	if uid <= 0 || minPoints < 0 {
+		return 0, ErrInvalidParam
+	}
+	unlock, err := s.locker.Lock(ctx, fmt.Sprintf("%s%d", userLockPrefix, uid), s.lockTTL)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
+	return s.repo.EnsureMinPoints(ctx, uid, minPoints)
+}
+
 // RewardMatch idempotently distributes post-match points (+100 win / +40 draw /
 // +20 loss) keyed by matchID.
 func (s *Service) RewardMatch(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {

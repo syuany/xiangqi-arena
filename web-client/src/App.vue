@@ -43,6 +43,7 @@ import {
   type SkinEquipResp,
   type SkinItem,
   type SkinLoadout,
+  type VisiblePiece,
   type WsEnvelope,
   gameOverReasonLabel,
   pieceLabel,
@@ -133,9 +134,16 @@ const matchEstimatedSec = ref(DEFAULT_MATCH_ESTIMATED_SEC);
 const createRoomIdInput = ref('');
 const joinRoomIdInput = ref('');
 
+interface PendingOptimisticMove {
+  from: Position;
+  to: Position;
+  piece: VisiblePiece;
+}
+
 const snapshot = ref<RoomSnapshot | null>(null);
 const lastMatchId = ref<string>('');
 const selectedPos = ref<Position | null>(null);
+const pendingOptimisticMove = ref<PendingOptimisticMove | null>(null);
 const lastMove = ref<Move | null>(null);
 const isCheck = ref(false);
 const manualFlip = ref(false);
@@ -354,7 +362,7 @@ function buildSeatBar(side: SideValue): SeatBarData {
     : [];
   const capturedItems: CapturedItem[] = rawCaptured.map((pt, idx) => ({
     type: pt,
-    wasHidden: Boolean(rawHiddenFlags[idx] ?? pt === PieceType.HIDDEN),
+    wasHidden: Boolean(rawHiddenFlags[idx] || pt === PieceType.HIDDEN),
   }));
   const capturedSide: SideValue = isRed ? Side.BLACK : Side.RED;
   const capturedSkinId =
@@ -527,6 +535,23 @@ function syncClocksFromSnapshot(snap: RoomSnapshot): void {
   blackTotalLeftMs.value = snap.black_player.total_left_ms;
 }
 
+const displayPieces = computed<VisiblePiece[]>(() => {
+  const base = snapshot.value?.pieces ?? [];
+  const opt = pendingOptimisticMove.value;
+  if (!opt) return base;
+  const next = base.filter(
+    (p) =>
+      !(p.row === opt.from.row && p.col === opt.from.col) &&
+      !(p.row === opt.to.row && p.col === opt.to.col),
+  );
+  next.push({
+    ...opt.piece,
+    row: opt.to.row,
+    col: opt.to.col,
+  });
+  return next;
+});
+
 function redrawBoard(): void {
   if (!renderer) return;
   if (!snapshot.value) {
@@ -534,7 +559,7 @@ function redrawBoard(): void {
     return;
   }
   renderer.render({
-    pieces: snapshot.value.pieces,
+    pieces: displayPieces.value,
     selected: selectedPos.value,
     lastMove: lastMove.value,
     perspective: perspective.value,
@@ -612,10 +637,26 @@ function handleEnvelope(env: WsEnvelope): void {
     if (env.cmd === CmdId.MATCH_START_RESP) {
       isMatching.value = false;
       pendingNewPvE.value = false;
+      pendingOptimisticMove.value = null;
       stopMatchTimer();
     }
     if (env.cmd === CmdId.SHOP_BUY_REQ || env.cmd === CmdId.SHOP_BUY_RESP) {
       pendingOrderNos.value = {};
+    }
+    if (
+      (env.cmd === CmdId.MOVE_BROADCAST || env.cmd === CmdId.MOVE_REQ) &&
+      pendingOptimisticMove.value
+    ) {
+      const rejected = pendingOptimisticMove.value;
+      pendingOptimisticMove.value = null;
+      renderer?.rollbackOptimisticMove({
+        from: rejected.from,
+        to: rejected.to,
+        side: rejected.piece.side,
+        type: rejected.piece.type,
+        isHidden: rejected.piece.is_hidden,
+      });
+      redrawBoard();
     }
     showToast(env.message || '操作失败');
     return;
@@ -676,6 +717,7 @@ function handleEnvelope(env: WsEnvelope): void {
       const found = env.payload as MatchFoundNotify;
       isMatching.value = false;
       pendingNewPvE.value = false;
+      pendingOptimisticMove.value = null;
       stopMatchTimer();
       lastMove.value = null;
       isCheck.value = false;
@@ -725,6 +767,7 @@ function handleEnvelope(env: WsEnvelope): void {
         !snapshot.value || snapshot.value.room_id !== snap.room_id;
       const isUndoReset = !isNewRoom && snap.move_count < prevMoveCount;
       snapshot.value = snap;
+      pendingOptimisticMove.value = null;
       if (snap.match_id) {
         lastMatchId.value = snap.match_id;
       }
@@ -757,15 +800,36 @@ function handleEnvelope(env: WsEnvelope): void {
       const movedPiece = bc.snapshot.pieces.find(
         (p) => p.row === bc.move.to.row && p.col === bc.move.to.col,
       );
+      const opt = pendingOptimisticMove.value;
+      const matchedOptimistic =
+        opt !== null &&
+        bc.actor_uid === myUid.value &&
+        opt.from.row === bc.move.from.row &&
+        opt.from.col === bc.move.from.col &&
+        opt.to.row === bc.move.to.row &&
+        opt.to.col === bc.move.to.col;
+      pendingOptimisticMove.value = null;
+
       if (movedPiece && renderer) {
-        renderer.animateMove({
-          from: bc.move.from,
-          to: bc.move.to,
-          side: movedPiece.side,
-          finalType: movedPiece.type,
-          revealed: bc.revealed,
-          finalIsHidden: movedPiece.is_hidden,
-        });
+        if (matchedOptimistic) {
+          renderer.confirmOptimisticMove({
+            from: bc.move.from,
+            to: bc.move.to,
+            side: movedPiece.side,
+            finalType: movedPiece.type,
+            revealed: bc.revealed,
+            finalIsHidden: movedPiece.is_hidden,
+          });
+        } else {
+          renderer.animateMove({
+            from: bc.move.from,
+            to: bc.move.to,
+            side: movedPiece.side,
+            finalType: movedPiece.type,
+            revealed: bc.revealed,
+            finalIsHidden: movedPiece.is_hidden,
+          });
+        }
       }
 
       snapshot.value = bc.snapshot;
@@ -778,9 +842,7 @@ function handleEnvelope(env: WsEnvelope): void {
       syncClocksFromSnapshot(bc.snapshot);
       redrawBoard();
 
-      if (bc.revealed) {
-        soundEngine.playReveal(bc.captured);
-      } else if (bc.captured) {
+      if (bc.captured) {
         soundEngine.playCapture();
       } else {
         soundEngine.playMove();
@@ -793,6 +855,7 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.GAME_OVER_NOTIFY: {
       const over = env.payload as GameOverNotify;
+      pendingOptimisticMove.value = null;
       isCheck.value = false;
       lastSettlement.value = over;
       if (over.match_id) {
@@ -878,6 +941,7 @@ function handleEnvelope(env: WsEnvelope): void {
       loggedIn.value = false;
       isMatching.value = false;
       pendingNewPvE.value = false;
+      pendingOptimisticMove.value = null;
       stopMatchTimer();
       connNotice.value = env.message || '账号已在其他设备登录';
       break;
@@ -892,6 +956,7 @@ const wsClient = new WsClient({
     if (status === 'disconnected') {
       isMatching.value = false;
       pendingNewPvE.value = false;
+      pendingOptimisticMove.value = null;
       stopMatchTimer();
       return;
     }
@@ -1032,6 +1097,7 @@ function handleSendChat(): void {
 function handleBoardClick(ev: MouseEvent): void {
   if (!renderer || !snapshot.value) return;
   if (snapshot.value.state !== RoomState.PLAYING) return;
+  if (pendingOptimisticMove.value) return;
   if (!isMyTurn.value) {
     showToast('当前尚未轮到您行棋');
     return;
@@ -1061,12 +1127,44 @@ function handleBoardClick(ev: MouseEvent): void {
   }
 
   if (selectedPos.value) {
+    const from = { ...selectedPos.value };
+    const to = { ...pos };
+    const movingPiece = snapshot.value.pieces.find(
+      (p) => p.row === from.row && p.col === from.col,
+    );
+    if (!movingPiece) {
+      selectedPos.value = null;
+      redrawBoard();
+      return;
+    }
+    selectedPos.value = null;
+    pendingOptimisticMove.value = {
+      from,
+      to,
+      piece: { ...movingPiece },
+    };
+    renderer.startOptimisticMove({
+      from,
+      to,
+      side: movingPiece.side,
+      type: movingPiece.type,
+      isHidden: movingPiece.is_hidden,
+    });
+    redrawBoard();
     wsClient.send(CmdId.MOVE_REQ, {
       room_id: snapshot.value.room_id,
-      from: selectedPos.value,
-      to: pos,
+      from,
+      to,
     });
   }
+}
+
+function capturedPieceTitle(side: SideValue, item: CapturedItem): string {
+  if (item.type === PieceType.HIDDEN) {
+    return '暗吃（未知）';
+  }
+  const label = pieceLabel(side, item.type, false);
+  return item.wasHidden ? `暗吃：${label}` : label;
 }
 
 function handleCapturedImageSrc(
@@ -1318,11 +1416,7 @@ onBeforeUnmount(() => {
                         item.type === PieceType.HIDDEN,
                       )
                     "
-                    :title="
-                      item.wasHidden
-                        ? `暗吃：${pieceLabel(topSeat.capturedSide, item.type, false)}`
-                        : pieceLabel(topSeat.capturedSide, item.type, false)
-                    "
+                    :title="capturedPieceTitle(topSeat.capturedSide, item)"
                     class="captured-mini"
                     :class="{ 'was-hidden': item.wasHidden }"
                   />
@@ -1384,11 +1478,7 @@ onBeforeUnmount(() => {
                         item.type === PieceType.HIDDEN,
                       )
                     "
-                    :title="
-                      item.wasHidden
-                        ? `暗吃：${pieceLabel(bottomSeat.capturedSide, item.type, false)}`
-                        : pieceLabel(bottomSeat.capturedSide, item.type, false)
-                    "
+                    :title="capturedPieceTitle(bottomSeat.capturedSide, item)"
                     class="captured-mini"
                     :class="{ 'was-hidden': item.wasHidden }"
                   />
@@ -1790,6 +1880,7 @@ onBeforeUnmount(() => {
           <button class="solid-btn" @click="handleLogin">
             {{ loggedIn ? '切换账号' : '登录' }}
           </button>
+          <p class="dev-hint">测试账号 dev 自带 999,999 积分</p>
         </div>
       </div>
 
@@ -2325,14 +2416,15 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 2px;
-  min-height: 22px;
+  gap: 3px;
+  min-height: 31px;
 }
 
 .captured-mini {
-  width: 22px;
-  height: 22px;
+  width: 31px;
+  height: 31px;
   display: block;
+  flex-shrink: 0;
   object-fit: contain;
   user-select: none;
   border-radius: 50%;
@@ -2342,6 +2434,13 @@ onBeforeUnmount(() => {
 .captured-mini.was-hidden {
   filter: brightness(0.66) contrast(1.06) saturate(0.86);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+
+.dev-hint {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
 }
 
 .clock-area {
@@ -2487,12 +2586,40 @@ onBeforeUnmount(() => {
 }
 
 .app-root.is-fullscreen .board-column {
-  width: min(calc((100vh - 144px) * 0.9), calc(100vw - 112px));
-  gap: 6px;
+  width: min(calc((100vh - 188px) * 0.9), calc(100vw - 112px));
+  gap: 7px;
+}
+
+.app-root.is-fullscreen .status-line {
+  font-size: 13px;
 }
 
 .app-root.is-fullscreen .player-bar {
-  padding: 5px 10px;
+  padding: 8px 14px;
+}
+
+.app-root.is-fullscreen .avatar-circle {
+  width: 38px;
+  height: 38px;
+  font-size: 15px;
+}
+
+.app-root.is-fullscreen .player-name {
+  font-size: 15px;
+}
+
+.app-root.is-fullscreen .clock-area {
+  font-size: 14px;
+}
+
+.app-root.is-fullscreen .captured-strip {
+  gap: 4px;
+  min-height: clamp(34px, 4.4vh, 44px);
+}
+
+.app-root.is-fullscreen .captured-mini {
+  width: clamp(34px, 4.4vh, 44px);
+  height: clamp(34px, 4.4vh, 44px);
 }
 
 .app-root.is-fullscreen .board-toolbar {

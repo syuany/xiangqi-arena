@@ -1,11 +1,16 @@
 package config
 
-import "os"
+import (
+	"os"
+	"strings"
+)
 
 // Config 汇总各 Go 微服务基础运行配置（后续可扩展 YAML / Viper / Etcd）。
 type Config struct {
 	GatewayAddr     string
 	StaticDir       string // 可选：H5 静态资源目录（如 web-client/dist），非空时由 Gateway 同端口托管
+	DataDir         string // 可选：用户档案与商城皮肤持久化目录（落盘 users.json 与 shop.json）
+	DevAccounts     []string
 	MatchAddr       string
 	LobbyAddr       string
 	ShopAddr        string
@@ -25,9 +30,15 @@ type Config struct {
 
 // LoadFromEnv 从环境变量加载服务运行配置，缺省时使用本地开发默认值。
 func LoadFromEnv() Config {
+	rawDevAccounts, hasDevEnv := os.LookupEnv("DEV_ACCOUNTS")
+	if !hasDevEnv {
+		rawDevAccounts = "dev"
+	}
 	return Config{
 		GatewayAddr:     getEnv("GATEWAY_ADDR", ":8080"),
 		StaticDir:       getEnv("STATIC_DIR", ""),
+		DataDir:         getEnv("DATA_DIR", ""),
+		DevAccounts:     parseCSVList(rawDevAccounts),
 		MatchAddr:       getEnv("MATCH_ADDR", ":8081"),
 		LobbyAddr:       getEnv("LOBBY_ADDR", ":8082"),
 		ShopAddr:        getEnv("SHOP_ADDR", ":8083"),
@@ -51,4 +62,16 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseCSVList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.ToLower(strings.TrimSpace(part))
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

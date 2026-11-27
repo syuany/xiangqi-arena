@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1755,5 +1756,207 @@ func TestGatewayPvEUndoWhileBotThinkingPreventsStaleMove(t *testing.T) {
 	aiMove := wsReadEnv(t, conn)
 	if aiMove.Cmd != CmdMoveBroadcast || aiMove.Code != ErrOK {
 		t.Fatalf("expected clean AI MoveBroadcast after re-move, got %+v", aiMove)
+	}
+}
+
+func TestGatewayAsymmetricCapturedHiddenFogOfWar(t *testing.T) {
+	_, _, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	redConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial red: %v", err)
+	}
+	defer redConn.Close()
+	blackConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial black: %v", err)
+	}
+	defer blackConn.Close()
+
+	_ = wsSendAndRead(t, redConn, CmdLoginReq, 1, LoginReq{UID: 9101, Nickname: "AsymRed"})
+	_ = wsSendAndRead(t, blackConn, CmdLoginReq, 1, LoginReq{UID: 9102, Nickname: "AsymBlack"})
+
+	_ = wsSendAndRead(t, redConn, CmdRoomCreateReq, 2, RoomCreateReq{RoomID: "ASYM-1"})
+	_ = wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "ASYM-1"})
+	_ = wsReadEnv(t, redConn) // join snapshot on red
+
+	// 红方 (6,0) 吃掉黑方暗子 (3,0)（mock 真实兵种为马）
+	redMoveEnv := wsSendAndRead(t, redConn, CmdMoveReq, 3, MoveReq{
+		RoomID: "ASYM-1",
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 3, Col: 0},
+	})
+	blackMoveEnv := wsReadEnv(t, blackConn)
+	if redMoveEnv.Code != ErrOK || blackMoveEnv.Code != ErrOK {
+		t.Fatalf("capture move broadcast failed: red=%+v black=%+v", redMoveEnv, blackMoveEnv)
+	}
+
+	var redBC, blackBC MoveBroadcast
+	_ = json.Unmarshal(redMoveEnv.Payload, &redBC)
+	_ = json.Unmarshal(blackMoveEnv.Payload, &blackBC)
+
+	// 吃子方（红方）必须看到对方被吃暗子的真实子力（马）
+	if !redBC.Captured || !redBC.CapturedWasHidden || redBC.CapturedPiece != rpc.PieceHorse {
+		t.Fatalf("red (capturer) broadcast = %+v, want CapturedPiece=Horse", redBC)
+	}
+	if redBC.Snapshot == nil || len(redBC.Snapshot.RedCaptured) != 1 || redBC.Snapshot.RedCaptured[0] != rpc.PieceHorse ||
+		len(redBC.Snapshot.RedCapturedHidden) != 1 || !redBC.Snapshot.RedCapturedHidden[0] {
+		t.Fatalf("red (capturer) snapshot red_captured = %+v/%+v, want [Horse]/[true]",
+			redBC.Snapshot.RedCaptured, redBC.Snapshot.RedCapturedHidden)
+	}
+
+	// 被吃方（黑方）收到的广播与快照必须全部脱敏为 PieceHidden，绝不泄露己方被吃暗子身份！
+	if !blackBC.Captured || !blackBC.CapturedWasHidden || blackBC.CapturedPiece != rpc.PieceHidden {
+		t.Fatalf("SECURITY VIOLATION: black (victim) MoveBroadcast leaked captured piece = %+v, want PieceHidden", blackBC)
+	}
+	if blackBC.Snapshot == nil || len(blackBC.Snapshot.RedCaptured) != 1 || blackBC.Snapshot.RedCaptured[0] != rpc.PieceHidden ||
+		len(blackBC.Snapshot.RedCapturedHidden) != 1 || !blackBC.Snapshot.RedCapturedHidden[0] {
+		t.Fatalf("SECURITY VIOLATION: black (victim) snapshot leaked red_captured = %+v/%+v, want [Hidden]/[true]",
+			blackBC.Snapshot.RedCaptured, blackBC.Snapshot.RedCapturedHidden)
+	}
+
+	// 主动拉取快照同样必须保持非对称隔离
+	redSnapEnv := wsSendAndRead(t, redConn, CmdRoomSnapshotReq, 4, RoomSnapshotReq{RoomID: "ASYM-1"})
+	blackSnapEnv := wsSendAndRead(t, blackConn, CmdRoomSnapshotReq, 4, RoomSnapshotReq{RoomID: "ASYM-1"})
+	var redSnap, blackSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(redSnapEnv.Payload, &redSnap)
+	_ = json.Unmarshal(blackSnapEnv.Payload, &blackSnap)
+	if len(redSnap.RedCaptured) != 1 || redSnap.RedCaptured[0] != rpc.PieceHorse {
+		t.Fatalf("red snapshot request red_captured = %+v, want [Horse]", redSnap.RedCaptured)
+	}
+	if len(blackSnap.RedCaptured) != 1 || blackSnap.RedCaptured[0] != rpc.PieceHidden {
+		t.Fatalf("black snapshot request red_captured = %+v, want [Hidden]", blackSnap.RedCaptured)
+	}
+
+	// 反向验证（新房间）：黑方吃掉红方暗子 -> 黑方可见真实子力，红方（被吃方）广播与快照均为 PieceHidden
+	_ = wsSendAndRead(t, blackConn, CmdResignReq, 5, ResignReq{RoomID: "ASYM-1"})
+	_ = wsReadEnv(t, redConn) // GameOverNotify
+
+	_ = wsSendAndRead(t, redConn, CmdRoomCreateReq, 6, RoomCreateReq{RoomID: "ASYM-2"})
+	_ = wsSendAndRead(t, blackConn, CmdRoomJoinReq, 6, RoomJoinReq{RoomID: "ASYM-2"})
+	_ = wsReadEnv(t, redConn)
+
+	// 红方先走非吃子步，保留红暗子 (6,0)
+	_ = wsSendAndRead(t, redConn, CmdMoveReq, 7, MoveReq{
+		RoomID: "ASYM-2",
+		From:   rpc.Position{Row: 9, Col: 4},
+		To:     rpc.Position{Row: 8, Col: 4},
+	})
+	_ = wsReadEnv(t, blackConn)
+
+	// 黑方吃掉红暗子 (6,0)
+	blackCapEnv := wsSendAndRead(t, blackConn, CmdMoveReq, 8, MoveReq{
+		RoomID: "ASYM-2",
+		From:   rpc.Position{Row: 3, Col: 0},
+		To:     rpc.Position{Row: 6, Col: 0},
+	})
+	redVictimEnv := wsReadEnv(t, redConn)
+	var blackCapBC, redVictimBC MoveBroadcast
+	_ = json.Unmarshal(blackCapEnv.Payload, &blackCapBC)
+	_ = json.Unmarshal(redVictimEnv.Payload, &redVictimBC)
+
+	if !blackCapBC.Captured || !blackCapBC.CapturedWasHidden || blackCapBC.CapturedPiece != rpc.PieceHorse {
+		t.Fatalf("black (capturer) broadcast = %+v, want CapturedPiece=Horse", blackCapBC)
+	}
+	if blackCapBC.Snapshot == nil || len(blackCapBC.Snapshot.BlackCaptured) != 1 || blackCapBC.Snapshot.BlackCaptured[0] != rpc.PieceHorse {
+		t.Fatalf("black (capturer) snapshot black_captured = %+v, want [Horse]", blackCapBC.Snapshot.BlackCaptured)
+	}
+	if !redVictimBC.Captured || !redVictimBC.CapturedWasHidden || redVictimBC.CapturedPiece != rpc.PieceHidden {
+		t.Fatalf("SECURITY VIOLATION: red (victim) MoveBroadcast leaked captured piece = %+v, want PieceHidden", redVictimBC)
+	}
+	if redVictimBC.Snapshot == nil || len(redVictimBC.Snapshot.BlackCaptured) != 1 || redVictimBC.Snapshot.BlackCaptured[0] != rpc.PieceHidden {
+		t.Fatalf("SECURITY VIOLATION: red (victim) snapshot leaked black_captured = %+v, want [Hidden]", redVictimBC.Snapshot.BlackCaptured)
+	}
+}
+
+func TestGatewayDevAccountAutoTopUpAndPersistenceRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	usersPath := filepath.Join(dataDir, "users.json")
+	shopPath := filepath.Join(dataDir, "shop.json")
+
+	startInstance := func() (*Server, string, func()) {
+		userStore := lobby.NewUserStore(lobby.WithStateFile(usersPath))
+		if err := userStore.LoadErr(); err != nil {
+			t.Fatalf("userStore.LoadErr: %v", err)
+		}
+		shopRepo, err := shop.NewFileBackedRepository(shopPath)
+		if err != nil {
+			t.Fatalf("NewFileBackedRepository: %v", err)
+		}
+		shopSvc := shop.NewService(shop.WithRepository(shopRepo))
+		gw, _, wsURL, cleanup := dialTestGateway(t,
+			WithUserStore(userStore),
+			WithShopService(shopSvc),
+			WithDevAccounts("dev", "admin"),
+		)
+		return gw, wsURL, cleanup
+	}
+
+	// 1. 首次启动：dev 登录自动充至 999,999 积分，兑换并装备最贵棋盘(3)和棋子(103)皮肤。
+	_, wsURL1, cleanup1 := startInstance()
+	conn1, _, err := websocket.DefaultDialer.Dial(wsURL1, nil)
+	if err != nil {
+		t.Fatalf("dial instance 1: %v", err)
+	}
+	loginEnv1 := wsSendAndRead(t, conn1, CmdLoginReq, 1, LoginReq{Nickname: "DEV"})
+	if loginEnv1.Code != ErrOK {
+		t.Fatalf("dev login failed: %+v", loginEnv1)
+	}
+	var login1 LoginResp
+	_ = json.Unmarshal(loginEnv1.Payload, &login1)
+	if login1.Points != shop.DevAccountMinPoints {
+		t.Fatalf("dev initial points = %d, want %d", login1.Points, shop.DevAccountMinPoints)
+	}
+
+	if buyBoard := wsSendAndRead(t, conn1, CmdShopBuyReq, 2, ShopBuyReq{
+		SkinID: 3, ClientOrderNo: "dev-ord-board-3",
+	}); buyBoard.Code != ErrOK {
+		t.Fatalf("dev buy board 3 failed: %+v", buyBoard)
+	}
+	if buyPiece := wsSendAndRead(t, conn1, CmdShopBuyReq, 3, ShopBuyReq{
+		SkinID: 103, ClientOrderNo: "dev-ord-piece-103",
+	}); buyPiece.Code != ErrOK {
+		t.Fatalf("dev buy piece 103 failed: %+v", buyPiece)
+	}
+	if eqBoard := wsSendAndRead(t, conn1, CmdSkinEquipReq, 4, SkinEquipReq{SkinID: 3}); eqBoard.Code != ErrOK {
+		t.Fatalf("dev equip board 3 failed: %+v", eqBoard)
+	}
+	if eqPiece := wsSendAndRead(t, conn1, CmdSkinEquipReq, 5, SkinEquipReq{SkinID: 103}); eqPiece.Code != ErrOK {
+		t.Fatalf("dev equip piece 103 failed: %+v", eqPiece)
+	}
+	_ = conn1.Close()
+	cleanup1()
+
+	// 2. 重启 Gateway 实例：校验账号 UID、已购皮肤、装备状态与排行榜自动恢复，dev 登录保持 >= 999,999 积分。
+	_, wsURL2, cleanup2 := startInstance()
+	defer cleanup2()
+	conn2, _, err := websocket.DefaultDialer.Dial(wsURL2, nil)
+	if err != nil {
+		t.Fatalf("dial instance 2: %v", err)
+	}
+	defer conn2.Close()
+
+	loginEnv2 := wsSendAndRead(t, conn2, CmdLoginReq, 1, LoginReq{Nickname: "DEV"})
+	if loginEnv2.Code != ErrOK {
+		t.Fatalf("dev relogin after restart failed: %+v", loginEnv2)
+	}
+	var login2 LoginResp
+	_ = json.Unmarshal(loginEnv2.Payload, &login2)
+	if login2.UID != login1.UID {
+		t.Fatalf("dev UID after restart = %d, want %d", login2.UID, login1.UID)
+	}
+	if login2.Points != shop.DevAccountMinPoints {
+		t.Fatalf("dev points after restart = %d, want %d", login2.Points, shop.DevAccountMinPoints)
+	}
+	if login2.Skins.BoardSkinID != 3 || login2.Skins.PieceSkinID != 103 {
+		t.Fatalf("dev skins after restart = %+v, want board=3 piece=103", login2.Skins)
+	}
+
+	lbEnv := wsSendAndRead(t, conn2, CmdLeaderboardReq, 2, LeaderboardReq{TopN: 10})
+	var lb LeaderboardResp
+	_ = json.Unmarshal(lbEnv.Payload, &lb)
+	if len(lb.Entries) == 0 || lb.Entries[0].UID != login1.UID {
+		t.Fatalf("rebuilt leaderboard after restart = %+v, want DEV UID=%d", lb.Entries, login1.UID)
 	}
 }

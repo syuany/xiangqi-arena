@@ -1,8 +1,12 @@
 package lobby
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -185,43 +189,189 @@ func (m *TokenManager) Verify(token string) (Claims, error) {
 
 // User 表示大厅中存储的玩家基础档案与战绩。
 type User struct {
-	UID      int64
-	Nickname string
-	ELO      int32
-	Wins     int32
-	Losses   int32
-	Draws    int32
+	UID      int64  `json:"uid"`
+	Nickname string `json:"nickname"`
+	ELO      int32  `json:"elo"`
+	Wins     int32  `json:"wins"`
+	Losses   int32  `json:"losses"`
+	Draws    int32  `json:"draws"`
 }
 
 // Settlement 记录单场对局的幂等 ELO 结算结果。
 type Settlement struct {
-	MatchID    string
-	RedUID     int64
-	BlackUID   int64
-	RedELO     int32
-	BlackELO   int32
-	RedDelta   int32
-	BlackDelta int32
-	WinnerSide int32 // 0=和棋, 1=红胜, 2=黑胜
+	MatchID    string `json:"match_id"`
+	RedUID     int64  `json:"red_uid"`
+	BlackUID   int64  `json:"black_uid"`
+	RedELO     int32  `json:"red_elo"`
+	BlackELO   int32  `json:"black_elo"`
+	RedDelta   int32  `json:"red_delta"`
+	BlackDelta int32  `json:"black_delta"`
+	WinnerSide int32  `json:"winner_side"` // 0=和棋, 1=红胜, 2=黑胜
+}
+
+// UserStoreOption 用于配置 UserStore 的可选持久化行为。
+type UserStoreOption func(*UserStore)
+
+// WithStateFile 启用基于原子临时文件 + Rename 的用户档案 JSON 持久化。
+func WithStateFile(path string) UserStoreOption {
+	return func(s *UserStore) {
+		s.stateFile = strings.TrimSpace(path)
+	}
+}
+
+type persistedUserStore struct {
+	NextUID int64                 `json:"next_uid"`
+	Users   []User                `json:"users"`
+	Settled map[string]Settlement `json:"settled"`
 }
 
 // UserStore 提供线程安全的玩家登录/注册、按 UID 查询与按 match_id 幂等结算能力。
 type UserStore struct {
 	mu         sync.RWMutex
+	stateFile  string
+	loadErr    error
 	nextUID    int64
 	byUID      map[int64]*User
 	byNickname map[string]int64
 	settled    map[string]Settlement
 }
 
-// NewUserStore 创建一个内存用户存储实例。
-func NewUserStore() *UserStore {
-	return &UserStore{
+// NewUserStore 创建一个用户存储实例；配置 WithStateFile 时启动自动加载历史档案。
+func NewUserStore(opts ...UserStoreOption) *UserStore {
+	s := &UserStore{
 		nextUID:    initialUserUID,
 		byUID:      make(map[int64]*User),
 		byNickname: make(map[string]int64),
 		settled:    make(map[string]Settlement),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if s.stateFile != "" {
+		s.loadErr = s.loadFromDisk()
+	}
+	return s
+}
+
+// LoadErr 返回启动时加载持久化文件的错误（若文件不存在则为 nil）。
+func (s *UserStore) LoadErr() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.loadErr
+}
+
+// AllUsers 返回当前所有已注册玩家的副本列表（用于启动时重建排行榜）。
+func (s *UserStore) AllUsers() []User {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]User, 0, len(s.byUID))
+	for _, u := range s.byUID {
+		out = append(out, *u)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UID < out[j].UID })
+	return out
+}
+
+func (s *UserStore) loadFromDisk() error {
+	raw, err := os.ReadFile(s.stateFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read user state file %q: %w", s.stateFile, err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var st persistedUserStore
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return fmt.Errorf("parse user state file %q: %w", s.stateFile, err)
+	}
+	if st.NextUID > s.nextUID {
+		s.nextUID = st.NextUID
+	}
+	for _, u := range st.Users {
+		if u.UID <= 0 {
+			continue
+		}
+		cp := u
+		if cp.ELO <= 0 {
+			cp.ELO = match.DefaultELO
+		}
+		s.byUID[cp.UID] = &cp
+		if cp.Nickname != "" {
+			if _, taken := s.byNickname[cp.Nickname]; !taken {
+				s.byNickname[cp.Nickname] = cp.UID
+			}
+		}
+		if cp.UID >= s.nextUID {
+			s.nextUID = cp.UID + 1
+		}
+	}
+	for matchID, settlement := range st.Settled {
+		if matchID != "" {
+			s.settled[matchID] = settlement
+		}
+	}
+	return nil
+}
+
+func (s *UserStore) persistLocked() error {
+	if s.stateFile == "" {
+		return nil
+	}
+	users := make([]User, 0, len(s.byUID))
+	for _, u := range s.byUID {
+		users = append(users, *u)
+	}
+	sort.Slice(users, func(i, j int) bool { return users[i].UID < users[j].UID })
+
+	settled := make(map[string]Settlement, len(s.settled))
+	for k, v := range s.settled {
+		settled[k] = v
+	}
+
+	raw, err := json.MarshalIndent(persistedUserStore{
+		NextUID: s.nextUID,
+		Users:   users,
+		Settled: settled,
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal user state: %w", err)
+	}
+	dir := filepath.Dir(s.stateFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create user state dir %q: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".users-state-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp user state file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp user state file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp user state file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp user state file: %w", err)
+	}
+	if err := os.Rename(tmpName, s.stateFile); err != nil {
+		return fmt.Errorf("rename temp user state file to %q: %w", s.stateFile, err)
+	}
+	cleanup = false
+	return nil
 }
 
 // LoginOrRegister 按昵称登录已有账号，或自动注册新玩家账号。
@@ -247,6 +397,7 @@ func (s *UserStore) LoginOrRegister(nickname string) (User, error) {
 	}
 	s.byUID[uid] = u
 	s.byNickname[trimmed] = uid
+	_ = s.persistLocked()
 	return *u, nil
 }
 
@@ -270,6 +421,7 @@ func (s *UserStore) EnsureUser(uid int64, nickname string) User {
 	if existing, ok := s.byUID[uid]; ok {
 		if existing.Nickname == "" && trimmed != "" {
 			existing.Nickname = trimmed
+			_ = s.persistLocked()
 		}
 		return *existing
 	}
@@ -289,6 +441,7 @@ func (s *UserStore) EnsureUser(uid int64, nickname string) User {
 	if uid >= s.nextUID {
 		s.nextUID = uid + 1
 	}
+	_ = s.persistLocked()
 	return *u
 }
 
@@ -377,5 +530,6 @@ func (s *UserStore) SettleMatch(
 		WinnerSide: winnerSide,
 	}
 	s.settled[matchID] = result
+	_ = s.persistLocked()
 	return result, true, nil
 }
