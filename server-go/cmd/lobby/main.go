@@ -12,16 +12,15 @@ import (
 
 func main() {
 	cfg := config.LoadFromEnv()
+	tokens := lobby.NewTokenManager(cfg.JWTSecret, lobby.DefaultTokenTTL)
+	users := lobby.NewUserStore()
 	chatSvc := lobby.NewChatService()
-	_ = chatSvc
+	leaderboard := lobby.NewMemoryLeaderboard()
+	_, _, _, _ = tokens, users, chatSvc, leaderboard
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// TODO:
-	// 1. 提供登录/注册 JWT 接口与 ELO 排行榜（Redis ZSET）
-	// 2. 启动 Redis Pub/Sub 聊天订阅转发
-	// 3. 启动 Redis Stream (stream:ai_review) 异步大模型复盘 Worker
 	log.Printf("[lobby] started (addr=%s, redis=%s)", cfg.LobbyAddr, cfg.RedisAddr)
 
 	<-ctx.Done()

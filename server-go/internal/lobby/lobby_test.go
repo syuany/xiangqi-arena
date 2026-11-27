@@ -1,0 +1,290 @@
+package lobby
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestTokenManagerSignVerifyTamperAndExpiry(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	tm := NewTokenManager("unit-test-secret", 1*time.Hour, WithTokenNowFunc(func() time.Time { return now }))
+
+	token, err := tm.Sign(10001, "红帅棋友")
+	if err != nil {
+		t.Fatalf("Sign unexpected error: %v", err)
+	}
+
+	claims, err := tm.Verify(token)
+	if err != nil {
+		t.Fatalf("Verify valid token unexpected error: %v", err)
+	}
+	if claims.UID != 10001 || claims.Nickname != "红帅棋友" {
+		t.Errorf("Verify claims = %+v, want UID=10001 Nickname=红帅棋友", claims)
+	}
+
+	// 篡改载荷部分必须拒绝。
+	parts := strings.Split(token, ".")
+	tamperedPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"uid":99999,"nickname":"hacker","iat":0,"exp":9999999999}`))
+	tampered := parts[0] + "." + tamperedPayload + "." + parts[2]
+	if _, err := tm.Verify(tampered); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify(tampered) = %v, want %v", err, ErrInvalidToken)
+	}
+
+	// alg=none 头部必须拒绝。
+	noneHeader := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	if _, err := tm.Verify(noneHeader + "." + parts[1] + "."); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify(alg=none) = %v, want %v", err, ErrInvalidToken)
+	}
+
+	// 不同密钥必须拒绝。
+	other := NewTokenManager("wrong-secret", 1*time.Hour, WithTokenNowFunc(func() time.Time { return now }))
+	if _, err := other.Verify(token); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify(wrong secret) = %v, want %v", err, ErrInvalidToken)
+	}
+
+	// 过期后必须返回 ErrTokenExpired。
+	now = now.Add(2 * time.Hour)
+	if _, err := tm.Verify(token); !errors.Is(err, ErrTokenExpired) {
+		t.Errorf("Verify(expired) = %v, want %v", err, ErrTokenExpired)
+	}
+
+	// exp <= 0 的畸形令牌必须拒绝（返回 ErrInvalidToken）。
+	zeroExpPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"uid":10001,"nickname":"x","iat":100,"exp":0}`))
+	signingInput := parts[0] + "." + zeroExpPayload
+	zeroExpToken := signingInput + "." + base64.RawURLEncoding.EncodeToString(tm.computeMAC(signingInput))
+	if _, err := tm.Verify(zeroExpToken); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify(exp=0) = %v, want %v", err, ErrInvalidToken)
+	}
+}
+
+func TestUserStoreLoginAndIdempotentSettlement(t *testing.T) {
+	store := NewUserStore()
+
+	if _, err := store.LoginOrRegister("   "); !errors.Is(err, ErrInvalidNickname) {
+		t.Errorf("LoginOrRegister(blank) = %v, want %v", err, ErrInvalidNickname)
+	}
+
+	red, err := store.LoginOrRegister("楚河红帅")
+	if err != nil {
+		t.Fatalf("LoginOrRegister red unexpected error: %v", err)
+	}
+	redAgain, err := store.LoginOrRegister("楚河红帅")
+	if err != nil {
+		t.Fatalf("LoginOrRegister red again unexpected error: %v", err)
+	}
+	if redAgain.UID != red.UID {
+		t.Errorf("repeat login UID = %d, want %d", redAgain.UID, red.UID)
+	}
+
+	black, err := store.LoginOrRegister("汉界黑将")
+	if err != nil {
+		t.Fatalf("LoginOrRegister black unexpected error: %v", err)
+	}
+
+	// 红黑同 UID 对局必须拒绝结算。
+	if _, _, err := store.SettleMatch("match-self", red.UID, red.UID, red.ELO, red.ELO, 1); !errors.Is(err, ErrSamePlayerMatch) {
+		t.Errorf("SettleMatch(same UID) = %v, want %v", err, ErrSamePlayerMatch)
+	}
+
+	// 首次结算：红胜。
+	s1, applied1, err := store.SettleMatch("match-001", red.UID, black.UID, red.ELO, black.ELO, 1)
+	if err != nil {
+		t.Fatalf("SettleMatch first unexpected error: %v", err)
+	}
+	if !applied1 {
+		t.Fatalf("SettleMatch first applied = false, want true")
+	}
+	if s1.RedDelta != 16 || s1.BlackDelta != -16 {
+		t.Errorf("SettleMatch deltas = (%d, %d), want (16, -16)", s1.RedDelta, s1.BlackDelta)
+	}
+
+	// 重复以相同 match_id 结算必须幂等不重复加减分。
+	s2, applied2, err := store.SettleMatch("match-001", red.UID, black.UID, red.ELO, black.ELO, 1)
+	if err != nil {
+		t.Fatalf("SettleMatch duplicate unexpected error: %v", err)
+	}
+	if applied2 {
+		t.Errorf("SettleMatch duplicate applied = true, want false")
+	}
+	if s2 != s1 {
+		t.Errorf("SettleMatch duplicate result = %+v, want %+v", s2, s1)
+	}
+
+	gotRed, ok := store.GetByUID(red.UID)
+	if !ok || gotRed.ELO != 1216 || gotRed.Wins != 1 || gotRed.Losses != 0 {
+		t.Errorf("red after duplicate settle = %+v (ok=%v), want ELO=1216 Wins=1 Losses=0", gotRed, ok)
+	}
+	gotBlack, ok := store.GetByUID(black.UID)
+	if !ok || gotBlack.ELO != 1184 || gotBlack.Wins != 0 || gotBlack.Losses != 1 {
+		t.Errorf("black after duplicate settle = %+v (ok=%v), want ELO=1184 Wins=0 Losses=1", gotBlack, ok)
+	}
+}
+
+func TestChatServiceRateLimitSanitizeAndChannelIsolation(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	svc := NewChatService(
+		WithChatNowFunc(func() time.Time { return now }),
+		WithChatRateLimit(2, 10*time.Second),
+	)
+
+	ctx := context.Background()
+	var mu sync.Mutex
+	var worldMsgs []ChatMessage
+	var roomAMsgs []ChatMessage
+	var roomBMsgs []ChatMessage
+
+	cancelWorld, err := svc.SubscribeWorld(ctx, func(m ChatMessage) {
+		mu.Lock()
+		worldMsgs = append(worldMsgs, m)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("SubscribeWorld unexpected error: %v", err)
+	}
+	defer cancelWorld()
+
+	cancelRoomA, err := svc.SubscribeRoom(ctx, "room-A", func(m ChatMessage) {
+		mu.Lock()
+		roomAMsgs = append(roomAMsgs, m)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("SubscribeRoom(A) unexpected error: %v", err)
+	}
+	defer cancelRoomA()
+
+	cancelRoomB, err := svc.SubscribeRoom(ctx, "room-B", func(m ChatMessage) {
+		mu.Lock()
+		roomBMsgs = append(roomBMsgs, m)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("SubscribeRoom(B) unexpected error: %v", err)
+	}
+	defer cancelRoomB()
+
+	// 敏感词脱敏（含大小写折叠后 UTF-8 字节长度变化的 Unicode 字符，如 'İ' 与 'K'）。
+	if got := svc.Sanitize("İ外挂与K作弊"); got != "İ**与K**" {
+		t.Errorf("Sanitize(unicode fold) = %q, want %q", got, "İ**与K**")
+	}
+
+	// 敏感词脱敏 + 世界频道广播。
+	pub1, err := svc.Publish(ctx, ChatMessage{
+		Channel:        ChatChannelWorld,
+		SenderUID:      101,
+		SenderNickname: "棋友1",
+		Content:        "这把绝对没有外挂和作弊行为",
+	})
+	if err != nil {
+		t.Fatalf("Publish world unexpected error: %v", err)
+	}
+	wantSanitized := "这把绝对没有**和**行为"
+	if pub1.Content != wantSanitized {
+		t.Errorf("Sanitized content = %q, want %q", pub1.Content, wantSanitized)
+	}
+
+	// 房间频道广播与隔离。
+	if _, err := svc.Publish(ctx, ChatMessage{
+		Channel:        ChatChannelRoom,
+		RoomID:         "room-A",
+		SenderUID:      101,
+		SenderNickname: "棋友1",
+		Content:        "承让了",
+	}); err != nil {
+		t.Fatalf("Publish room-A unexpected error: %v", err)
+	}
+
+	// 第 3 条在 10 秒窗口内触发限流（窗口上限 2 条）。
+	if _, err := svc.Publish(ctx, ChatMessage{
+		Channel:        ChatChannelWorld,
+		SenderUID:      101,
+		SenderNickname: "棋友1",
+		Content:        "刷屏测试",
+	}); !errors.Is(err, ErrChatRateLimited) {
+		t.Errorf("3rd Publish in window = %v, want %v", err, ErrChatRateLimited)
+	}
+
+	// 超过限流窗口后恢复允许发言。
+	now = now.Add(11 * time.Second)
+	if _, err := svc.Publish(ctx, ChatMessage{
+		Channel:        ChatChannelRoom,
+		RoomID:         "room-B",
+		SenderUID:      101,
+		SenderNickname: "棋友1",
+		Content:        "房间B你好",
+	}); err != nil {
+		t.Fatalf("Publish after rate window unexpected error: %v", err)
+	}
+
+	// 超长消息（201 字符）拒绝。
+	tooLong := strings.Repeat("棋", MaxChatContentRunes+1)
+	if _, err := svc.Publish(ctx, ChatMessage{
+		Channel:        ChatChannelWorld,
+		SenderUID:      102,
+		SenderNickname: "棋友2",
+		Content:        tooLong,
+	}); !errors.Is(err, ErrChatMessageTooLong) {
+		t.Errorf("Publish(201 runes) = %v, want %v", err, ErrChatMessageTooLong)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(worldMsgs) != 1 || worldMsgs[0].Content != wantSanitized {
+		t.Errorf("worldMsgs = %+v, want 1 sanitized message", worldMsgs)
+	}
+	if len(roomAMsgs) != 1 || roomAMsgs[0].Content != "承让了" {
+		t.Errorf("roomAMsgs = %+v, want 1 message for room-A", roomAMsgs)
+	}
+	if len(roomBMsgs) != 1 || roomBMsgs[0].Content != "房间B你好" {
+		t.Errorf("roomBMsgs = %+v, want 1 message for room-B", roomBMsgs)
+	}
+}
+
+func TestMemoryLeaderboardRankingAndSelfRank(t *testing.T) {
+	ctx := context.Background()
+	lb := NewMemoryLeaderboard()
+
+	entries := []LeaderboardEntry{
+		{UID: 1001, Nickname: "甲", ELO: 1250, Wins: 5, Losses: 2},
+		{UID: 1002, Nickname: "乙", ELO: 1400, Wins: 10, Losses: 1},
+		{UID: 1003, Nickname: "丙", ELO: 1250, Wins: 8, Losses: 4},
+		{UID: 1004, Nickname: "丁", ELO: 1100, Wins: 1, Losses: 3},
+	}
+	for _, e := range entries {
+		if err := lb.Upsert(ctx, e); err != nil {
+			t.Fatalf("Upsert(%d) unexpected error: %v", e.UID, err)
+		}
+	}
+
+	top3, err := lb.TopN(ctx, 3)
+	if err != nil {
+		t.Fatalf("TopN(3) unexpected error: %v", err)
+	}
+	wantUIDs := []int64{1002, 1003, 1001}
+	if len(top3) != len(wantUIDs) {
+		t.Fatalf("len(TopN(3)) = %d, want %d", len(top3), len(wantUIDs))
+	}
+	for i, wantUID := range wantUIDs {
+		if top3[i].UID != wantUID || top3[i].Rank != int32(i+1) {
+			t.Errorf("top3[%d] = (UID=%d, Rank=%d), want (UID=%d, Rank=%d)",
+				i, top3[i].UID, top3[i].Rank, wantUID, i+1)
+		}
+		if top3[i].RankTitle == "" {
+			t.Errorf("top3[%d].RankTitle is empty, want non-empty rank title", i)
+		}
+	}
+
+	rank, found, err := lb.RankOf(ctx, 1004)
+	if err != nil || !found || rank != 4 {
+		t.Errorf("RankOf(1004) = (%d, %v, %v), want (4, true, nil)", rank, found, err)
+	}
+	_, found, err = lb.RankOf(ctx, 9999)
+	if err != nil || found {
+		t.Errorf("RankOf(9999) = (_, %v, %v), want (_, false, nil)", found, err)
+	}
+}

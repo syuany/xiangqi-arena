@@ -5,6 +5,7 @@ import (
 	"log"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"xiangqi-arena/internal/config"
 	"xiangqi-arena/internal/match"
@@ -13,18 +14,19 @@ import (
 
 func main() {
 	cfg := config.LoadFromEnv()
-	pool := match.NewPool()
+	fallback := time.Duration(cfg.BotFallbackMs) * time.Millisecond
+	pool := match.NewPool(match.WithBotFallbackAfter(fallback))
 	battleClient := rpc.NewBattleClient(cfg.BattleGRPC)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("[match] started (addr=%s, battle gRPC=%s)", cfg.MatchAddr, battleClient.Target())
+	log.Printf("[match] started (addr=%s, battle gRPC=%s, bot_fallback=%v)",
+		cfg.MatchAddr, battleClient.Target(), fallback)
 
 	go pool.RunLoop(ctx, func(res match.Result) {
-		log.Printf("[match] matched room=%s red=%d black=%d (bot=%v)",
-			res.RoomID, res.RedUID, res.BlackUID, res.BlackIsBot)
-		// TODO: 调用 C++ BattleService.CreateRoom 并通过 Redis/gRPC 通知 Gateway 下发 MatchFoundNotify
+		log.Printf("[match] matched room=%s match=%s red=%d(%s) black=%d(%s, bot=%v)",
+			res.RoomID, res.MatchID, res.RedUID, res.RedNickname, res.BlackUID, res.BlackNickname, res.BlackIsBot)
 	})
 
 	<-ctx.Done()

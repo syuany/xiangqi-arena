@@ -132,4 +132,15 @@ if(BUILD_TESTING)
   target_link_libraries(room_manager_test PRIVATE xiangqi_battle xiangqi_engine)
   xiangqi_apply_warnings(room_manager_test)
   add_test(NAME room_manager_test COMMAND room_manager_test)
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(timing_wheel_test tests/timing_wheel_test.cc)
+    target_link_libraries(timing_wheel_test PRIVATE
+      xiangqi_linux_runtime
+      xiangqi_battle
+      xiangqi_engine
+    )
+    xiangqi_apply_warnings(timing_wheel_test)
+    add_test(NAME timing_wheel_test COMMAND timing_wheel_test)
+  endif()
 endif()
