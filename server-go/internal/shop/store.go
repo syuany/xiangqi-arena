@@ -1,0 +1,785 @@
+package shop
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+)
+
+// SkinCategory identifies the cosmetic slot a skin belongs to.
+type SkinCategory int32
+
+const (
+	// CategoryUnspecified matches all skin categories in list queries.
+	CategoryUnspecified SkinCategory = 0
+	// CategoryBoard identifies board visual themes.
+	CategoryBoard SkinCategory = 1
+	// CategoryPiece identifies chess piece visual themes.
+	CategoryPiece SkinCategory = 2
+	// CategoryAvatarFrame identifies avatar frame cosmetics.
+	CategoryAvatarFrame SkinCategory = 3
+)
+
+const (
+	// DefaultInitialPoints is the starting balance granted to new users.
+	DefaultInitialPoints int64 = 1000
+	// DefaultBoardSkinID is the default owned and equipped board theme.
+	DefaultBoardSkinID int64 = 1
+	// DefaultPieceSkinID is the default owned and equipped piece theme.
+	DefaultPieceSkinID int64 = 101
+
+	// RewardWinPoints is the match settlement points reward for a win.
+	RewardWinPoints int64 = 100
+	// RewardDrawPoints is the match settlement points reward for a draw.
+	RewardDrawPoints int64 = 40
+	// RewardLossPoints is the match settlement points reward for a loss.
+	RewardLossPoints int64 = 20
+)
+
+var (
+	// ErrInvalidParam indicates missing or malformed request fields.
+	ErrInvalidParam = errors.New("invalid shop parameter")
+	// ErrSkinNotFound indicates the requested skin does not exist or is inactive.
+	ErrSkinNotFound = errors.New("skin not found")
+	// ErrSkinAlreadyOwned indicates the user already owns the requested skin.
+	ErrSkinAlreadyOwned = errors.New("skin already owned")
+	// ErrSkinNotOwned indicates the user tried to equip an unowned skin.
+	ErrSkinNotOwned = errors.New("skin not owned")
+	// ErrInsufficientPoints indicates the user lacks enough points for purchase.
+	ErrInsufficientPoints = errors.New("insufficient points")
+	// ErrDuplicateOrder indicates a client_order_no was reused for a different purchase.
+	ErrDuplicateOrder = errors.New("duplicate order number")
+)
+
+// SkinItem describes a shop catalog skin along with the viewer's ownership state.
+type SkinItem struct {
+	SkinID      int64        `json:"skin_id"`
+	Name        string       `json:"name"`
+	Category    SkinCategory `json:"category"`
+	PricePoints int64        `json:"price_points"`
+	AssetKey    string       `json:"asset_key"`
+	Owned       bool         `json:"owned"`
+	Equipped    bool         `json:"equipped"`
+}
+
+// Loadout represents a player's currently equipped cosmetic skin IDs.
+type Loadout struct {
+	BoardSkinID   int64 `json:"board_skin_id"`
+	PieceSkinID   int64 `json:"piece_skin_id"`
+	AvatarFrameID int64 `json:"avatar_frame_id,omitempty"`
+}
+
+// DefaultLoadout returns the starter skin loadout assigned to every player.
+func DefaultLoadout() Loadout {
+	return Loadout{
+		BoardSkinID: DefaultBoardSkinID,
+		PieceSkinID: DefaultPieceSkinID,
+	}
+}
+
+// Order records a completed or idempotently replayed skin purchase.
+type Order struct {
+	OrderNo         string `json:"order_no"`
+	UID             int64  `json:"uid"`
+	SkinID          int64  `json:"skin_id"`
+	CostPoints      int64  `json:"cost_points"`
+	RemainingPoints int64  `json:"remaining_points"`
+	IdempotentHit   bool   `json:"idempotent_hit,omitempty"`
+}
+
+// MatchReward summarizes the idempotent post-match points settlement.
+type MatchReward struct {
+	MatchID          string
+	RedUID           int64
+	BlackUID         int64
+	RedReward        int64
+	BlackReward      int64
+	RedTotalPoints   int64
+	BlackTotalPoints int64
+	Applied          bool
+}
+
+// Repository abstracts atomic wallet, catalog, inventory, and order persistence.
+type Repository interface {
+	ListSkins(ctx context.Context, uid int64, category SkinCategory) (int64, []SkinItem, error)
+	BuySkinTx(ctx context.Context, req BuyRequest) (Order, error)
+	EquipSkinTx(ctx context.Context, uid, skinID int64) (SkinCategory, Loadout, error)
+	GetLoadout(ctx context.Context, uid int64) (Loadout, error)
+	GetPoints(ctx context.Context, uid int64) (int64, error)
+	RewardMatchTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error)
+}
+
+type skinCatalogEntry struct {
+	SkinID      int64
+	Name        string
+	Category    SkinCategory
+	PricePoints int64
+	AssetKey    string
+	Active      bool
+}
+
+// defaultCatalogSkins mirrors deploy/sql/001_init.sql seed data.
+func defaultCatalogSkins() []skinCatalogEntry {
+	return []skinCatalogEntry{
+		{SkinID: 1, Name: "经典红木棋盘", Category: CategoryBoard, PricePoints: 0, AssetKey: "board_classic_wood", Active: true},
+		{SkinID: 2, Name: "青花瓷韵棋盘", Category: CategoryBoard, PricePoints: 500, AssetKey: "board_blue_porcelain", Active: true},
+		{SkinID: 3, Name: "墨玉鎏金棋盘", Category: CategoryBoard, PricePoints: 1200, AssetKey: "board_jade_gold", Active: true},
+		{SkinID: 101, Name: "传统檀木棋子", Category: CategoryPiece, PricePoints: 0, AssetKey: "piece_classic_wood", Active: true},
+		{SkinID: 102, Name: "翡翠玉石棋子", Category: CategoryPiece, PricePoints: 800, AssetKey: "piece_emerald_jade", Active: true},
+		{SkinID: 103, Name: "玄铁战甲棋子", Category: CategoryPiece, PricePoints: 1500, AssetKey: "piece_obsidian_iron", Active: true},
+	}
+}
+
+type memoryUserAccount struct {
+	points   int64
+	owned    map[int64]bool
+	equipped map[SkinCategory]int64
+}
+
+// MemoryRepository is a zero-dependency thread-safe in-memory Repository
+// preloaded with the 6 skins from deploy/sql/001_init.sql.
+type MemoryRepository struct {
+	mu             sync.Mutex
+	catalog        map[int64]skinCatalogEntry
+	catalogOrder   []int64
+	accounts       map[int64]*memoryUserAccount
+	orders         map[string]Order
+	settledMatches map[string]MatchReward
+}
+
+// NewMemoryRepository creates a MemoryRepository seeded with default skins.
+func NewMemoryRepository() *MemoryRepository {
+	seeds := defaultCatalogSkins()
+	catalog := make(map[int64]skinCatalogEntry, len(seeds))
+	order := make([]int64, 0, len(seeds))
+	for _, s := range seeds {
+		catalog[s.SkinID] = s
+		order = append(order, s.SkinID)
+	}
+	return &MemoryRepository{
+		catalog:        catalog,
+		catalogOrder:   order,
+		accounts:       make(map[int64]*memoryUserAccount),
+		orders:         make(map[string]Order),
+		settledMatches: make(map[string]MatchReward),
+	}
+}
+
+func (r *MemoryRepository) ensureAccountLocked(uid int64) *memoryUserAccount {
+	acc, ok := r.accounts[uid]
+	if !ok {
+		acc = &memoryUserAccount{
+			points: DefaultInitialPoints,
+			owned: map[int64]bool{
+				DefaultBoardSkinID: true,
+				DefaultPieceSkinID: true,
+			},
+			equipped: map[SkinCategory]int64{
+				CategoryBoard: DefaultBoardSkinID,
+				CategoryPiece: DefaultPieceSkinID,
+			},
+		}
+		r.accounts[uid] = acc
+	}
+	return acc
+}
+
+func (r *MemoryRepository) loadoutLocked(acc *memoryUserAccount) Loadout {
+	boardID := acc.equipped[CategoryBoard]
+	if boardID == 0 {
+		boardID = DefaultBoardSkinID
+	}
+	pieceID := acc.equipped[CategoryPiece]
+	if pieceID == 0 {
+		pieceID = DefaultPieceSkinID
+	}
+	return Loadout{
+		BoardSkinID:   boardID,
+		PieceSkinID:   pieceID,
+		AvatarFrameID: acc.equipped[CategoryAvatarFrame],
+	}
+}
+
+// ListSkins returns the user's current points and matching catalog skins.
+func (r *MemoryRepository) ListSkins(_ context.Context, uid int64, category SkinCategory) (int64, []SkinItem, error) {
+	if uid <= 0 {
+		return 0, nil, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	acc := r.ensureAccountLocked(uid)
+	items := make([]SkinItem, 0, len(r.catalogOrder))
+	for _, id := range r.catalogOrder {
+		entry := r.catalog[id]
+		if !entry.Active {
+			continue
+		}
+		if category != CategoryUnspecified && entry.Category != category {
+			continue
+		}
+		items = append(items, SkinItem{
+			SkinID:      entry.SkinID,
+			Name:        entry.Name,
+			Category:    entry.Category,
+			PricePoints: entry.PricePoints,
+			AssetKey:    entry.AssetKey,
+			Owned:       acc.owned[entry.SkinID],
+			Equipped:    acc.equipped[entry.Category] == entry.SkinID,
+		})
+	}
+	return acc.points, items, nil
+}
+
+// BuySkinTx atomically validates idempotency, ownership, and balance before
+// deducting points and granting the skin.
+func (r *MemoryRepository) BuySkinTx(_ context.Context, req BuyRequest) (Order, error) {
+	if req.UID <= 0 || req.SkinID <= 0 || req.ClientOrderNo == "" {
+		return Order{}, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	acc := r.ensureAccountLocked(req.UID)
+	if existing, dup := r.orders[req.ClientOrderNo]; dup {
+		if existing.UID == req.UID && existing.SkinID == req.SkinID {
+			existing.RemainingPoints = acc.points
+			existing.IdempotentHit = true
+			return existing, nil
+		}
+		return Order{}, ErrDuplicateOrder
+	}
+
+	skin, ok := r.catalog[req.SkinID]
+	if !ok || !skin.Active {
+		return Order{}, ErrSkinNotFound
+	}
+	if acc.owned[req.SkinID] {
+		return Order{}, ErrSkinAlreadyOwned
+	}
+	if acc.points < skin.PricePoints {
+		return Order{}, ErrInsufficientPoints
+	}
+
+	acc.points -= skin.PricePoints
+	acc.owned[req.SkinID] = true
+
+	order := Order{
+		OrderNo:         req.ClientOrderNo,
+		UID:             req.UID,
+		SkinID:          req.SkinID,
+		CostPoints:      skin.PricePoints,
+		RemainingPoints: acc.points,
+	}
+	r.orders[req.ClientOrderNo] = order
+	return order, nil
+}
+
+// EquipSkinTx verifies ownership and switches the equipped skin for that
+// skin's category exclusively.
+func (r *MemoryRepository) EquipSkinTx(_ context.Context, uid, skinID int64) (SkinCategory, Loadout, error) {
+	if uid <= 0 || skinID <= 0 {
+		return CategoryUnspecified, Loadout{}, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	acc := r.ensureAccountLocked(uid)
+	skin, ok := r.catalog[skinID]
+	if !ok || !skin.Active {
+		return CategoryUnspecified, Loadout{}, ErrSkinNotFound
+	}
+	if !acc.owned[skinID] {
+		return CategoryUnspecified, Loadout{}, ErrSkinNotOwned
+	}
+	acc.equipped[skin.Category] = skinID
+	return skin.Category, r.loadoutLocked(acc), nil
+}
+
+// GetLoadout returns the user's equipped board and piece skin IDs.
+func (r *MemoryRepository) GetLoadout(_ context.Context, uid int64) (Loadout, error) {
+	if uid <= 0 {
+		return DefaultLoadout(), nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	acc := r.ensureAccountLocked(uid)
+	return r.loadoutLocked(acc), nil
+}
+
+// GetPoints returns the user's current wallet balance.
+func (r *MemoryRepository) GetPoints(_ context.Context, uid int64) (int64, error) {
+	if uid <= 0 {
+		return 0, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	acc := r.ensureAccountLocked(uid)
+	return acc.points, nil
+}
+
+// RewardMatchTx idempotently grants post-match points for matchID.
+func (r *MemoryRepository) RewardMatchTx(_ context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {
+	if matchID == "" {
+		return MatchReward{}, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if prev, exists := r.settledMatches[matchID]; exists {
+		prev.Applied = false
+		return prev, nil
+	}
+
+	redDelta, blackDelta := matchPointsDelta(winner)
+	res := MatchReward{
+		MatchID:  matchID,
+		RedUID:   redUID,
+		BlackUID: blackUID,
+		Applied:  true,
+	}
+	if redUID > 0 {
+		acc := r.ensureAccountLocked(redUID)
+		acc.points += redDelta
+		res.RedReward = redDelta
+		res.RedTotalPoints = acc.points
+	}
+	if blackUID > 0 && blackUID != redUID {
+		acc := r.ensureAccountLocked(blackUID)
+		acc.points += blackDelta
+		res.BlackReward = blackDelta
+		res.BlackTotalPoints = acc.points
+	}
+
+	r.settledMatches[matchID] = res
+	return res, nil
+}
+
+func matchPointsDelta(winner int32) (redDelta, blackDelta int64) {
+	switch winner {
+	case 1:
+		return RewardWinPoints, RewardLossPoints
+	case 2:
+		return RewardLossPoints, RewardWinPoints
+	default:
+		return RewardDrawPoints, RewardDrawPoints
+	}
+}
+
+// MySQLRepository implements production transactional shop persistence against
+// the MySQL 8.0 schema in deploy/sql/001_init.sql.
+type MySQLRepository struct {
+	db *sql.DB
+}
+
+// NewMySQLRepository creates a MySQLRepository backed by the given *sql.DB.
+func NewMySQLRepository(db *sql.DB) *MySQLRepository {
+	return &MySQLRepository{db: db}
+}
+
+func (r *MySQLRepository) ensureWalletTx(ctx context.Context, tx *sql.Tx, uid int64) error {
+	if _, err := tx.ExecContext(ctx,
+		`INSERT IGNORE INTO user_wallets (uid, points) VALUES (?, ?)`,
+		uid, DefaultInitialPoints,
+	); err != nil {
+		return fmt.Errorf("init user wallet: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT IGNORE INTO user_inventory (uid, skin_id, equipped) VALUES (?, ?, 1), (?, ?, 1)`,
+		uid, DefaultBoardSkinID, uid, DefaultPieceSkinID,
+	); err != nil {
+		return fmt.Errorf("init starter inventory: %w", err)
+	}
+	return nil
+}
+
+// ListSkins queries the user's wallet balance and catalog skins from MySQL.
+func (r *MySQLRepository) ListSkins(ctx context.Context, uid int64, category SkinCategory) (int64, []SkinItem, error) {
+	if r.db == nil || uid <= 0 {
+		return 0, nil, ErrInvalidParam
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := r.ensureWalletTx(ctx, tx, uid); err != nil {
+		return 0, nil, err
+	}
+
+	var points int64
+	if err := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, uid).Scan(&points); err != nil {
+		return 0, nil, err
+	}
+
+	query := `
+		SELECT s.skin_id, s.name, s.category, s.price_points, s.asset_key,
+		       COALESCE(ui.skin_id IS NOT NULL, 0) AS owned,
+		       COALESCE(ui.equipped, 0) AS equipped
+		FROM skins s
+		LEFT JOIN user_inventory ui ON ui.skin_id = s.skin_id AND ui.uid = ?
+		WHERE s.is_active = 1`
+	args := []any{uid}
+	if category != CategoryUnspecified {
+		query += ` AND s.category = ?`
+		args = append(args, int32(category))
+	}
+	query += ` ORDER BY s.skin_id ASC`
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+
+	var items []SkinItem
+	for rows.Next() {
+		var (
+			it       SkinItem
+			cat      int32
+			owned    int
+			equipped int
+		)
+		if scanErr := rows.Scan(&it.SkinID, &it.Name, &cat, &it.PricePoints, &it.AssetKey, &owned, &equipped); scanErr != nil {
+			return 0, nil, scanErr
+		}
+		it.Category = SkinCategory(cat)
+		it.Owned = owned != 0
+		it.Equipped = equipped != 0
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].SkinID < items[j].SkinID })
+	return points, items, nil
+}
+
+// BuySkinTx executes the idempotent purchase transaction using conditional
+// balance updates (WHERE uid = ? AND points >= ?) and unique shop_orders.order_no.
+func (r *MySQLRepository) BuySkinTx(ctx context.Context, req BuyRequest) (Order, error) {
+	if r.db == nil || req.UID <= 0 || req.SkinID <= 0 || req.ClientOrderNo == "" {
+		return Order{}, ErrInvalidParam
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Order{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := r.ensureWalletTx(ctx, tx, req.UID); err != nil {
+		return Order{}, err
+	}
+
+	var existing Order
+	err = tx.QueryRowContext(ctx,
+		`SELECT order_no, uid, skin_id, cost_points FROM shop_orders WHERE order_no = ?`,
+		req.ClientOrderNo,
+	).Scan(&existing.OrderNo, &existing.UID, &existing.SkinID, &existing.CostPoints)
+	if err == nil {
+		if existing.UID != req.UID || existing.SkinID != req.SkinID {
+			return Order{}, ErrDuplicateOrder
+		}
+		if scanErr := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, req.UID).Scan(&existing.RemainingPoints); scanErr != nil {
+			return Order{}, scanErr
+		}
+		existing.IdempotentHit = true
+		if commitErr := tx.Commit(); commitErr != nil {
+			return Order{}, commitErr
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Order{}, err
+	}
+
+	var price int64
+	var active int
+	err = tx.QueryRowContext(ctx, `SELECT price_points, is_active FROM skins WHERE skin_id = ?`, req.SkinID).Scan(&price, &active)
+	if errors.Is(err, sql.ErrNoRows) || active == 0 {
+		return Order{}, ErrSkinNotFound
+	}
+	if err != nil {
+		return Order{}, err
+	}
+
+	var ownedCount int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM user_inventory WHERE uid = ? AND skin_id = ?`,
+		req.UID, req.SkinID,
+	).Scan(&ownedCount); err != nil {
+		return Order{}, err
+	}
+	if ownedCount > 0 {
+		return Order{}, ErrSkinAlreadyOwned
+	}
+
+	// Optimistic conditional deduction guarantees balance never goes negative.
+	res, err := tx.ExecContext(ctx,
+		`UPDATE user_wallets SET points = points - ?, version = version + 1 WHERE uid = ? AND points >= ?`,
+		price, req.UID, price,
+	)
+	if err != nil {
+		return Order{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return Order{}, err
+	}
+	if affected == 0 {
+		return Order{}, ErrInsufficientPoints
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO shop_orders (order_no, uid, skin_id, cost_points, status) VALUES (?, ?, ?, ?, 1)`,
+		req.ClientOrderNo, req.UID, req.SkinID, price,
+	); err != nil {
+		return Order{}, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_inventory (uid, skin_id, equipped) VALUES (?, ?, 0)`,
+		req.UID, req.SkinID,
+	); err != nil {
+		return Order{}, err
+	}
+
+	var remaining int64
+	if err := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, req.UID).Scan(&remaining); err != nil {
+		return Order{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Order{}, err
+	}
+	return Order{
+		OrderNo:         req.ClientOrderNo,
+		UID:             req.UID,
+		SkinID:          req.SkinID,
+		CostPoints:      price,
+		RemainingPoints: remaining,
+	}, nil
+}
+
+// EquipSkinTx verifies ownership and equips skinID exclusively within its category.
+func (r *MySQLRepository) EquipSkinTx(ctx context.Context, uid, skinID int64) (SkinCategory, Loadout, error) {
+	if r.db == nil || uid <= 0 || skinID <= 0 {
+		return CategoryUnspecified, Loadout{}, ErrInvalidParam
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := r.ensureWalletTx(ctx, tx, uid); err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+
+	var cat int32
+	var active int
+	err = tx.QueryRowContext(ctx, `SELECT category, is_active FROM skins WHERE skin_id = ?`, skinID).Scan(&cat, &active)
+	if errors.Is(err, sql.ErrNoRows) || active == 0 {
+		return CategoryUnspecified, Loadout{}, ErrSkinNotFound
+	}
+	if err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+
+	var owned int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM user_inventory WHERE uid = ? AND skin_id = ?`,
+		uid, skinID,
+	).Scan(&owned); err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+	if owned == 0 {
+		return CategoryUnspecified, Loadout{}, ErrSkinNotOwned
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE user_inventory ui
+		INNER JOIN skins s ON ui.skin_id = s.skin_id
+		SET ui.equipped = CASE WHEN ui.skin_id = ? THEN 1 ELSE 0 END
+		WHERE ui.uid = ? AND s.category = ?`,
+		skinID, uid, cat,
+	); err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+
+	loadout, err := r.queryLoadoutTx(ctx, tx, uid)
+	if err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+	return SkinCategory(cat), loadout, nil
+}
+
+// GetLoadout queries the user's equipped board and piece skin IDs from MySQL.
+func (r *MySQLRepository) GetLoadout(ctx context.Context, uid int64) (Loadout, error) {
+	if r.db == nil || uid <= 0 {
+		return DefaultLoadout(), nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return DefaultLoadout(), err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := r.ensureWalletTx(ctx, tx, uid); err != nil {
+		return DefaultLoadout(), err
+	}
+	loadout, err := r.queryLoadoutTx(ctx, tx, uid)
+	if err != nil {
+		return DefaultLoadout(), err
+	}
+	if err := tx.Commit(); err != nil {
+		return DefaultLoadout(), err
+	}
+	return loadout, nil
+}
+
+func (r *MySQLRepository) queryLoadoutTx(ctx context.Context, tx *sql.Tx, uid int64) (Loadout, error) {
+	loadout := DefaultLoadout()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT s.category, ui.skin_id
+		FROM user_inventory ui
+		INNER JOIN skins s ON ui.skin_id = s.skin_id
+		WHERE ui.uid = ? AND ui.equipped = 1`, uid)
+	if err != nil {
+		return loadout, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cat int32
+		var skinID int64
+		if scanErr := rows.Scan(&cat, &skinID); scanErr != nil {
+			return loadout, scanErr
+		}
+		switch SkinCategory(cat) {
+		case CategoryBoard:
+			loadout.BoardSkinID = skinID
+		case CategoryPiece:
+			loadout.PieceSkinID = skinID
+		case CategoryAvatarFrame:
+			loadout.AvatarFrameID = skinID
+		}
+	}
+	return loadout, rows.Err()
+}
+
+// GetPoints queries the user's current points balance from MySQL.
+func (r *MySQLRepository) GetPoints(ctx context.Context, uid int64) (int64, error) {
+	if r.db == nil || uid <= 0 {
+		return 0, ErrInvalidParam
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := r.ensureWalletTx(ctx, tx, uid); err != nil {
+		return 0, err
+	}
+	var points int64
+	if err := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, uid).Scan(&points); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return points, nil
+}
+
+// RewardMatchTx idempotently settles match points using a unique sentinel order
+// row keyed by matchID inside a single MySQL transaction.
+func (r *MySQLRepository) RewardMatchTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {
+	if r.db == nil || matchID == "" {
+		return MatchReward{}, ErrInvalidParam
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MatchReward{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	markerOrder := "match_reward:" + matchID
+	res, err := tx.ExecContext(ctx,
+		`INSERT IGNORE INTO shop_orders (order_no, uid, skin_id, cost_points, status) VALUES (?, ?, 0, 0, 1)`,
+		markerOrder, maxInt64(redUID, 0),
+	)
+	if err != nil {
+		return MatchReward{}, err
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return MatchReward{}, err
+	}
+	if inserted == 0 {
+		return MatchReward{
+			MatchID:  matchID,
+			RedUID:   redUID,
+			BlackUID: blackUID,
+			Applied:  false,
+		}, nil
+	}
+
+	redDelta, blackDelta := matchPointsDelta(winner)
+	out := MatchReward{
+		MatchID:  matchID,
+		RedUID:   redUID,
+		BlackUID: blackUID,
+		Applied:  true,
+	}
+	if redUID > 0 {
+		if err := r.ensureWalletTx(ctx, tx, redUID); err != nil {
+			return MatchReward{}, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE user_wallets SET points = points + ?, version = version + 1 WHERE uid = ?`,
+			redDelta, redUID,
+		); err != nil {
+			return MatchReward{}, err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, redUID).Scan(&out.RedTotalPoints); err != nil {
+			return MatchReward{}, err
+		}
+		out.RedReward = redDelta
+	}
+	if blackUID > 0 && blackUID != redUID {
+		if err := r.ensureWalletTx(ctx, tx, blackUID); err != nil {
+			return MatchReward{}, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE user_wallets SET points = points + ?, version = version + 1 WHERE uid = ?`,
+			blackDelta, blackUID,
+		); err != nil {
+			return MatchReward{}, err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, blackUID).Scan(&out.BlackTotalPoints); err != nil {
+			return MatchReward{}, err
+		}
+		out.BlackReward = blackDelta
+	}
+
+	if err := tx.Commit(); err != nil {
+		return MatchReward{}, err
+	}
+	return out, nil
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}

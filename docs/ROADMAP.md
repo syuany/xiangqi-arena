@@ -15,10 +15,10 @@
 - [x] `server-go/internal/lobby` & `cmd/lobby` 实现 HS256 JWT 鉴权、`UserStore`、世界/房间即时聊天（`MemoryChatBroker` + `RedisChatBroker` Pub/Sub、限流与敏感词脱敏）与 ELO 排行榜（`MemoryLeaderboard` + `RedisLeaderboard` ZSET），并同步补齐 H5 完整匹配/聊天/排行榜/结算 UI
 
 ## Week 4：商城并发安全 + C++ 揭棋 AI
-- [ ] `server-go/cmd/shop` 实现皮肤商城、积分流水、Redis 分布式锁 + MySQL 乐观条件更新 + 唯一订单幂等、换肤缓存生效
-- [ ] 实现对局结算幂等落库与积分增减
-- [ ] 实现 `server-cpp/ai` 揭棋 AI 引擎（Zobrist 哈希置换表 + Alpha-Beta 暗子期望估值 / ISMCTS + 多线程搜索）
-- [ ] 接入人机对战与匹配超时 AI 机器人兜底（模拟 1~3s 思考延迟）
+- [x] `server-go/cmd/shop` 实现皮肤商城、积分流水、Redis 分布式锁 + MySQL 乐观条件更新 + 唯一订单幂等、换肤缓存生效
+- [x] 实现对局结算幂等落库与积分增减
+- [x] 实现 `server-cpp/ai` 揭棋 AI 引擎（Zobrist 哈希置换表 + Alpha-Beta 暗子期望估值 / 多线程 Determinized 信息集搜索 + gRPC `ChessAIService`）
+- [x] 接入人机对战（入门/进阶/大师三档难度）与匹配超时 AI 机器人兜底（模拟 1~2s 思考延迟）及 H5 商城多皮肤渲染
 
 ## Week 5：多棋类扩展 + 大模型复盘
 - [ ] 实现 `XiangqiLogic`（复用揭棋明子走法规则），前端增加「揭棋 / 象棋」模式切换

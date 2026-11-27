@@ -16,6 +16,7 @@ import (
 	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/match"
 	"xiangqi-arena/internal/rpc"
+	"xiangqi-arena/internal/shop"
 
 	"github.com/gorilla/websocket"
 )
@@ -896,5 +897,319 @@ func TestGatewaySwitchAccountAndDuplicateLoginMatchQueueSafety(t *testing.T) {
 
 	if !pool.IsQueued(loginB.UID) {
 		t.Errorf("new session UID %d was mistakenly removed from match pool when kicked old conn closed", loginB.UID)
+	}
+}
+
+type mockAIBackend struct {
+	mu          sync.Mutex
+	calls       []rpc.AIDifficulty
+	forcedMoves []rpc.Move
+}
+
+func (m *mockAIBackend) Target() string { return "mock://ai" }
+func (m *mockAIBackend) Close() error   { return nil }
+
+func (m *mockAIBackend) ComputeAIMove(_ context.Context, req rpc.AIMoveRequest) (*rpc.AIMoveResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, req.Difficulty)
+	mv := rpc.Move{
+		From: rpc.Position{Row: 3, Col: 0},
+		To:   rpc.Position{Row: 4, Col: 0},
+	}
+	if len(m.forcedMoves) > 0 {
+		mv = m.forcedMoves[0]
+		m.forcedMoves = m.forcedMoves[1:]
+	}
+	return &rpc.AIMoveResult{
+		BestMove:        mv,
+		WinrateEstimate: 0.52,
+		SearchDepth:     4,
+		NodesSearched:   1234,
+		ElapsedMs:       12,
+	}, nil
+}
+
+func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
+	_, backend, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	dial := func(nick string) (*websocket.Conn, LoginResp) {
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial %s: %v", nick, err)
+		}
+		env := wsSendAndRead(t, c, CmdLoginReq, 1, LoginReq{Nickname: nick})
+		if env.Code != ErrOK {
+			t.Fatalf("login %s failed: %+v", nick, env)
+		}
+		var resp LoginResp
+		_ = json.Unmarshal(env.Payload, &resp)
+		return c, resp
+	}
+
+	redConn, redLogin := dial("商城红方")
+	defer redConn.Close()
+	blackConn, blackLogin := dial("商城黑方")
+	defer blackConn.Close()
+
+	if redLogin.Points != shop.DefaultInitialPoints {
+		t.Fatalf("red initial points = %d, want %d", redLogin.Points, shop.DefaultInitialPoints)
+	}
+	if redLogin.Skins.BoardSkinID != shop.DefaultBoardSkinID || redLogin.Skins.PieceSkinID != shop.DefaultPieceSkinID {
+		t.Fatalf("red starter skins = %+v, want board=%d piece=%d", redLogin.Skins, shop.DefaultBoardSkinID, shop.DefaultPieceSkinID)
+	}
+
+	// 1. 拉取商城列表
+	listEnv := wsSendAndRead(t, redConn, CmdShopListReq, 2, ShopListReq{})
+	if listEnv.Cmd != CmdShopListResp || listEnv.Code != ErrOK {
+		t.Fatalf("shop list failed: %+v", listEnv)
+	}
+	var listResp ShopListResp
+	_ = json.Unmarshal(listEnv.Payload, &listResp)
+	if listResp.CurrentPoints != 1000 || len(listResp.Items) != 6 {
+		t.Fatalf("shop list = (points=%d, items=%d), want (1000, 6)", listResp.CurrentPoints, len(listResp.Items))
+	}
+
+	// 2. 幂等兑换皮肤 2（500 积分），重复提交同一 client_order_no 不二次扣款
+	buy1 := wsSendAndRead(t, redConn, CmdShopBuyReq, 3, ShopBuyReq{SkinID: 2, ClientOrderNo: "ws-idem-001"})
+	if buy1.Cmd != CmdShopBuyResp || buy1.Code != ErrOK {
+		t.Fatalf("buy skin 2 failed: %+v", buy1)
+	}
+	var buyResp1 ShopBuyResp
+	_ = json.Unmarshal(buy1.Payload, &buyResp1)
+	if buyResp1.RemainingPoints != 500 || buyResp1.IdempotentHit {
+		t.Fatalf("first buy resp = %+v, want remaining=500 idempotent=false", buyResp1)
+	}
+
+	buyRetry := wsSendAndRead(t, redConn, CmdShopBuyReq, 4, ShopBuyReq{SkinID: 2, ClientOrderNo: "ws-idem-001"})
+	if buyRetry.Code != ErrOK {
+		t.Fatalf("idempotent retry failed: %+v", buyRetry)
+	}
+	var buyResp2 ShopBuyResp
+	_ = json.Unmarshal(buyRetry.Payload, &buyResp2)
+	if buyResp2.RemainingPoints != 500 || !buyResp2.IdempotentHit {
+		t.Fatalf("retry buy resp = %+v, want remaining=500 idempotent=true", buyResp2)
+	}
+
+	// 3. 余额 500 不足兑换 800 积分的皮肤 102，必须返回 ErrInsufficientPoints
+	buyInsuff := wsSendAndRead(t, redConn, CmdShopBuyReq, 5, ShopBuyReq{SkinID: 102, ClientOrderNo: "ws-ord-102"})
+	if buyInsuff.Code != ErrInsufficientPoints {
+		t.Fatalf("insufficient points code = %d, want %d", buyInsuff.Code, ErrInsufficientPoints)
+	}
+
+	// 4. 装备未拥有的皮肤 102 必须被拒绝
+	equipUnowned := wsSendAndRead(t, redConn, CmdSkinEquipReq, 6, SkinEquipReq{SkinID: 102})
+	if equipUnowned.Code != ErrInvalidParam {
+		t.Fatalf("equip unowned code = %d, want %d", equipUnowned.Code, ErrInvalidParam)
+	}
+
+	// 5. 开房对局并在局内换肤 -> 双方实时收到带最新皮肤的房间快照
+	createEnv := wsSendAndRead(t, redConn, CmdRoomCreateReq, 7, RoomCreateReq{RoomID: "SHOP-ROOM"})
+	var createdSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &createdSnap)
+
+	_ = wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "SHOP-ROOM"})
+	_ = wsReadEnv(t, redConn) // join snapshot on red
+
+	equipRespEnv := wsSendAndRead(t, redConn, CmdSkinEquipReq, 8, SkinEquipReq{SkinID: 2})
+	if equipRespEnv.Cmd != CmdSkinEquipResp || equipRespEnv.Code != ErrOK {
+		t.Fatalf("equip owned skin 2 failed: %+v", equipRespEnv)
+	}
+	var equipResp SkinEquipResp
+	_ = json.Unmarshal(equipRespEnv.Payload, &equipResp)
+	if equipResp.Skins.BoardSkinID != 2 || equipResp.Skins.PieceSkinID != shop.DefaultPieceSkinID {
+		t.Fatalf("equipResp skins = %+v, want board=2 piece=%d", equipResp.Skins, shop.DefaultPieceSkinID)
+	}
+
+	// 双方均应立刻收到同步的带皮肤快照
+	syncRed := wsReadEnv(t, redConn)
+	syncBlack := wsReadEnv(t, blackConn)
+	if syncRed.Cmd != CmdRoomSnapshotNotify || syncBlack.Cmd != CmdRoomSnapshotNotify {
+		t.Fatalf("expected snapshot sync after equip, got red=%d black=%d", syncRed.Cmd, syncBlack.Cmd)
+	}
+	var syncedSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(syncBlack.Payload, &syncedSnap)
+	if syncedSnap.RedPlayer.Skins == nil || syncedSnap.RedPlayer.Skins.BoardSkinID != 2 {
+		t.Fatalf("opponent snapshot missing updated red board skin: %+v", syncedSnap.RedPlayer.Skins)
+	}
+
+	// 6. 黑方认输 -> 校验赛后积分奖励（红胜 +100 -> 600，黑负 +20 -> 1020）与重复事件幂等
+	overBlackEnv := wsSendAndRead(t, blackConn, CmdResignReq, 3, ResignReq{RoomID: "SHOP-ROOM"})
+	overRedEnv := wsReadEnv(t, redConn)
+	if overBlackEnv.Cmd != CmdGameOverNotify || overRedEnv.Cmd != CmdGameOverNotify {
+		t.Fatalf("expected GameOverNotify on both players")
+	}
+	var over GameOverNotify
+	_ = json.Unmarshal(overRedEnv.Payload, &over)
+	if over.RedPointsReward != shop.RewardWinPoints || over.BlackPointsReward != shop.RewardLossPoints {
+		t.Fatalf("points reward = (%d, %d), want (%d, %d)",
+			over.RedPointsReward, over.BlackPointsReward, shop.RewardWinPoints, shop.RewardLossPoints)
+	}
+	if over.RedPoints != 600 || over.BlackPoints != 1020 {
+		t.Fatalf("total points = (%d, %d), want (600, 1020)", over.RedPoints, over.BlackPoints)
+	}
+
+	// 注入相同 match_id 的重复异步事件，绝不能再次发放积分
+	backend.eventsCh <- rpc.RoomEvent{
+		Event:    "game_over",
+		RoomID:   "SHOP-ROOM",
+		MatchID:  createdSnap.MatchID,
+		RedUID:   redLogin.UID,
+		BlackUID: blackLogin.UID,
+		Winner:   rpc.SideRed,
+		Reason:   rpc.GameOverResign,
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	postList := wsSendAndRead(t, redConn, CmdShopListReq, 9, ShopListReq{})
+	var postResp ShopListResp
+	_ = json.Unmarshal(postList.Payload, &postResp)
+	if postResp.CurrentPoints != 600 {
+		t.Fatalf("red points after duplicate game_over = %d, want 600", postResp.CurrentPoints)
+	}
+}
+
+func TestGatewayPvEWithMockAIBackend(t *testing.T) {
+	aiMock := &mockAIBackend{}
+	_, _, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(aiMock),
+		WithBotThinkDelay(10*time.Millisecond, 15*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pve: %v", err)
+	}
+	defer conn.Close()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "人机棋手"})
+
+	for idx, diff := range []rpc.AIDifficulty{rpc.AIDifficultyEasy, rpc.AIDifficultyMedium, rpc.AIDifficultyMaster} {
+		seq := uint64(10 + idx*10)
+		startResp := wsSendAndRead(t, conn, CmdMatchStartReq, seq, MatchStartReq{
+			Mode:         rpc.GameModeJieqi,
+			MatchType:    MatchTypePvEAI,
+			AIDifficulty: diff,
+		})
+		if startResp.Cmd != CmdMatchStartResp || startResp.Code != ErrOK {
+			t.Fatalf("PvE match start (diff=%d) failed: %+v", diff, startResp)
+		}
+		foundEnv := wsReadEnv(t, conn)
+		if foundEnv.Cmd != CmdMatchFoundNotify {
+			t.Fatalf("expected MatchFoundNotify, got cmd=%d", foundEnv.Cmd)
+		}
+		var mf MatchFoundNotify
+		_ = json.Unmarshal(foundEnv.Payload, &mf)
+		if !mf.Opponent.IsBot || mf.YourSide != rpc.SideRed {
+			t.Fatalf("unexpected PvE MatchFoundNotify: %+v", mf)
+		}
+		snapEnv := wsReadEnv(t, conn)
+		if snapEnv.Cmd != CmdRoomSnapshotNotify {
+			t.Fatalf("expected RoomSnapshotNotify, got cmd=%d", snapEnv.Cmd)
+		}
+
+		// 真人走一步，AI 后端应收到对应难度的 ComputeAIMove 调用并自动应答
+		humanMove := wsSendAndRead(t, conn, CmdMoveReq, seq+1, MoveReq{
+			RoomID: mf.RoomID,
+			From:   rpc.Position{Row: 6, Col: 0},
+			To:     rpc.Position{Row: 5, Col: 0},
+		})
+		if humanMove.Cmd != CmdMoveBroadcast || humanMove.Code != ErrOK {
+			t.Fatalf("human move failed: %+v", humanMove)
+		}
+
+		aiMove := wsReadEnv(t, conn)
+		if aiMove.Cmd != CmdMoveBroadcast || aiMove.Code != ErrOK {
+			t.Fatalf("AI move broadcast failed: %+v", aiMove)
+		}
+
+		overEnv := wsSendAndRead(t, conn, CmdResignReq, seq+2, ResignReq{RoomID: mf.RoomID})
+		if overEnv.Cmd != CmdGameOverNotify || overEnv.Code != ErrOK {
+			t.Fatalf("PvE resign failed: %+v", overEnv)
+		}
+	}
+
+	aiMock.mu.Lock()
+	gotCalls := append([]rpc.AIDifficulty(nil), aiMock.calls...)
+	aiMock.mu.Unlock()
+	if len(gotCalls) != 3 ||
+		gotCalls[0] != rpc.AIDifficultyEasy ||
+		gotCalls[1] != rpc.AIDifficultyMedium ||
+		gotCalls[2] != rpc.AIDifficultyMaster {
+		t.Fatalf("AI difficulty calls = %v, want [1 2 3]", gotCalls)
+	}
+}
+
+func TestGatewayPvEWithRealCppBridgeAI(t *testing.T) {
+	binPath := rpc.DefaultBridgeBinary()
+	if _, err := os.Stat(binPath); err != nil {
+		t.Skipf("battle_bridge binary not present at %s; build server-cpp to run live C++ AI PvE test", binPath)
+	}
+
+	bridge, err := rpc.NewSubprocessBattleClient(binPath)
+	if err != nil {
+		t.Fatalf("start battle_bridge: %v", err)
+	}
+	defer bridge.Close()
+
+	hub := NewHub()
+	router := NewRouter()
+	gw := NewServer(hub, router, bridge,
+		WithBotThinkDelay(10*time.Millisecond, 20*time.Millisecond),
+		WithAITimeBudgetMs(150),
+	)
+	defer gw.Shutdown()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", gw.ServeWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pve cpp: %v", err)
+	}
+	defer conn.Close()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "实战AI测试"})
+
+	for idx, diff := range []rpc.AIDifficulty{rpc.AIDifficultyEasy, rpc.AIDifficultyMedium, rpc.AIDifficultyMaster} {
+		seq := uint64(10 + idx*10)
+		_ = wsSendAndRead(t, conn, CmdMatchStartReq, seq, MatchStartReq{
+			Mode:         rpc.GameModeJieqi,
+			MatchType:    MatchTypePvEAI,
+			AIDifficulty: diff,
+		})
+		foundEnv := wsReadEnv(t, conn)
+		var mf MatchFoundNotify
+		_ = json.Unmarshal(foundEnv.Payload, &mf)
+		_ = wsReadEnv(t, conn) // initial snapshot
+
+		humanMove := wsSendAndRead(t, conn, CmdMoveReq, seq+1, MoveReq{
+			RoomID: mf.RoomID,
+			From:   rpc.Position{Row: 6, Col: 0},
+			To:     rpc.Position{Row: 5, Col: 0},
+		})
+		if humanMove.Code != ErrOK {
+			t.Fatalf("human move (diff=%d) failed: %+v", diff, humanMove)
+		}
+
+		aiMove := wsReadEnv(t, conn)
+		if aiMove.Cmd != CmdMoveBroadcast || aiMove.Code != ErrOK {
+			t.Fatalf("real C++ AI move (diff=%d) failed: %+v", diff, aiMove)
+		}
+		var bc MoveBroadcast
+		_ = json.Unmarshal(aiMove.Payload, &bc)
+		if bc.ActorUID != mf.Opponent.UID || bc.Snapshot == nil || bc.Snapshot.MoveCount != 2 {
+			t.Fatalf("unexpected real C++ AI broadcast (diff=%d): %+v", diff, bc)
+		}
+
+		overEnv := wsSendAndRead(t, conn, CmdResignReq, seq+2, ResignReq{RoomID: mf.RoomID})
+		if overEnv.Cmd != CmdGameOverNotify {
+			t.Fatalf("expected GameOverNotify after PvE resign, got %+v", overEnv)
+		}
 	}
 }

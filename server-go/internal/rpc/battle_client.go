@@ -88,12 +88,21 @@ type VisiblePiece struct {
 	Col      int32     `json:"col"`
 }
 
+// SkinLoadout carries a player's equipped cosmetic skin IDs for snapshot sync.
+type SkinLoadout struct {
+	BoardSkinID   int64 `json:"board_skin_id"`
+	PieceSkinID   int64 `json:"piece_skin_id"`
+	AvatarFrameID int64 `json:"avatar_frame_id,omitempty"`
+}
+
+// PlayerView represents a seated player's identity, clock, and equipped skins.
 type PlayerView struct {
-	UID         int64  `json:"uid"`
-	Nickname    string `json:"nickname"`
-	Online      bool   `json:"online"`
-	TotalLeftMs int64  `json:"total_left_ms"`
-	StepLeftMs  int64  `json:"step_left_ms"`
+	UID         int64        `json:"uid"`
+	Nickname    string       `json:"nickname"`
+	Online      bool         `json:"online"`
+	TotalLeftMs int64        `json:"total_left_ms"`
+	StepLeftMs  int64        `json:"step_left_ms"`
+	Skins       *SkinLoadout `json:"skins,omitempty"`
 }
 
 type RoomSnapshot struct {
@@ -205,25 +214,33 @@ func DefaultBridgeBinary() string {
 var ErrBridgeClosed = errors.New("battle bridge subprocess closed")
 
 type bridgeRawLine struct {
-	Type          string         `json:"type"`
-	ReqID         int64          `json:"req_id"`
-	OK            bool           `json:"ok"`
-	Error         string         `json:"error"`
-	Pong          bool           `json:"pong"`
-	Event         string         `json:"event"`
-	RoomID        string         `json:"room_id"`
-	MatchID       string         `json:"match_id"`
-	RedUID        int64          `json:"red_uid"`
-	BlackUID      int64          `json:"black_uid"`
-	Revealed      bool           `json:"revealed"`
-	RevealedPiece PieceType      `json:"revealed_piece"`
-	Captured      bool           `json:"captured"`
-	CapturedPiece PieceType      `json:"captured_piece"`
-	IsCheck       bool           `json:"is_check"`
-	GameOver      bool           `json:"game_over"`
-	Winner        Side           `json:"winner"`
-	Reason        GameOverReason `json:"reason"`
-	Snapshot      *RoomSnapshot  `json:"snapshot"`
+	Type            string         `json:"type"`
+	ReqID           int64          `json:"req_id"`
+	OK              bool           `json:"ok"`
+	Error           string         `json:"error"`
+	Pong            bool           `json:"pong"`
+	Event           string         `json:"event"`
+	RoomID          string         `json:"room_id"`
+	MatchID         string         `json:"match_id"`
+	RedUID          int64          `json:"red_uid"`
+	BlackUID        int64          `json:"black_uid"`
+	Revealed        bool           `json:"revealed"`
+	RevealedPiece   PieceType      `json:"revealed_piece"`
+	Captured        bool           `json:"captured"`
+	CapturedPiece   PieceType      `json:"captured_piece"`
+	IsCheck         bool           `json:"is_check"`
+	GameOver        bool           `json:"game_over"`
+	Winner          Side           `json:"winner"`
+	Reason          GameOverReason `json:"reason"`
+	Snapshot        *RoomSnapshot  `json:"snapshot"`
+	FromRow         int32          `json:"from_row"`
+	FromCol         int32          `json:"from_col"`
+	ToRow           int32          `json:"to_row"`
+	ToCol           int32          `json:"to_col"`
+	WinrateEstimate float32        `json:"winrate_estimate"`
+	SearchDepth     int32          `json:"search_depth"`
+	NodesSearched   int64          `json:"nodes_searched"`
+	ElapsedMs       int32          `json:"elapsed_ms"`
 }
 
 type SubprocessBattleClient struct {

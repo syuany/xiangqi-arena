@@ -30,6 +30,12 @@ export const CmdId = {
   RESIGN_REQ: 305,
   GAME_OVER_NOTIFY: 308,
   ROOM_SNAPSHOT_REQ: 309,
+  SHOP_LIST_REQ: 401,
+  SHOP_LIST_RESP: 402,
+  SHOP_BUY_REQ: 403,
+  SHOP_BUY_RESP: 404,
+  SKIN_EQUIP_REQ: 405,
+  SKIN_EQUIP_RESP: 406,
 } as const;
 
 /** Unified gateway error codes aligned with `proto/common/types.proto`. */
@@ -45,7 +51,43 @@ export const ErrorCode = {
   NOT_YOUR_TURN: 2004,
   ILLEGAL_MOVE: 2005,
   GAME_ALREADY_OVER: 2006,
+  INSUFFICIENT_POINTS: 3001,
+  SKIN_NOT_FOUND: 3002,
+  SKIN_ALREADY_OWNED: 3003,
+  DUPLICATE_ORDER: 3004,
 } as const;
+
+/** Matchmaking mode identifiers aligned with `proto/client/lobby.proto`. */
+export const MatchType = {
+  RANKED_PVP: 1,
+  PVE_AI: 2,
+} as const;
+
+export type MatchTypeValue = (typeof MatchType)[keyof typeof MatchType];
+
+/** C++ Jieqi AI difficulty tiers aligned with `proto/client/lobby.proto`. */
+export const AiDifficulty = {
+  EASY: 1,
+  MEDIUM: 2,
+  MASTER: 3,
+} as const;
+
+export type AiDifficultyValue = (typeof AiDifficulty)[keyof typeof AiDifficulty];
+
+/** Cosmetic skin categories aligned with `proto/client/shop.proto`. */
+export const SkinCategory = {
+  UNSPECIFIED: 0,
+  BOARD: 1,
+  PIECE: 2,
+  AVATAR_FRAME: 3,
+} as const;
+
+export type SkinCategoryValue = (typeof SkinCategory)[keyof typeof SkinCategory];
+
+/** Default equipped cosmetic skin identifiers. */
+export const DEFAULT_BOARD_SKIN_ID = 1;
+export const DEFAULT_PIECE_SKIN_ID = 101;
+export const DEFAULT_INITIAL_POINTS = 1000;
 
 /** Supported chess game modes. */
 export const GameMode = {
@@ -129,13 +171,21 @@ export interface VisiblePiece {
   col: number;
 }
 
-/** Per-player clock and presence status in a room snapshot. */
+/** Equipped cosmetic skin identifiers for a player. */
+export interface SkinLoadout {
+  board_skin_id: number;
+  piece_skin_id: number;
+  avatar_frame_id?: number;
+}
+
+/** Per-player clock, presence status, and equipped skins in a room snapshot. */
 export interface PlayerView {
   uid: number;
   nickname: string;
   online: boolean;
   total_left_ms: number;
   step_left_ms: number;
+  skins?: SkinLoadout;
 }
 
 /** Full sanitized room state snapshot. */
@@ -169,7 +219,7 @@ export interface MoveBroadcast {
   snapshot: RoomSnapshot;
 }
 
-/** Game-over notification including idempotent ELO settlement deltas. */
+/** Game-over notification including idempotent ELO and points settlement deltas. */
 export interface GameOverNotify {
   room_id: string;
   match_id: string;
@@ -181,9 +231,13 @@ export interface GameOverNotify {
   black_elo_delta?: number;
   red_elo?: number;
   black_elo?: number;
+  red_points_reward?: number;
+  black_points_reward?: number;
+  red_points?: number;
+  black_points?: number;
 }
 
-/** Login response payload carrying identity, JWT token, ELO stats, and active room. */
+/** Login response payload carrying identity, JWT token, ELO, points, skins, and active room. */
 export interface LoginResp {
   uid: number;
   nickname: string;
@@ -192,7 +246,41 @@ export interface LoginResp {
   rank_title: string;
   wins: number;
   losses: number;
+  points?: number;
+  skins?: SkinLoadout;
   room_id?: string;
+}
+
+/** Single shop catalog item with ownership and equip status. */
+export interface SkinItem {
+  skin_id: number;
+  name: string;
+  category: SkinCategoryValue;
+  price_points: number;
+  asset_key: string;
+  owned: boolean;
+  equipped: boolean;
+}
+
+/** Response payload for shop skin list query. */
+export interface ShopListResp {
+  current_points: number;
+  items: SkinItem[];
+}
+
+/** Response payload for idempotent skin purchase. */
+export interface ShopBuyResp {
+  order_no: string;
+  remaining_points: number;
+  skin_id: number;
+  idempotent_hit?: boolean;
+}
+
+/** Response payload confirming a newly equipped skin. */
+export interface SkinEquipResp {
+  skin_id: number;
+  category: SkinCategoryValue;
+  skins: SkinLoadout;
 }
 
 /** Response confirming matchmaking queue enrollment. */

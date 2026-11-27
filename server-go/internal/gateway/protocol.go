@@ -6,6 +6,7 @@ import (
 
 	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/rpc"
+	"xiangqi-arena/internal/shop"
 )
 
 // WebSocket 业务指令集（与 proto/client/envelope.proto 对齐）。
@@ -54,10 +55,31 @@ const (
 	CmdMoveBroadcast uint32 = 304
 	// CmdResignReq 提交认输请求。
 	CmdResignReq uint32 = 305
-	// CmdGameOverNotify 推送终局结算通知（含 ELO 增减量）。
+	// CmdGameOverNotify 推送终局结算通知（含 ELO 与积分奖励）。
 	CmdGameOverNotify uint32 = 308
 	// CmdRoomSnapshotReq 主动拉取房间最新脱敏快照。
 	CmdRoomSnapshotReq uint32 = 309
+
+	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
+	CmdShopListReq uint32 = 401
+	// CmdShopListResp 返回积分余额与皮肤商城列表。
+	CmdShopListResp uint32 = 402
+	// CmdShopBuyReq 请求幂等兑换指定皮肤。
+	CmdShopBuyReq uint32 = 403
+	// CmdShopBuyResp 返回兑换成功订单号与剩余积分。
+	CmdShopBuyResp uint32 = 404
+	// CmdSkinEquipReq 请求装备指定已拥有皮肤。
+	CmdSkinEquipReq uint32 = 405
+	// CmdSkinEquipResp 返回装备后的皮肤品类与最新装扮快照。
+	CmdSkinEquipResp uint32 = 406
+)
+
+// 匹配模式枚举（与 proto/client/lobby.proto MatchType 对齐）。
+const (
+	// MatchTypeRankedPvP 表示在线 ELO 排位匹配。
+	MatchTypeRankedPvP int32 = 1
+	// MatchTypePvEAI 表示直接与 C++ 揭棋 AI 开局。
+	MatchTypePvEAI int32 = 2
 )
 
 // 统一错误码（与 proto/common/types.proto 对齐）。
@@ -84,6 +106,15 @@ const (
 	ErrIllegalMove int32 = 2005
 	// ErrGameAlreadyOver 表示对局已结束。
 	ErrGameAlreadyOver int32 = 2006
+
+	// ErrInsufficientPoints 表示积分余额不足。
+	ErrInsufficientPoints int32 = 3001
+	// ErrSkinNotFound 表示目标皮肤不存在或已下架。
+	ErrSkinNotFound int32 = 3002
+	// ErrSkinAlreadyOwned 表示用户已拥有该皮肤，无需重复购买。
+	ErrSkinAlreadyOwned int32 = 3003
+	// ErrDuplicateOrder 表示幂等订单号冲突。
+	ErrDuplicateOrder int32 = 3004
 )
 
 // Envelope 是 WebSocket JSON 封包统一外层结构。
@@ -124,16 +155,18 @@ type LoginReq struct {
 	Nickname string `json:"nickname,omitempty"`
 }
 
-// LoginResp 表示登录成功响应，返回身份、JWT 令牌、ELO 战绩与活跃房间号。
+// LoginResp 表示登录成功响应，返回身份、JWT 令牌、ELO 战绩、积分、皮肤装扮与活跃房间号。
 type LoginResp struct {
-	UID       int64  `json:"uid"`
-	Nickname  string `json:"nickname"`
-	Token     string `json:"token"`
-	ELO       int32  `json:"elo"`
-	RankTitle string `json:"rank_title"`
-	Wins      int32  `json:"wins"`
-	Losses    int32  `json:"losses"`
-	RoomID    string `json:"room_id,omitempty"`
+	UID       int64           `json:"uid"`
+	Nickname  string          `json:"nickname"`
+	Token     string          `json:"token"`
+	ELO       int32           `json:"elo"`
+	RankTitle string          `json:"rank_title"`
+	Wins      int32           `json:"wins"`
+	Losses    int32           `json:"losses"`
+	Points    int64           `json:"points"`
+	Skins     rpc.SkinLoadout `json:"skins"`
+	RoomID    string          `json:"room_id,omitempty"`
 }
 
 // HeartbeatResp 表示心跳响应载荷。
@@ -146,9 +179,11 @@ type KickOutNotify struct {
 	Reason string `json:"reason"`
 }
 
-// MatchStartReq 表示发起在线匹配请求。
+// MatchStartReq 表示发起在线匹配或人机直接开局请求。
 type MatchStartReq struct {
-	Mode rpc.GameMode `json:"mode,omitempty"`
+	Mode         rpc.GameMode     `json:"mode,omitempty"`
+	MatchType    int32            `json:"match_type,omitempty"`
+	AIDifficulty rpc.AIDifficulty `json:"ai_difficulty,omitempty"`
 }
 
 // MatchStartResp 表示进入匹配队列响应。
@@ -244,16 +279,57 @@ type ResignReq struct {
 	RoomID string `json:"room_id"`
 }
 
-// GameOverNotify 表示终局推送载荷，包含胜负原因与幂等结算后的双方 ELO 增减量。
+// GameOverNotify 表示终局推送载荷，包含胜负原因、双方 ELO 增减量与幂等积分奖励。
 type GameOverNotify struct {
-	RoomID        string             `json:"room_id"`
-	MatchID       string             `json:"match_id"`
-	RedUID        int64              `json:"red_uid"`
-	BlackUID      int64              `json:"black_uid"`
-	Winner        rpc.Side           `json:"winner"`
-	Reason        rpc.GameOverReason `json:"reason"`
-	RedELODelta   int32              `json:"red_elo_delta"`
-	BlackELODelta int32              `json:"black_elo_delta"`
-	RedELO        int32              `json:"red_elo,omitempty"`
-	BlackELO      int32              `json:"black_elo,omitempty"`
+	RoomID            string             `json:"room_id"`
+	MatchID           string             `json:"match_id"`
+	RedUID            int64              `json:"red_uid"`
+	BlackUID          int64              `json:"black_uid"`
+	Winner            rpc.Side           `json:"winner"`
+	Reason            rpc.GameOverReason `json:"reason"`
+	RedELODelta       int32              `json:"red_elo_delta"`
+	BlackELODelta     int32              `json:"black_elo_delta"`
+	RedELO            int32              `json:"red_elo,omitempty"`
+	BlackELO          int32              `json:"black_elo,omitempty"`
+	RedPointsReward   int64              `json:"red_points_reward,omitempty"`
+	BlackPointsReward int64              `json:"black_points_reward,omitempty"`
+	RedPoints         int64              `json:"red_points,omitempty"`
+	BlackPoints       int64              `json:"black_points,omitempty"`
+}
+
+// ShopListReq 表示积分商城列表查询请求。
+type ShopListReq struct {
+	Category shop.SkinCategory `json:"category,omitempty"`
+}
+
+// ShopListResp 表示积分商城查询响应。
+type ShopListResp struct {
+	CurrentPoints int64           `json:"current_points"`
+	Items         []shop.SkinItem `json:"items"`
+}
+
+// ShopBuyReq 表示皮肤幂等兑换请求。
+type ShopBuyReq struct {
+	SkinID        int64  `json:"skin_id"`
+	ClientOrderNo string `json:"client_order_no"`
+}
+
+// ShopBuyResp 表示皮肤兑换结果响应。
+type ShopBuyResp struct {
+	OrderNo         string `json:"order_no"`
+	RemainingPoints int64  `json:"remaining_points"`
+	SkinID          int64  `json:"skin_id"`
+	IdempotentHit   bool   `json:"idempotent_hit,omitempty"`
+}
+
+// SkinEquipReq 表示装备皮肤请求。
+type SkinEquipReq struct {
+	SkinID int64 `json:"skin_id"`
+}
+
+// SkinEquipResp 表示装备皮肤成功响应。
+type SkinEquipResp struct {
+	SkinID   int64             `json:"skin_id"`
+	Category shop.SkinCategory `json:"category"`
+	Skins    rpc.SkinLoadout   `json:"skins"`
 }

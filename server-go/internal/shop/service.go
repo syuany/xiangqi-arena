@@ -1,41 +1,201 @@
 package shop
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
 
-// BuyRequest 皮肤兑换请求（要求客户端提供幂等订单号）。
+	"github.com/redis/go-redis/v9"
+)
+
+const (
+	skinCacheTTL     = 30 * time.Minute
+	userLockPrefix   = "lock:shop:"
+	rewardLockPrefix = "lock:match_reward:"
+	skinCachePrefix  = "user:skin:"
+)
+
+// BuyRequest holds the idempotent parameters for purchasing a cosmetic skin.
 type BuyRequest struct {
 	UID           int64
 	SkinID        int64
 	ClientOrderNo string
 }
 
-// Service 实现积分商城兑换与换肤逻辑：
-// 1. Redis 分布式锁 (lock:shop:{uid}) 防止并发连点；
-// 2. MySQL 事务条件扣减: UPDATE user_wallets SET points = points - ? WHERE uid = ? AND points >= ?;
-// 3. shop_orders.order_no 唯一索引保证幂等；
-// 4. 换肤成功后刷新 Redis 缓存 user:skin:{uid}。
+// Option configures a Service instance.
+type Option func(*Service)
+
+// WithRepository injects a custom persistence backend (MemoryRepository or MySQLRepository).
+func WithRepository(repo Repository) Option {
+	return func(s *Service) {
+		if repo != nil {
+			s.repo = repo
+		}
+	}
+}
+
+// WithLocker injects a custom per-key Locker (MemoryLocker or RedisLocker).
+func WithLocker(locker Locker) Option {
+	return func(s *Service) {
+		if locker != nil {
+			s.locker = locker
+		}
+	}
+}
+
+// WithRedisCache enables Redis read-through and write-through caching of user
+// skin loadouts under key `user:skin:{uid}`.
+func WithRedisCache(client *redis.Client) Option {
+	return func(s *Service) {
+		s.cache = client
+	}
+}
+
+// WithLockTTL sets the distributed lock lease duration for shop mutations.
+func WithLockTTL(ttl time.Duration) Option {
+	return func(s *Service) {
+		if ttl > 0 {
+			s.lockTTL = ttl
+		}
+	}
+}
+
+// Service implements concurrency-safe points wallet operations, idempotent skin
+// purchases, exclusive per-category skin equipping, and match points rewards.
 type Service struct {
-	// TODO: 注入 *sql.DB 与 *redis.Client
+	repo    Repository
+	locker  Locker
+	cache   *redis.Client
+	lockTTL time.Duration
 }
 
-// NewService 创建商城服务实例。
-func NewService() *Service {
-	return &Service{}
+// NewService creates a shop Service defaulting to in-memory storage and locks.
+func NewService(opts ...Option) *Service {
+	s := &Service{
+		repo:    NewMemoryRepository(),
+		locker:  NewMemoryLocker(),
+		lockTTL: defaultLockTTL,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
 
-// BuySkin 以幂等方式校验积分并兑换指定皮肤。
-func (s *Service) BuySkin(ctx context.Context, req BuyRequest) error {
-	// TODO: 实现分布式锁 + 事务幂等扣积分 + 写入 user_inventory
-	_ = ctx
-	_ = req
-	return nil
+// ListSkins returns the user's current points balance and shop catalog items.
+func (s *Service) ListSkins(ctx context.Context, uid int64, category SkinCategory) (int64, []SkinItem, error) {
+	if uid <= 0 {
+		return 0, nil, ErrInvalidParam
+	}
+	return s.repo.ListSkins(ctx, uid, category)
 }
 
-// EquipSkin 校验背包归属并装备指定皮肤。
-func (s *Service) EquipSkin(ctx context.Context, uid, skinID int64) error {
-	// TODO: 校验背包归属 -> 更新装备状态 -> 同步 Redis 缓存
-	_ = ctx
-	_ = uid
-	_ = skinID
-	return nil
+// BuySkin acquires the per-user lock and atomically executes an idempotent
+// points deduction and inventory grant.
+func (s *Service) BuySkin(ctx context.Context, req BuyRequest) (Order, error) {
+	req.ClientOrderNo = strings.TrimSpace(req.ClientOrderNo)
+	if req.UID <= 0 || req.SkinID <= 0 || req.ClientOrderNo == "" {
+		return Order{}, ErrInvalidParam
+	}
+
+	unlock, err := s.locker.Lock(ctx, fmt.Sprintf("%s%d", userLockPrefix, req.UID), s.lockTTL)
+	if err != nil {
+		return Order{}, err
+	}
+	defer unlock()
+
+	return s.repo.BuySkinTx(ctx, req)
+}
+
+// EquipSkin acquires the per-user lock, verifies skin ownership, switches the
+// equipped skin for its category, and refreshes the optional Redis cache.
+func (s *Service) EquipSkin(ctx context.Context, uid, skinID int64) (SkinCategory, Loadout, error) {
+	if uid <= 0 || skinID <= 0 {
+		return CategoryUnspecified, Loadout{}, ErrInvalidParam
+	}
+
+	unlock, err := s.locker.Lock(ctx, fmt.Sprintf("%s%d", userLockPrefix, uid), s.lockTTL)
+	if err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+	defer unlock()
+
+	cat, loadout, err := s.repo.EquipSkinTx(ctx, uid, skinID)
+	if err != nil {
+		return CategoryUnspecified, Loadout{}, err
+	}
+	s.writeLoadoutCache(ctx, uid, loadout)
+	return cat, loadout, nil
+}
+
+// GetLoadout returns the player's currently equipped skin loadout, consulting
+// the Redis cache when configured.
+func (s *Service) GetLoadout(ctx context.Context, uid int64) (Loadout, error) {
+	if uid <= 0 {
+		return DefaultLoadout(), nil
+	}
+	if cached, ok := s.readLoadoutCache(ctx, uid); ok {
+		return cached, nil
+	}
+	loadout, err := s.repo.GetLoadout(ctx, uid)
+	if err != nil {
+		return DefaultLoadout(), err
+	}
+	s.writeLoadoutCache(ctx, uid, loadout)
+	return loadout, nil
+}
+
+// GetPoints returns the player's current points balance.
+func (s *Service) GetPoints(ctx context.Context, uid int64) (int64, error) {
+	if uid <= 0 {
+		return 0, ErrInvalidParam
+	}
+	return s.repo.GetPoints(ctx, uid)
+}
+
+// RewardMatch idempotently distributes post-match points (+100 win / +40 draw /
+// +20 loss) keyed by matchID.
+func (s *Service) RewardMatch(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {
+	matchID = strings.TrimSpace(matchID)
+	if matchID == "" {
+		return MatchReward{}, ErrInvalidParam
+	}
+
+	unlock, err := s.locker.Lock(ctx, rewardLockPrefix+matchID, s.lockTTL)
+	if err != nil {
+		return MatchReward{}, err
+	}
+	defer unlock()
+
+	return s.repo.RewardMatchTx(ctx, matchID, redUID, blackUID, winner)
+}
+
+func (s *Service) readLoadoutCache(ctx context.Context, uid int64) (Loadout, bool) {
+	if s.cache == nil {
+		return Loadout{}, false
+	}
+	raw, err := s.cache.Get(ctx, fmt.Sprintf("%s%d", skinCachePrefix, uid)).Bytes()
+	if err != nil {
+		return Loadout{}, false
+	}
+	var out Loadout
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return Loadout{}, false
+	}
+	return out, true
+}
+
+func (s *Service) writeLoadoutCache(ctx context.Context, uid int64, loadout Loadout) {
+	if s.cache == nil {
+		return
+	}
+	raw, err := json.Marshal(loadout)
+	if err != nil {
+		return
+	}
+	_ = s.cache.Set(ctx, fmt.Sprintf("%s%d", skinCachePrefix, uid), raw, skinCacheTTL).Err()
 }

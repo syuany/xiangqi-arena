@@ -13,7 +13,7 @@ const (
 	boardCols = 9
 
 	defaultBotThinkMin = 1000 * time.Millisecond
-	defaultBotThinkMax = 2500 * time.Millisecond
+	defaultBotThinkMax = 2000 * time.Millisecond
 )
 
 type botRunner struct {
@@ -21,10 +21,13 @@ type botRunner struct {
 	wakeCh chan struct{}
 }
 
-// startBotForRoom 为拟人化兜底 Bot 对局启动独立协程，并在终局或停机时严格回收。
-func (s *Server) startBotForRoom(roomID string, botUID int64, botSide rpc.Side) {
+// startBotForRoom 为拟人化兜底 Bot 或 PvE 人机对局启动独立协程，并在终局或停机时严格回收。
+func (s *Server) startBotForRoom(roomID string, botUID int64, botSide rpc.Side, difficulty rpc.AIDifficulty) {
 	if s.battle == nil || roomID == "" || botUID == 0 {
 		return
+	}
+	if difficulty < rpc.AIDifficultyEasy || difficulty > rpc.AIDifficultyMaster {
+		difficulty = rpc.AIDifficultyMedium
 	}
 
 	botCtx, cancel := context.WithCancel(s.ctx)
@@ -43,7 +46,7 @@ func (s *Server) startBotForRoom(roomID string, botUID int64, botSide rpc.Side) 
 	go func() {
 		defer s.wg.Done()
 		defer s.cleanupBotEntry(roomID, runner)
-		s.runBotLoop(botCtx, roomID, botUID, botSide, wakeCh)
+		s.runBotLoop(botCtx, roomID, botUID, botSide, difficulty, wakeCh)
 	}()
 
 	// 初始唤醒一次，防止首步若轮到 Bot 时遗漏。
@@ -85,7 +88,7 @@ func (s *Server) cleanupBotEntry(roomID string, runner *botRunner) {
 	s.botMu.Unlock()
 }
 
-func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, botSide rpc.Side, wakeCh <-chan struct{}) {
+func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, botSide rpc.Side, difficulty rpc.AIDifficulty, wakeCh <-chan struct{}) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -103,17 +106,41 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 			continue
 		}
 
-		// 模拟人类思考延迟（默认 1.0s ~ 2.5s），响应退出信号不阻塞关服。
-		delay := s.nextBotThinkDelay()
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		thinkStart := time.Now()
+		targetDelay := s.nextBotThinkDelay()
+
+		// 优先调用真实 C++ 揭棋 AI 引擎（严格仅接收脱敏快照），失败或未挂载时回退本地兜底策略。
+		var candidates []rpc.Move
+		if s.ai != nil {
+			budgetMs, workers := s.aiSearchParams(difficulty)
+			aiTimeout := time.Duration(budgetMs)*time.Millisecond + 3*time.Second
+			aiCtx, aiCancel := context.WithTimeout(ctx, aiTimeout)
+			aiRes, aiErr := s.ai.ComputeAIMove(aiCtx, rpc.AIMoveRequest{
+				RoomID:        roomID,
+				Snapshot:      snap,
+				AISide:        botSide,
+				Difficulty:    difficulty,
+				TimeBudgetMs:  budgetMs,
+				WorkerThreads: workers,
+			})
+			aiCancel()
+			if aiErr == nil && aiRes != nil {
+				candidates = append(candidates, aiRes.BestMove)
+			}
 		}
 
-		// 思考结束后重新拉取脱敏快照，仅基于公开盘面挑选候选走法并提交 C++ 权威校验。
+		// 补足拟人化思考延迟（默认 1.0s ~ 2.0s），响应退出信号不阻塞关服。
+		if remaining := targetDelay - time.Since(thinkStart); remaining > 0 {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+
+		// 思考结束后重新拉取脱敏快照，确保房间仍在进行且仍轮到 AI。
 		snapCtx, snapCancel := context.WithTimeout(ctx, 3*time.Second)
 		latest, snapErr := s.battle.GetSnapshot(snapCtx, roomID, botUID)
 		snapCancel()
@@ -124,7 +151,7 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 			continue
 		}
 
-		candidates := generateBotCandidateMoves(latest, botSide)
+		candidates = append(candidates, generateBotCandidateMoves(latest, botSide)...)
 		moved := false
 		for _, mv := range candidates {
 			if ctx.Err() != nil {
@@ -139,6 +166,7 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 			}
 
 			moved = true
+			s.attachSnapshotSkins(ctx, outcome.Snapshot)
 			bc := MoveBroadcast{
 				RoomID:        roomID,
 				ActorUID:      botUID,
@@ -192,6 +220,21 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 			return
 		}
 	}
+}
+
+func (s *Server) aiSearchParams(difficulty rpc.AIDifficulty) (budgetMs int32, workers int32) {
+	switch difficulty {
+	case rpc.AIDifficultyEasy:
+		budgetMs, workers = 200, 1
+	case rpc.AIDifficultyMaster:
+		budgetMs, workers = 700, 4
+	default:
+		budgetMs, workers = 450, 1
+	}
+	if s.aiTimeBudgetMs > 0 && s.aiTimeBudgetMs < budgetMs {
+		budgetMs = s.aiTimeBudgetMs
+	}
+	return budgetMs, workers
 }
 
 func (s *Server) nextBotThinkDelay() time.Duration {

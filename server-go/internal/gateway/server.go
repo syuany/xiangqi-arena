@@ -17,6 +17,7 @@ import (
 	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/match"
 	"xiangqi-arena/internal/rpc"
+	"xiangqi-arena/internal/shop"
 )
 
 var (
@@ -224,11 +225,39 @@ func WithEstimatedWaitSec(sec int32) ServerOption {
 	}
 }
 
-// Server 承载 WebSocket 接入、Hub 会话管理、Router 指令分发、匹配撮合、聊天、排行榜与 C++ BattleBackend 对接。
+// WithAIBackend 注入 C++ 揭棋 AI 后端（battle_bridge 或 Linux gRPC ai_server）。
+func WithAIBackend(ai rpc.AIBackend) ServerOption {
+	return func(s *Server) {
+		if ai != nil {
+			s.ai = ai
+		}
+	}
+}
+
+// WithShopService 注入积分商城与换肤服务实例。
+func WithShopService(svc *shop.Service) ServerOption {
+	return func(s *Server) {
+		if svc != nil {
+			s.shop = svc
+		}
+	}
+}
+
+// WithAITimeBudgetMs 限制单步 AI 搜索最大时间预算（毫秒），便于测试环境加速。
+func WithAITimeBudgetMs(ms int32) ServerOption {
+	return func(s *Server) {
+		if ms > 0 {
+			s.aiTimeBudgetMs = ms
+		}
+	}
+}
+
+// Server 承载 WebSocket 接入、Hub 会话管理、Router 指令分发、匹配撮合、聊天、排行榜、商城换肤与 C++ 引擎对接。
 type Server struct {
 	hub      *Hub
 	router   *Router
 	battle   rpc.BattleBackend
+	ai       rpc.AIBackend
 	upgrader websocket.Upgrader
 
 	tokens      *lobby.TokenManager
@@ -236,10 +265,12 @@ type Server struct {
 	matchPool   *match.Pool
 	chat        *lobby.ChatService
 	leaderboard lobby.LeaderboardStore
+	shop        *shop.Service
 
 	readTimeout      time.Duration
 	botThinkMin      time.Duration
 	botThinkMax      time.Duration
+	aiTimeBudgetMs   int32
 	estimatedWaitSec int32
 	nextRoomSeq      atomic.Int64
 
@@ -270,6 +301,7 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		matchPool:        match.NewPool(),
 		chat:             lobby.NewChatService(),
 		leaderboard:      lobby.NewMemoryLeaderboard(),
+		shop:             shop.NewService(),
 		readTimeout:      defaultReadTimeout,
 		botThinkMin:      defaultBotThinkMin,
 		botThinkMax:      defaultBotThinkMax,
@@ -291,6 +323,12 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
+		}
+	}
+	// 当 BattleBackend 本身同时实现 AIBackend（如 SubprocessBattleClient）时自动复用。
+	if s.ai == nil && battle != nil {
+		if aiBackend, ok := battle.(rpc.AIBackend); ok {
+			s.ai = aiBackend
 		}
 	}
 
@@ -361,6 +399,9 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdRoomSnapshotReq, s.handleRoomSnapshot)
 	s.router.Handle(CmdMoveReq, s.handleMove)
 	s.router.Handle(CmdResignReq, s.handleResign)
+	s.router.Handle(CmdShopListReq, s.handleShopList)
+	s.router.Handle(CmdShopBuyReq, s.handleShopBuy)
+	s.router.Handle(CmdSkinEquipReq, s.handleSkinEquip)
 }
 
 // ServeWS 处理单个客户端的 WebSocket 升级与读写主循环。
@@ -490,6 +531,8 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	s.syncUserToLeaderboard(ctx, user)
 
 	activeRoom := s.roomOfUID(user.UID)
+	points := s.userPoints(ctx, user.UID)
+	loadout := s.userSkinLoadout(ctx, user.UID)
 	frame, err := MarshalEnvelope(CmdLoginResp, seq, ErrOK, "", LoginResp{
 		UID:       user.UID,
 		Nickname:  user.Nickname,
@@ -498,6 +541,8 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		RankTitle: match.RankTitle(user.ELO),
 		Wins:      user.Wins,
 		Losses:    user.Losses,
+		Points:    points,
+		Skins:     loadout,
 		RoomID:    activeRoom,
 	})
 	if err != nil {
@@ -509,6 +554,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	if activeRoom != "" && s.battle != nil {
 		_ = s.battle.UpdatePresence(ctx, activeRoom, user.UID, true)
 		if snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID); snapErr == nil && snap != nil {
+			s.attachSnapshotSkins(ctx, snap)
 			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", snap); mErr == nil {
 				_ = sess.Send(snapFrame)
 			}
@@ -528,7 +574,7 @@ func (s *Server) handleHeartbeat(_ context.Context, sess Session, seq uint64, _ 
 	return nil
 }
 
-func (s *Server) handleMatchStart(_ context.Context, sess Session, seq uint64, payload []byte) error {
+func (s *Server) handleMatchStart(ctx context.Context, sess Session, seq uint64, payload []byte) error {
 	if sess.UID() == 0 {
 		s.sendError(sess, CmdMatchStartResp, seq, ErrUnauthorized, "please login first")
 		return nil
@@ -555,6 +601,12 @@ func (s *Server) handleMatchStart(_ context.Context, sess Session, seq uint64, p
 	}
 
 	user := s.users.EnsureUser(sess.UID(), sess.Nickname())
+
+	// PvE 人机模式：跳过排位队列，直接开局对接 C++ 多线程揭棋 AI 引擎。
+	if req.MatchType == MatchTypePvEAI {
+		return s.startPvERoom(ctx, sess, seq, user, mode, req.AIDifficulty)
+	}
+
 	err := s.matchPool.Enqueue(&match.Ticket{
 		UID:      user.UID,
 		Nickname: user.Nickname,
@@ -579,6 +631,89 @@ func (s *Server) handleMatchStart(_ context.Context, sess Session, seq uint64, p
 	}
 	_ = sess.Send(frame)
 	return nil
+}
+
+func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, user lobby.User, mode rpc.GameMode, diff rpc.AIDifficulty) error {
+	if diff < rpc.AIDifficultyEasy || diff > rpc.AIDifficultyMaster {
+		diff = rpc.AIDifficultyMedium
+	}
+	s.matchPool.Cancel(user.UID)
+
+	var roomID string
+	for {
+		candidate := fmt.Sprintf("PVE-%04d", s.nextRoomSeq.Add(1))
+		if s.reserveRoom(candidate, user.UID) {
+			roomID = candidate
+			break
+		}
+	}
+	matchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
+	botUID := -(900000 + s.nextRoomSeq.Add(1))
+	botNick, botELO := aiOpponentProfile(diff)
+
+	snap, err := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
+		RoomID:        roomID,
+		MatchID:       matchID,
+		Mode:          mode,
+		RedUID:        user.UID,
+		RedNickname:   user.Nickname,
+		BlackUID:      botUID,
+		BlackNickname: botNick,
+	})
+	if err != nil {
+		s.releaseRoomReservation(roomID)
+		s.sendError(sess, CmdMatchStartResp, seq, ErrInternal, err.Error())
+		return nil
+	}
+
+	s.bindRoom(roomID, &roomBinding{
+		matchID:    matchID,
+		redUID:     user.UID,
+		blackUID:   botUID,
+		redELO:     user.ELO,
+		blackELO:   botELO,
+		blackIsBot: true,
+	})
+	s.attachSnapshotSkins(ctx, snap)
+
+	if frame, mErr := MarshalEnvelope(CmdMatchStartResp, seq, ErrOK, "", MatchStartResp{
+		EstimatedWaitSec: 0,
+		QueueSize:        0,
+	}); mErr == nil {
+		_ = sess.Send(frame)
+	}
+
+	foundNotify := MatchFoundNotify{
+		RoomID:   roomID,
+		MatchID:  matchID,
+		Mode:     mode,
+		YourSide: rpc.SideRed,
+		Opponent: MatchOpponent{
+			UID:       botUID,
+			Nickname:  botNick,
+			ELO:       botELO,
+			RankTitle: match.RankTitle(botELO),
+			IsBot:     true,
+		},
+	}
+	if frame, mErr := MarshalEnvelope(CmdMatchFoundNotify, 0, ErrOK, "", foundNotify); mErr == nil {
+		_ = sess.Send(frame)
+	}
+
+	s.broadcastRoomSnapshot(roomID, 0, snap)
+	s.startBotForRoom(roomID, botUID, rpc.SideBlack, diff)
+	return nil
+}
+
+func aiOpponentProfile(diff rpc.AIDifficulty) (nickname string, elo int32) {
+	switch diff {
+	case rpc.AIDifficultyEasy:
+		return "揭棋AI·入门", 1100
+	case rpc.AIDifficultyMaster:
+		return "揭棋AI·大师", 1800
+	default:
+		return "揭棋AI·进阶", 1400
+	}
 }
 
 func (s *Server) handleMatchCancel(_ context.Context, sess Session, seq uint64, _ []byte) error {
@@ -692,10 +827,11 @@ func (s *Server) onMatchFound(res match.Result) {
 		}
 	}
 
+	s.attachSnapshotSkins(ctx, snap)
 	s.broadcastRoomSnapshot(res.RoomID, 0, snap)
 
 	if res.BlackIsBot {
-		s.startBotForRoom(res.RoomID, res.BlackUID, rpc.SideBlack)
+		s.startBotForRoom(res.RoomID, res.BlackUID, rpc.SideBlack, rpc.AIDifficultyMedium)
 	}
 }
 
@@ -864,6 +1000,7 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 		blackUID: snap.BlackPlayer.UID,
 		redELO:   redUser.ELO,
 	})
+	s.attachSnapshotSkins(ctx, snap)
 	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", snap)
 	if err != nil {
 		return err
@@ -896,6 +1033,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 			(existing.RedPlayer.UID == sess.UID() || existing.BlackPlayer.UID == sess.UID()) {
 			_ = s.battle.UpdatePresence(ctx, roomID, sess.UID(), true)
 			s.updateRoomPlayers(roomID, existing.MatchID, existing.RedPlayer.UID, existing.BlackPlayer.UID)
+			s.attachSnapshotSkins(ctx, existing)
 			frame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", existing)
 			if mErr != nil {
 				return mErr
@@ -909,6 +1047,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 
 	s.matchPool.Cancel(sess.UID())
 	s.updateRoomPlayers(roomID, snap.MatchID, snap.RedPlayer.UID, snap.BlackPlayer.UID)
+	s.attachSnapshotSkins(ctx, snap)
 	s.broadcastRoomSnapshot(roomID, seq, snap)
 	return nil
 }
@@ -941,6 +1080,7 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, err.Error())
 		return nil
 	}
+	s.attachSnapshotSkins(ctx, snap)
 	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", snap)
 	if err != nil {
 		return err
@@ -973,6 +1113,10 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		return nil
 	}
 
+	if outcome.Snapshot != nil {
+		s.updateRoomPlayers(roomID, outcome.Snapshot.MatchID, outcome.Snapshot.RedPlayer.UID, outcome.Snapshot.BlackPlayer.UID)
+		s.attachSnapshotSkins(ctx, outcome.Snapshot)
+	}
 	bc := MoveBroadcast{
 		RoomID:        roomID,
 		ActorUID:      sess.UID(),
@@ -983,9 +1127,6 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		CapturedPiece: outcome.CapturedPiece,
 		IsCheck:       outcome.IsCheck,
 		Snapshot:      outcome.Snapshot,
-	}
-	if outcome.Snapshot != nil {
-		s.updateRoomPlayers(roomID, outcome.Snapshot.MatchID, outcome.Snapshot.RedPlayer.UID, outcome.Snapshot.BlackPlayer.UID)
 	}
 	if frame, mErr := MarshalEnvelope(CmdMoveBroadcast, seq, ErrOK, "", bc); mErr == nil {
 		s.broadcastToRoom(roomID, frame)
@@ -1143,17 +1284,38 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		}
 	}
 
+	var (
+		redPointsReward   int64
+		blackPointsReward int64
+		redPoints         int64
+		blackPoints       int64
+	)
+	if s.shop != nil && info.MatchID != "" {
+		rewardCtx, rewardCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if reward, rErr := s.shop.RewardMatch(rewardCtx, info.MatchID, info.RedUID, info.BlackUID, int32(info.Winner)); rErr == nil {
+			redPointsReward = reward.RedReward
+			blackPointsReward = reward.BlackReward
+			redPoints = reward.RedTotalPoints
+			blackPoints = reward.BlackTotalPoints
+		}
+		rewardCancel()
+	}
+
 	notify := GameOverNotify{
-		RoomID:        info.RoomID,
-		MatchID:       info.MatchID,
-		RedUID:        info.RedUID,
-		BlackUID:      info.BlackUID,
-		Winner:        info.Winner,
-		Reason:        info.Reason,
-		RedELODelta:   redDelta,
-		BlackELODelta: blackDelta,
-		RedELO:        redELO,
-		BlackELO:      blackELO,
+		RoomID:            info.RoomID,
+		MatchID:           info.MatchID,
+		RedUID:            info.RedUID,
+		BlackUID:          info.BlackUID,
+		Winner:            info.Winner,
+		Reason:            info.Reason,
+		RedELODelta:       redDelta,
+		BlackELODelta:     blackDelta,
+		RedELO:            redELO,
+		BlackELO:          blackELO,
+		RedPointsReward:   redPointsReward,
+		BlackPointsReward: blackPointsReward,
+		RedPoints:         redPoints,
+		BlackPoints:       blackPoints,
 	}
 
 	frame, err := MarshalEnvelope(CmdGameOverNotify, 0, ErrOK, "", notify)
@@ -1356,4 +1518,168 @@ func (s *Server) playersOfRoom(roomID string) (int64, int64) {
 		return b.redUID, b.blackUID
 	}
 	return 0, 0
+}
+
+func (s *Server) handleShopList(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdShopListResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	var req ShopListReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdShopListResp, seq, ErrInvalidParam, "invalid shop list payload")
+			return nil
+		}
+	}
+
+	points, items, err := s.shop.ListSkins(ctx, sess.UID(), req.Category)
+	if err != nil {
+		s.sendError(sess, CmdShopListResp, seq, mapShopError(err), err.Error())
+		return nil
+	}
+	if items == nil {
+		items = []shop.SkinItem{}
+	}
+	frame, err := MarshalEnvelope(CmdShopListResp, seq, ErrOK, "", ShopListResp{
+		CurrentPoints: points,
+		Items:         items,
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+	return nil
+}
+
+func (s *Server) handleShopBuy(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdShopBuyResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	var req ShopBuyReq
+	if err := json.Unmarshal(payload, &req); err != nil {
+		s.sendError(sess, CmdShopBuyResp, seq, ErrInvalidParam, "invalid shop buy payload")
+		return nil
+	}
+	order, err := s.shop.BuySkin(ctx, shop.BuyRequest{
+		UID:           sess.UID(),
+		SkinID:        req.SkinID,
+		ClientOrderNo: req.ClientOrderNo,
+	})
+	if err != nil {
+		s.sendError(sess, CmdShopBuyResp, seq, mapShopError(err), err.Error())
+		return nil
+	}
+
+	frame, err := MarshalEnvelope(CmdShopBuyResp, seq, ErrOK, "", ShopBuyResp{
+		OrderNo:         order.OrderNo,
+		RemainingPoints: order.RemainingPoints,
+		SkinID:          order.SkinID,
+		IdempotentHit:   order.IdempotentHit,
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+	return nil
+}
+
+func (s *Server) handleSkinEquip(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdSkinEquipResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	var req SkinEquipReq
+	if err := json.Unmarshal(payload, &req); err != nil {
+		s.sendError(sess, CmdSkinEquipResp, seq, ErrInvalidParam, "invalid skin equip payload")
+		return nil
+	}
+
+	cat, loadout, err := s.shop.EquipSkin(ctx, sess.UID(), req.SkinID)
+	if err != nil {
+		s.sendError(sess, CmdSkinEquipResp, seq, mapShopError(err), err.Error())
+		return nil
+	}
+
+	rpcSkins := toRPCSkinLoadout(loadout)
+	frame, err := MarshalEnvelope(CmdSkinEquipResp, seq, ErrOK, "", SkinEquipResp{
+		SkinID:   req.SkinID,
+		Category: cat,
+		Skins:    rpcSkins,
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+
+	// 换肤后若玩家正在活跃对局房间内，立即刷新并向双方推送带最新皮肤的快照。
+	if roomID := s.roomOfUID(sess.UID()); roomID != "" && s.battle != nil {
+		if snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && snap != nil {
+			s.attachSnapshotSkins(ctx, snap)
+			s.broadcastRoomSnapshot(roomID, 0, snap)
+		}
+	}
+	return nil
+}
+
+func (s *Server) userPoints(ctx context.Context, uid int64) int64 {
+	if s.shop == nil || uid <= 0 {
+		return 0
+	}
+	pts, err := s.shop.GetPoints(ctx, uid)
+	if err != nil {
+		return 0
+	}
+	return pts
+}
+
+func (s *Server) userSkinLoadout(ctx context.Context, uid int64) rpc.SkinLoadout {
+	if s.shop == nil || uid <= 0 {
+		return toRPCSkinLoadout(shop.DefaultLoadout())
+	}
+	loadout, err := s.shop.GetLoadout(ctx, uid)
+	if err != nil {
+		return toRPCSkinLoadout(shop.DefaultLoadout())
+	}
+	return toRPCSkinLoadout(loadout)
+}
+
+func (s *Server) attachSnapshotSkins(ctx context.Context, snap *rpc.RoomSnapshot) {
+	if snap == nil {
+		return
+	}
+	if snap.RedPlayer.UID != 0 {
+		redSkins := s.userSkinLoadout(ctx, snap.RedPlayer.UID)
+		snap.RedPlayer.Skins = &redSkins
+	}
+	if snap.BlackPlayer.UID != 0 {
+		blackSkins := s.userSkinLoadout(ctx, snap.BlackPlayer.UID)
+		snap.BlackPlayer.Skins = &blackSkins
+	}
+}
+
+func toRPCSkinLoadout(l shop.Loadout) rpc.SkinLoadout {
+	return rpc.SkinLoadout{
+		BoardSkinID:   l.BoardSkinID,
+		PieceSkinID:   l.PieceSkinID,
+		AvatarFrameID: l.AvatarFrameID,
+	}
+}
+
+func mapShopError(err error) int32 {
+	switch {
+	case errors.Is(err, shop.ErrInsufficientPoints):
+		return ErrInsufficientPoints
+	case errors.Is(err, shop.ErrSkinNotFound):
+		return ErrSkinNotFound
+	case errors.Is(err, shop.ErrSkinAlreadyOwned):
+		return ErrSkinAlreadyOwned
+	case errors.Is(err, shop.ErrDuplicateOrder):
+		return ErrDuplicateOrder
+	case errors.Is(err, shop.ErrSkinNotOwned), errors.Is(err, shop.ErrInvalidParam):
+		return ErrInvalidParam
+	default:
+		return ErrInternal
+	}
 }

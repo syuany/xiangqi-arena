@@ -13,6 +13,7 @@ import (
 	"xiangqi-arena/internal/gateway"
 	"xiangqi-arena/internal/match"
 	"xiangqi-arena/internal/rpc"
+	"xiangqi-arena/internal/shop"
 )
 
 func main() {
@@ -20,15 +21,24 @@ func main() {
 	hub := gateway.NewHub()
 	router := gateway.NewRouter()
 
-	var battleBackend rpc.BattleBackend
+	var (
+		battleBackend rpc.BattleBackend
+		aiBackend     rpc.AIBackend
+	)
 	if strings.EqualFold(cfg.BattleBackend, "grpc") {
 		battleBackend = rpc.NewGRPCBattleClient(cfg.BattleGRPC)
+		aiClient := rpc.NewGRPCAIClient(cfg.AIGRPC)
+		aiBackend = aiClient
+		defer func() {
+			_ = aiClient.Close()
+		}()
 	} else {
 		bridgeClient, err := rpc.NewSubprocessBattleClient(cfg.BattleBridgeBin)
 		if err != nil {
 			log.Fatalf("[gateway] failed to start C++ battle_bridge: %v (set BATTLE_BRIDGE_BIN or build server-cpp first)", err)
 		}
 		battleBackend = bridgeClient
+		aiBackend = bridgeClient
 	}
 	defer func() {
 		_ = battleBackend.Close()
@@ -39,11 +49,14 @@ func main() {
 		fallback = match.DefaultBotFallbackAfter
 	}
 	pool := match.NewPool(match.WithBotFallbackAfter(fallback))
+	shopSvc := shop.NewService()
 
 	gwServer := gateway.NewServer(
 		hub,
 		router,
 		battleBackend,
+		gateway.WithAIBackend(aiBackend),
+		gateway.WithShopService(shopSvc),
 		gateway.WithJWTSecret(cfg.JWTSecret),
 		gateway.WithMatchPool(pool),
 		gateway.WithEstimatedWaitSec(int32(fallback/time.Second)),

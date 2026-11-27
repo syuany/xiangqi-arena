@@ -1,11 +1,21 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { BoardRenderer } from './game/boardRenderer';
 import {
+  BoardRenderer,
+  getSkinPreviewStyle,
+  resolveBoardTheme,
+  resolvePieceTheme,
+} from './game/boardRenderer';
+import {
+  AiDifficulty,
+  type AiDifficultyValue,
   type ChatBroadcast,
   ChatChannel,
   type ChatChannelValue,
   CmdId,
+  DEFAULT_BOARD_SKIN_ID,
+  DEFAULT_INITIAL_POINTS,
+  DEFAULT_PIECE_SKIN_ID,
   ErrorCode,
   GameMode,
   type GameOverNotify,
@@ -15,14 +25,22 @@ import {
   type MatchCancelResp,
   type MatchFoundNotify,
   type MatchStartResp,
+  MatchType,
   type Move,
   type MoveBroadcast,
   PieceType,
   type Position,
   type RoomSnapshot,
   RoomState,
+  type ShopBuyResp,
+  type ShopListResp,
   Side,
   type SideValue,
+  SkinCategory,
+  type SkinCategoryValue,
+  type SkinEquipResp,
+  type SkinItem,
+  type SkinLoadout,
   type WsEnvelope,
   gameOverReasonLabel,
   pieceLabel,
@@ -70,6 +88,17 @@ const myElo = ref<number>(DEFAULT_ELO);
 const myRankTitle = ref<string>('业余 3-3');
 const myWins = ref<number>(0);
 const myLosses = ref<number>(0);
+const myPoints = ref<number>(DEFAULT_INITIAL_POINTS);
+const mySkins = ref<SkinLoadout>({
+  board_skin_id: DEFAULT_BOARD_SKIN_ID,
+  piece_skin_id: DEFAULT_PIECE_SKIN_ID,
+});
+
+const selectedAiDifficulty = ref<AiDifficultyValue>(AiDifficulty.MEDIUM);
+const shopOpen = ref(false);
+const shopCategory = ref<SkinCategoryValue>(SkinCategory.UNSPECIFIED);
+const shopItems = ref<SkinItem[]>([]);
+const pendingOrderNos = ref<Record<number, string>>({});
 
 const isMatching = ref(false);
 const matchElapsedSec = ref(0);
@@ -165,6 +194,39 @@ const roomStatusText = computed(() => {
   return isCheck.value ? `${turnText} · 将军！` : turnText;
 });
 
+const visibleShopItems = computed<SkinItem[]>(() => {
+  if (shopCategory.value === SkinCategory.UNSPECIFIED) {
+    return shopItems.value;
+  }
+  return shopItems.value.filter((item) => item.category === shopCategory.value);
+});
+
+const activeBoardSkinId = computed<number>(() => {
+  if (snapshot.value) {
+    if (mySide.value === Side.RED && snapshot.value.red_player.skins?.board_skin_id) {
+      return snapshot.value.red_player.skins.board_skin_id;
+    }
+    if (mySide.value === Side.BLACK && snapshot.value.black_player.skins?.board_skin_id) {
+      return snapshot.value.black_player.skins.board_skin_id;
+    }
+  }
+  return mySkins.value.board_skin_id || DEFAULT_BOARD_SKIN_ID;
+});
+
+const redPieceSkinId = computed<number>(() => {
+  if (snapshot.value?.red_player.skins?.piece_skin_id) {
+    return snapshot.value.red_player.skins.piece_skin_id;
+  }
+  return mySkins.value.piece_skin_id || DEFAULT_PIECE_SKIN_ID;
+});
+
+const blackPieceSkinId = computed<number>(() => {
+  if (snapshot.value?.black_player.skins?.piece_skin_id) {
+    return snapshot.value.black_player.skins.piece_skin_id;
+  }
+  return mySkins.value.piece_skin_id || DEFAULT_PIECE_SKIN_ID;
+});
+
 const settlementSummary = computed(() => {
   if (!lastSettlement.value) return '';
   const over = lastSettlement.value;
@@ -177,7 +239,14 @@ const settlementSummary = computed(() => {
   const reasonText = gameOverReasonLabel(over.reason);
   const redDelta = formatSignedDelta(over.red_elo_delta ?? 0);
   const blackDelta = formatSignedDelta(over.black_elo_delta ?? 0);
-  return `${winText}（${reasonText}） · 红方 ELO ${redDelta} / 黑方 ELO ${blackDelta}`;
+  const myReward =
+    myUid.value === over.red_uid
+      ? over.red_points_reward ?? 0
+      : myUid.value === over.black_uid
+        ? over.black_points_reward ?? 0
+        : 0;
+  const rewardPart = myReward > 0 ? ` · 本局奖励 +${myReward} 积分` : '';
+  return `${winText}（${reasonText}） · 红方 ELO ${redDelta} / 黑方 ELO ${blackDelta}${rewardPart}`;
 });
 
 function formatSignedDelta(delta: number): string {
@@ -220,7 +289,7 @@ function syncClocksFromSnapshot(snap: RoomSnapshot): void {
 function redrawBoard(): void {
   if (!renderer) return;
   if (!snapshot.value) {
-    renderer.drawEmptyBoard(perspective.value);
+    renderer.drawEmptyBoard(perspective.value, activeBoardSkinId.value);
     return;
   }
   renderer.render({
@@ -230,7 +299,63 @@ function redrawBoard(): void {
     perspective: perspective.value,
     isCheck: isCheck.value,
     checkedSide: snapshot.value.current_turn,
+    boardSkinId: activeBoardSkinId.value,
+    redPieceSkinId: redPieceSkinId.value,
+    blackPieceSkinId: blackPieceSkinId.value,
   });
+}
+
+function generateClientOrderNo(skinId: number): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `ord-${skinId}-${crypto.randomUUID()}`;
+  }
+  const suffix = Math.floor(Math.random() * 1_000_000_000);
+  return `ord-${skinId}-${Date.now()}-${suffix}`;
+}
+
+function requestShopList(): void {
+  if (!wsClient.isOpen() || !loggedIn.value) return;
+  wsClient.send(CmdId.SHOP_LIST_REQ, { category: SkinCategory.UNSPECIFIED });
+}
+
+function openShopDrawer(): void {
+  if (!loggedIn.value) return;
+  shopOpen.value = true;
+  requestShopList();
+}
+
+function handleBuySkin(skinId: number): void {
+  if (!loggedIn.value) return;
+  const existingOrder = pendingOrderNos.value[skinId];
+  const orderNo = existingOrder || generateClientOrderNo(skinId);
+  pendingOrderNos.value = { ...pendingOrderNos.value, [skinId]: orderNo };
+  wsClient.send(CmdId.SHOP_BUY_REQ, {
+    skin_id: skinId,
+    client_order_no: orderNo,
+  });
+}
+
+function handleEquipSkin(skinId: number): void {
+  if (!loggedIn.value) return;
+  wsClient.send(CmdId.SKIN_EQUIP_REQ, { skin_id: skinId });
+}
+
+function difficultyLabel(diff: AiDifficultyValue): string {
+  switch (diff) {
+    case AiDifficulty.EASY:
+      return '入门';
+    case AiDifficulty.MASTER:
+      return '大师';
+    default:
+      return '进阶';
+  }
+}
+
+function skinLoadoutLabel(skins?: SkinLoadout): string {
+  if (!skins) return '';
+  const board = resolveBoardTheme(skins.board_skin_id).name;
+  const piece = resolvePieceTheme(skins.piece_skin_id).name;
+  return `${board} / ${piece}`;
 }
 
 function requestLeaderboard(): void {
@@ -252,6 +377,9 @@ function handleEnvelope(env: WsEnvelope): void {
       isMatching.value = false;
       stopMatchTimer();
     }
+    if (env.cmd === CmdId.SHOP_BUY_REQ || env.cmd === CmdId.SHOP_BUY_RESP) {
+      pendingOrderNos.value = {};
+    }
     appendLog(`提示(${env.code}): ${env.message || '操作失败'}`);
     return;
   }
@@ -266,12 +394,20 @@ function handleEnvelope(env: WsEnvelope): void {
       myRankTitle.value = data.rank_title;
       myWins.value = data.wins;
       myLosses.value = data.losses;
+      myPoints.value = data.points ?? DEFAULT_INITIAL_POINTS;
+      if (data.skins) {
+        mySkins.value = { ...data.skins };
+      }
       nicknameInput.value = data.nickname;
       loggedIn.value = true;
       sessionStorage.setItem(STORAGE_JWT_KEY, data.token);
       sessionStorage.setItem(STORAGE_NICKNAME_KEY, data.nickname);
-      appendLog(`登录成功：${data.nickname} (${data.rank_title} · ELO ${data.elo})`);
+      appendLog(
+        `登录成功：${data.nickname} (${data.rank_title} · ELO ${data.elo} · 积分 ${myPoints.value})`,
+      );
       requestLeaderboard();
+      requestShopList();
+      redrawBoard();
       if (data.room_id) {
         joinRoomIdInput.value = data.room_id;
         wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, { room_id: data.room_id });
@@ -281,10 +417,15 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.MATCH_START_RESP: {
       const resp = env.payload as MatchStartResp;
-      isMatching.value = true;
-      matchEstimatedSec.value = resp.estimated_wait_sec;
-      startMatchTimer();
-      appendLog(`已进入在线匹配队列（当前排队 ${resp.queue_size} 人）`);
+      if (resp.estimated_wait_sec > 0) {
+        isMatching.value = true;
+        matchEstimatedSec.value = resp.estimated_wait_sec;
+        startMatchTimer();
+        appendLog(`已进入在线匹配队列（当前排队 ${resp.queue_size} 人）`);
+      } else {
+        isMatching.value = false;
+        stopMatchTimer();
+      }
       break;
     }
 
@@ -406,12 +547,22 @@ function handleEnvelope(env: WsEnvelope): void {
           game_over_reason: over.reason,
         };
       }
-      if (myUid.value === over.red_uid && over.red_elo !== undefined) {
-        myElo.value = over.red_elo;
+      if (myUid.value === over.red_uid) {
+        if (over.red_elo !== undefined) {
+          myElo.value = over.red_elo;
+        }
+        if (over.red_points !== undefined && over.red_points > 0) {
+          myPoints.value = over.red_points;
+        }
         if (over.winner === Side.RED) myWins.value += 1;
         else if (over.winner === Side.BLACK) myLosses.value += 1;
-      } else if (myUid.value === over.black_uid && over.black_elo !== undefined) {
-        myElo.value = over.black_elo;
+      } else if (myUid.value === over.black_uid) {
+        if (over.black_elo !== undefined) {
+          myElo.value = over.black_elo;
+        }
+        if (over.black_points !== undefined && over.black_points > 0) {
+          myPoints.value = over.black_points;
+        }
         if (over.winner === Side.BLACK) myWins.value += 1;
         else if (over.winner === Side.RED) myLosses.value += 1;
       }
@@ -423,10 +574,55 @@ function handleEnvelope(env: WsEnvelope): void {
           : myUid.value === over.black_uid
             ? over.black_elo_delta ?? 0
             : 0;
+      const myReward =
+        myUid.value === over.red_uid
+          ? over.red_points_reward ?? 0
+          : myUid.value === over.black_uid
+            ? over.black_points_reward ?? 0
+            : 0;
       appendLog(
-        `终局：${winText}（${gameOverReasonLabel(over.reason)}），我的 ELO ${formatSignedDelta(myDelta)}`,
+        `终局：${winText}（${gameOverReasonLabel(over.reason)}），ELO ${formatSignedDelta(myDelta)}，积分 +${myReward}`,
       );
       requestLeaderboard();
+      requestShopList();
+      redrawBoard();
+      break;
+    }
+
+    case CmdId.SHOP_LIST_RESP: {
+      const resp = env.payload as ShopListResp;
+      myPoints.value = resp.current_points;
+      shopItems.value = resp.items || [];
+      const equippedBoard = shopItems.value.find(
+        (i) => i.category === SkinCategory.BOARD && i.equipped,
+      );
+      const equippedPiece = shopItems.value.find(
+        (i) => i.category === SkinCategory.PIECE && i.equipped,
+      );
+      mySkins.value = {
+        board_skin_id: equippedBoard?.skin_id ?? mySkins.value.board_skin_id,
+        piece_skin_id: equippedPiece?.skin_id ?? mySkins.value.piece_skin_id,
+      };
+      redrawBoard();
+      break;
+    }
+
+    case CmdId.SHOP_BUY_RESP: {
+      const resp = env.payload as ShopBuyResp;
+      myPoints.value = resp.remaining_points;
+      const nextPending = { ...pendingOrderNos.value };
+      delete nextPending[resp.skin_id];
+      pendingOrderNos.value = nextPending;
+      appendLog(`兑换成功（订单 ${resp.order_no}），剩余积分 ${resp.remaining_points}`);
+      requestShopList();
+      break;
+    }
+
+    case CmdId.SKIN_EQUIP_RESP: {
+      const resp = env.payload as SkinEquipResp;
+      mySkins.value = { ...resp.skins };
+      appendLog(`已装备新皮肤 (#${resp.skin_id})，棋盘视觉已实时刷新`);
+      requestShopList();
       redrawBoard();
       break;
     }
@@ -477,7 +673,25 @@ function handleLogin(): void {
 
 function handleStartMatch(): void {
   if (!loggedIn.value || isMatching.value || hasActiveRoom.value) return;
-  wsClient.send(CmdId.MATCH_START_REQ, { mode: GameMode.JIEQI });
+  wsClient.send(CmdId.MATCH_START_REQ, {
+    mode: GameMode.JIEQI,
+    match_type: MatchType.RANKED_PVP,
+  });
+}
+
+function handleStartPvE(): void {
+  if (!loggedIn.value || isMatching.value || hasActiveRoom.value) return;
+  lastMove.value = null;
+  isCheck.value = false;
+  lastSettlement.value = null;
+  appendLog(
+    `发起 C++ 揭棋 AI 人机对战（难度：${difficultyLabel(selectedAiDifficulty.value)}）`,
+  );
+  wsClient.send(CmdId.MATCH_START_REQ, {
+    mode: GameMode.JIEQI,
+    match_type: MatchType.PVE_AI,
+    ai_difficulty: selectedAiDifficulty.value,
+  });
 }
 
 function handleCancelMatch(): void {
@@ -570,7 +784,7 @@ function handleBoardClick(ev: MouseEvent): void {
   }
 }
 
-watch([perspective], () => {
+watch([perspective, activeBoardSkinId, redPieceSkinId, blackPieceSkinId], () => {
   redrawBoard();
 });
 
@@ -631,7 +845,11 @@ onBeforeUnmount(() => {
           <span>{{ myRankTitle }}</span>
           <span>ELO {{ myElo }}</span>
           <span>{{ myWins }}胜 {{ myLosses }}负</span>
+          <span class="points-tag">积分 {{ myPoints }}</span>
         </div>
+        <button v-if="loggedIn" class="btn shop-btn" @click="openShopDrawer">
+          积分商城
+        </button>
         <div class="status-pill" :data-status="connStatus">
           <span class="dot" />
           <span>{{ statusDetail }}</span>
@@ -668,6 +886,26 @@ onBeforeUnmount(() => {
         <span v-if="isMatching" class="match-hint">
           约 {{ matchEstimatedSec }}s 无人匹配将自动安排拟人化棋友对局
         </span>
+
+        <span class="divider">|</span>
+
+        <label class="pve-label">人机对战</label>
+        <select
+          v-model.number="selectedAiDifficulty"
+          class="input select-input"
+          :disabled="isMatching || hasActiveRoom"
+        >
+          <option :value="AiDifficulty.EASY">入门 AI</option>
+          <option :value="AiDifficulty.MEDIUM">进阶 AI</option>
+          <option :value="AiDifficulty.MASTER">大师 AI (多线程)</option>
+        </select>
+        <button
+          class="btn pve-btn"
+          :disabled="isMatching || hasActiveRoom"
+          @click="handleStartPvE"
+        >
+          人机开局
+        </button>
 
         <span class="divider">|</span>
 
@@ -722,6 +960,9 @@ onBeforeUnmount(() => {
               <span class="online-tag" :class="{ off: snapshot && !snapshot.red_player.online }">
                 {{ !snapshot ? '-' : snapshot.red_player.online ? '在线' : '掉线中' }}
               </span>
+              <div v-if="snapshot?.red_player.skins" class="skin-sub">
+                {{ skinLoadoutLabel(snapshot.red_player.skins) }}
+              </div>
             </div>
             <div class="clock">
               步时 {{ formatMs(redStepLeftMs) }} / 局时 {{ formatMs(redTotalLeftMs) }}
@@ -745,6 +986,9 @@ onBeforeUnmount(() => {
                       : '掉线中'
                 }}
               </span>
+              <div v-if="snapshot?.black_player.skins" class="skin-sub">
+                {{ skinLoadoutLabel(snapshot.black_player.skins) }}
+              </div>
             </div>
             <div class="clock">
               步时 {{ formatMs(blackStepLeftMs) }} / 局时 {{ formatMs(blackTotalLeftMs) }}
@@ -888,6 +1132,84 @@ onBeforeUnmount(() => {
         </table>
       </div>
     </section>
+
+    <div v-if="shopOpen" class="shop-overlay" @click.self="shopOpen = false">
+      <section class="shop-drawer">
+        <div class="shop-header">
+          <div>
+            <h2>积分商城与皮肤工坊</h2>
+            <p class="shop-sub">当前积分余额：<strong>{{ myPoints }}</strong>（胜 +100 / 和 +40 / 负 +20）</p>
+          </div>
+          <button class="btn small-btn" @click="shopOpen = false">关闭</button>
+        </div>
+
+        <div class="tab-group shop-tabs">
+          <button
+            class="tab-btn"
+            :class="{ active: shopCategory === SkinCategory.UNSPECIFIED }"
+            @click="shopCategory = SkinCategory.UNSPECIFIED"
+          >
+            全部皮肤
+          </button>
+          <button
+            class="tab-btn"
+            :class="{ active: shopCategory === SkinCategory.BOARD }"
+            @click="shopCategory = SkinCategory.BOARD"
+          >
+            棋盘主题
+          </button>
+          <button
+            class="tab-btn"
+            :class="{ active: shopCategory === SkinCategory.PIECE }"
+            @click="shopCategory = SkinCategory.PIECE"
+          >
+            棋子材质
+          </button>
+          <button class="btn small-btn" @click="requestShopList">刷新</button>
+        </div>
+
+        <div class="skin-grid">
+          <article
+            v-for="item in visibleShopItems"
+            :key="item.skin_id"
+            class="skin-card"
+            :class="{ equipped: item.equipped }"
+          >
+            <div
+              class="skin-swatch"
+              :class="{ round: item.category === SkinCategory.PIECE }"
+              :style="getSkinPreviewStyle(item.skin_id)"
+            >
+              <span>{{ item.category === SkinCategory.BOARD ? '楚河' : '帅' }}</span>
+            </div>
+            <div class="skin-meta">
+              <div class="skin-name">{{ item.name }}</div>
+              <div class="skin-price">
+                {{ item.price_points === 0 ? '默认免费' : `${item.price_points} 积分` }}
+              </div>
+            </div>
+            <div class="skin-actions">
+              <span v-if="item.equipped" class="equipped-badge">已装备</span>
+              <button
+                v-else-if="item.owned"
+                class="btn primary small-btn"
+                @click="handleEquipSkin(item.skin_id)"
+              >
+                装备
+              </button>
+              <button
+                v-else
+                class="btn match-btn small-btn"
+                :disabled="myPoints < item.price_points"
+                @click="handleBuySkin(item.skin_id)"
+              >
+                {{ myPoints < item.price_points ? '积分不足' : '立即兑换' }}
+              </button>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
   </main>
 </template>
 
@@ -1271,5 +1593,137 @@ onBeforeUnmount(() => {
 }
 .muted {
   color: #9ca3af;
+}
+.points-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  font-weight: 700;
+}
+.btn.shop-btn {
+  background: #d97706;
+  border-color: #d97706;
+  color: #ffffff;
+  font-weight: 600;
+}
+.btn.pve-btn {
+  background: #7c3aed;
+  border-color: #7c3aed;
+  color: #ffffff;
+  font-weight: 600;
+}
+.pve-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #4b5563;
+}
+.select-input {
+  background: #ffffff;
+}
+.skin-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #6b7280;
+}
+.shop-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 40;
+}
+.shop-drawer {
+  width: min(460px, 94vw);
+  height: 100%;
+  background: #ffffff;
+  padding: 20px;
+  box-shadow: -8px 0 32px rgba(15, 23, 42, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+.shop-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.shop-header h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.shop-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #4b5563;
+}
+.shop-tabs {
+  align-items: center;
+}
+.skin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 12px;
+}
+.skin-card {
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  background: #fafafa;
+}
+.skin-card.equipped {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+.skin-swatch {
+  width: 84px;
+  height: 58px;
+  border-radius: 8px;
+  border: 2px solid;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: 'KaiTi', 'STKaiti', serif;
+  font-weight: 700;
+  font-size: 18px;
+  color: #1f2937;
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.14);
+}
+.skin-swatch.round {
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+}
+.skin-meta {
+  text-align: center;
+}
+.skin-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+.skin-price {
+  font-size: 12px;
+  color: #b45309;
+  margin-top: 2px;
+}
+.skin-actions {
+  display: flex;
+  justify-content: center;
+}
+.equipped-badge {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #dbeafe;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 600;
 }
 </style>
