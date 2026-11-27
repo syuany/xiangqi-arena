@@ -31,6 +31,10 @@ class BattleServiceImpl final
                           const xiangqi::internal::CreateRoomReq* request,
                           xiangqi::internal::CreateRoomResp* response) override;
 
+  grpc::Status JoinRoom(grpc::ServerContext* context,
+                        const xiangqi::internal::JoinRoomReq* request,
+                        xiangqi::internal::JoinRoomResp* response) override;
+
   grpc::Status GetSnapshot(
       grpc::ServerContext* context,
       const xiangqi::internal::GetSnapshotReq* request,

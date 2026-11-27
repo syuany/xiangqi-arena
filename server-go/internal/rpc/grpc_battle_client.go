@@ -154,8 +154,23 @@ func (c *GRPCBattleClient) CreateRoom(ctx context.Context, p CreateRoomParams) (
 }
 
 func (c *GRPCBattleClient) JoinRoom(ctx context.Context, roomID string, uid int64, nickname string) (*RoomSnapshot, error) {
-	_, _, _, _ = ctx, roomID, uid, nickname
-	return nil, errors.New("JoinRoom RPC is not defined in battle_service.proto; create matched rooms with both players")
+	if c.client == nil {
+		return nil, errors.New("grpc battle client not connected")
+	}
+	resp, err := c.client.JoinRoom(ctx, &internalpb.JoinRoomReq{
+		RoomId: roomID,
+		Player: &commonpb.PlayerInfo{
+			Uid:      uid,
+			Nickname: nickname,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.GetCode() != commonpb.ErrorCode_ERR_OK {
+		return nil, errors.New(resp.GetMessage())
+	}
+	return c.GetSnapshot(ctx, roomID, uid)
 }
 
 func (c *GRPCBattleClient) GetSnapshot(ctx context.Context, roomID string, viewerUID int64) (*RoomSnapshot, error) {

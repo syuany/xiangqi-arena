@@ -69,6 +69,10 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	if cfg.StaticDir != "" {
+		log.Printf("[gateway] serving H5 static assets from %s on /", cfg.StaticDir)
+		mux.Handle("/", http.FileServer(http.Dir(cfg.StaticDir)))
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.GatewayAddr,

@@ -5,6 +5,7 @@ import "os"
 // Config 汇总各 Go 微服务基础运行配置（后续可扩展 YAML / Viper / Etcd）。
 type Config struct {
 	GatewayAddr     string
+	StaticDir       string // 可选：H5 静态资源目录（如 web-client/dist），非空时由 Gateway 同端口托管
 	MatchAddr       string
 	LobbyAddr       string
 	ShopAddr        string
@@ -23,6 +24,7 @@ type Config struct {
 func LoadFromEnv() Config {
 	return Config{
 		GatewayAddr:     getEnv("GATEWAY_ADDR", ":8080"),
+		StaticDir:       getEnv("STATIC_DIR", ""),
 		MatchAddr:       getEnv("MATCH_ADDR", ":8081"),
 		LobbyAddr:       getEnv("LOBBY_ADDR", ":8082"),
 		ShopAddr:        getEnv("SHOP_ADDR", ":8083"),

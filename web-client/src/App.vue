@@ -67,10 +67,16 @@ const MATCH_TIER_MAX_RADIUS = 300;
 const RANDOM_NICK_MIN = 1000;
 const RANDOM_NICK_SPAN = 9000;
 
-const defaultWsUrl =
-  typeof window !== 'undefined'
-    ? `ws://${window.location.hostname || 'localhost'}:8080/ws`
-    : 'ws://localhost:8080/ws';
+const defaultWsUrl = (() => {
+  if (typeof window === 'undefined') {
+    return 'ws://localhost:8080/ws';
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+  if (window.location.port === '5173') {
+    return `${proto}://${window.location.hostname || 'localhost'}:8080/ws`;
+  }
+  return `${proto}://${window.location.host}/ws`;
+})();
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 let renderer: BoardRenderer | null = null;

@@ -147,6 +147,33 @@ grpc::Status BattleServiceImpl::CreateRoom(
   return grpc::Status::OK;
 }
 
+grpc::Status BattleServiceImpl::JoinRoom(
+    grpc::ServerContext* /*context*/,
+    const xiangqi::internal::JoinRoomReq* request,
+    xiangqi::internal::JoinRoomResp* response) {
+  auto room = room_manager_->FindRoom(request->room_id());
+  if (!room) {
+    response->set_code(xiangqi::common::ERR_ROOM_NOT_FOUND);
+    response->set_message("room not found");
+    return grpc::Status::OK;
+  }
+
+  RoomPlayer player{};
+  player.uid = request->player().uid();
+  player.nickname = request->player().nickname();
+  player.is_bot = request->player().is_bot();
+
+  std::string reason;
+  if (!room->JoinPlayer(player, &reason)) {
+    response->set_code(xiangqi::common::ERR_INVALID_PARAM);
+    response->set_message(reason);
+    return grpc::Status::OK;
+  }
+  response->set_code(xiangqi::common::ERR_OK);
+  response->set_message("ok");
+  return grpc::Status::OK;
+}
+
 grpc::Status BattleServiceImpl::GetSnapshot(
     grpc::ServerContext* /*context*/,
     const xiangqi::internal::GetSnapshotReq* request,

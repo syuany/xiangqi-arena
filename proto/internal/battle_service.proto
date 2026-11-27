@@ -12,6 +12,9 @@ service BattleService {
   // Match 服在撮合成功后调用，在 C++ 房间服创建对局并洗牌
   rpc CreateRoom(CreateRoomReq) returns (CreateRoomResp);
 
+  // 第二名玩家加入等待中的手动房间
+  rpc JoinRoom(JoinRoomReq) returns (JoinRoomResp);
+
   // 玩家进房或断线重连时拉取脱敏全量局面快照
   rpc GetSnapshot(GetSnapshotReq) returns (GetSnapshotResp);
 
@@ -40,6 +43,16 @@ message CreateRoomReq {
 }
 
 message CreateRoomResp {
+  xiangqi.common.ErrorCode code = 1;
+  string message = 2;
+}
+
+message JoinRoomReq {
+  string room_id = 1;
+  xiangqi.common.PlayerInfo player = 2;
+}
+
+message JoinRoomResp {
   xiangqi.common.ErrorCode code = 1;
   string message = 2;
 }
