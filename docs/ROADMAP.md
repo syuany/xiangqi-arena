@@ -1,12 +1,12 @@
 # Xiangqi Arena 6 周开发与 Linux 压测路线图
 
 ## Week 1 ~ 2：核心主干跑通（MVP）
-- [ ] 在 Linux / WSL 环境运行 `./scripts/dev_linux_deps.sh` 并执行 `make proto` 生成 Go/C++ 桩代码
-- [ ] 实现 `server-cpp/engine/src/jieqi_logic.cpp`：密码学洗牌、暗子初位走法（按所在位置兵种走子）、翻子后按真实身份走子、将军/将死判定、Fog-of-War 快照脱敏
-- [ ] 补全 `server-cpp/tests/jieqi_logic_test.cpp` 单元测试并用 ASan 跑通
-- [ ] 实现 `server-cpp/battle` 房间状态机与 gRPC `CreateRoom / JoinRoom / SubmitMove / GetSnapshot`
-- [ ] 实现 `server-go/cmd/gateway` WebSocket 接入、Protobuf 编解码与 gRPC 转发
-- [ ] 实现 `web-client` 基础 Canvas 棋盘与双人开房对战，抓包验证暗子不会泄露
+- [x] 在 Linux 环境（Ubuntu 24.04）跑通 `./scripts/gen_proto.sh`（`make proto`）生成 Go/C++ 桩代码并验证 `-DENABLE_GRPC=ON` 编译
+- [x] 实现 `server-cpp/engine/src/jieqi_logic.cpp`：密码学洗牌（Linux `getrandom(2)` / 跨平台回退）、暗子初位走法（按所在位置兵种走子）、翻子后按真实身份走子、送将拦截、将军/将死/困毙判定、Fog-of-War 快照脱敏
+- [x] 补全 `server-cpp/tests/jieqi_logic_test.cpp` 与 `room_manager_test.cpp` 单元测试并在 Linux 下通过 ASan + UBSan 零内存错误校验
+- [x] 实现 `server-cpp/battle` 房间状态机（`WAITING/PLAYING/FINISHED`、30s 步时与 60s 掉线定时器）、gRPC `BattleServiceImpl`（`CreateRoom / GetSnapshot / SubmitMove / Resign / UpdatePresence / StreamRoomEvents`）与跨平台 JSON-Line `battle_bridge`
+- [x] 实现 `server-go/cmd/gateway` WebSocket 接入、心跳、顶号踢人、断线重连快照恢复以及 `SubprocessBattleClient` / `GRPCBattleClient` (`-tags grpcproto`) 双后端转发（当前 WS 采用 JSON Envelope，后续可按需切二进制 Protobuf Envelope）
+- [x] 实现 `web-client` 9x10 Canvas 棋盘（九宫斜线、楚河汉界、明暗子、选中高亮、上一步轨迹）与双人开房实时对战，端到端验证暗子严格脱敏为 `kHidden` 不会泄露
 
 ## Week 3：核心业务闭环与高可用边界
 - [ ] `server-cpp/common/timing_wheel.hpp` 落地 Linux `epoll` + `timerfd` 时间轮（每步 30s、局时 10min、断线 60s 判负）

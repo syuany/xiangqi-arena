@@ -1,36 +1,125 @@
-// WebSocket 二进制帧客户端骨架：后续接入 Protobuf Envelope 编解码、心跳保活与断线自动重连。
+import { CmdId, type WsEnvelope } from '../game/types';
+
+export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'kicked';
+
+export interface WsClientCallbacks {
+  onStatusChange: (status: ConnectionStatus, detail?: string) => void;
+  onEnvelope: (env: WsEnvelope) => void;
+}
+
+// WebSocket JSON Envelope 客户端：支持心跳保活、指数退避自动重连与顶号停止重连
 export class WsClient {
   private ws: WebSocket | null = null;
   private heartbeatTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private seq = 0;
+  private url = '';
+  private shouldReconnect = false;
+  private reconnectAttempt = 0;
 
-  constructor(private readonly url: string) {}
+  constructor(private readonly callbacks: WsClientCallbacks) {}
 
-  connect(onBinaryFrame: (data: ArrayBuffer) => void): void {
-    this.ws = new WebSocket(this.url);
-    this.ws.binaryType = 'arraybuffer';
+  connect(url: string): void {
+    this.url = url;
+    this.shouldReconnect = true;
+    this.reconnectAttempt = 0;
+    this.openSocket();
+  }
 
-    this.ws.onopen = () => {
-      // TODO: 发送 LoginReq 并开启 15s HeartbeatReq 定时任务
+  disconnect(reasonStatus: ConnectionStatus = 'disconnected', detail?: string): void {
+    this.shouldReconnect = false;
+    this.clearTimers();
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      sock.onclose = null;
+      sock.onerror = null;
+      sock.onmessage = null;
+      sock.close();
+    }
+    this.callbacks.onStatusChange(reasonStatus, detail);
+  }
+
+  isOpen(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  send<T>(cmd: number, payload?: T): number {
+    const nextSeq = ++this.seq;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return 0;
+    }
+    const env: WsEnvelope<T> = {
+      cmd,
+      seq: nextSeq,
+      timestamp_ms: Date.now(),
+      code: 0,
+      payload,
+    };
+    this.ws.send(JSON.stringify(env));
+    return nextSeq;
+  }
+
+  private openSocket(): void {
+    this.clearTimers();
+    this.callbacks.onStatusChange('connecting', `正在连接 ${this.url}`);
+
+    const sock = new WebSocket(this.url);
+    this.ws = sock;
+
+    sock.onopen = () => {
+      if (this.ws !== sock) return;
+      this.reconnectAttempt = 0;
+      this.callbacks.onStatusChange('connected', `已连接 ${this.url}`);
+      this.heartbeatTimer = window.setInterval(() => {
+        this.send(CmdId.HEARTBEAT_REQ, {});
+      }, 15000);
     };
 
-    this.ws.onmessage = (ev: MessageEvent) => {
-      if (ev.data instanceof ArrayBuffer) {
-        onBinaryFrame(ev.data);
+    sock.onmessage = (ev: MessageEvent) => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const env = JSON.parse(ev.data) as WsEnvelope;
+        if (env.cmd === CmdId.KICK_OUT_NOTIFY) {
+          this.disconnect('kicked', env.message || '账号在其他设备登录，已被强制下线');
+        }
+        this.callbacks.onEnvelope(env);
+      } catch {
+        // 忽略非法帧
       }
     };
 
-    this.ws.onclose = () => {
-      if (this.heartbeatTimer !== null) {
-        window.clearInterval(this.heartbeatTimer);
-        this.heartbeatTimer = null;
+    sock.onerror = () => {
+      // onclose 会随后触发重连逻辑
+    };
+
+    sock.onclose = () => {
+      if (this.ws !== sock) return;
+      this.ws = null;
+      this.clearTimers();
+      if (!this.shouldReconnect) {
+        this.callbacks.onStatusChange('disconnected', '连接已断开');
+        return;
       }
-      // TODO: 指数退避自动重连并触发 RoomSnapshot 恢复
+      const delayMs = Math.min(10000, 1000 * Math.pow(2, this.reconnectAttempt));
+      this.reconnectAttempt++;
+      this.callbacks.onStatusChange('disconnected', `连接断开，${Math.round(delayMs / 1000)}s 后自动重连...`);
+      this.reconnectTimer = window.setTimeout(() => {
+        if (this.shouldReconnect) {
+          this.openSocket();
+        }
+      }, delayMs);
     };
   }
 
-  sendBinary(bytes: Uint8Array): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(bytes);
+  private clearTimers(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
   }
 }

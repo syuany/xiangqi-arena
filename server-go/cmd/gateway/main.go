@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,17 +18,27 @@ func main() {
 	cfg := config.LoadFromEnv()
 	hub := gateway.NewHub()
 	router := gateway.NewRouter()
-	battleClient := rpc.NewBattleClient(cfg.BattleGRPC)
 
-	// TODO:
-	// 1. 注册 WebSocket 升级路由 /ws（引入 gorilla/websocket）
-	// 2. 注册 CmdId 路由（Login / Heartbeat / Match / Move / Chat / Shop）
-	// 3. 订阅 C++ BattleService.StreamRoomEvents，推送超时判负与 AI 落子广播
-	// 4. 暴露 /metrics (Prometheus) 与 /debug/pprof
-	_ = router
+	var battleBackend rpc.BattleBackend
+	if strings.EqualFold(cfg.BattleBackend, "grpc") {
+		battleBackend = rpc.NewGRPCBattleClient(cfg.BattleGRPC)
+	} else {
+		bridgeClient, err := rpc.NewSubprocessBattleClient(cfg.BattleBridgeBin)
+		if err != nil {
+			log.Fatalf("[gateway] failed to start C++ battle_bridge: %v (set BATTLE_BRIDGE_BIN or build server-cpp first)", err)
+		}
+		battleBackend = bridgeClient
+	}
+	defer func() {
+		_ = battleBackend.Close()
+	}()
+
+	gwServer := gateway.NewServer(hub, router, battleBackend)
+	defer gwServer.Shutdown()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/ws", gwServer.ServeWS)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
@@ -42,8 +53,8 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("[gateway] listening on %s (battle gRPC=%s, online=%d)",
-			cfg.GatewayAddr, battleClient.Target(), hub.OnlineCount())
+		log.Printf("[gateway] listening on %s (backend=%s, online=%d)",
+			cfg.GatewayAddr, battleBackend.Target(), hub.OnlineCount())
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[gateway] listen error: %v", err)
 		}

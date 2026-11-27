@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package xiangqi.internal;
 
-option go_package = "xiangqi-arena/gen/internal;internalpb";
+option go_package = "xiangqi-arena/gen/internalpb;internalpb";
 
 import "common/types.proto";
 

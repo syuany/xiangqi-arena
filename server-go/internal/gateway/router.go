@@ -1,12 +1,19 @@
 package gateway
 
-import "context"
+import (
+	"context"
+	"errors"
+	"sync"
+)
+
+var ErrUnknownCommand = errors.New("unknown command")
 
 // HandlerFunc 处理一条已解包的客户端指令。
-type HandlerFunc func(ctx context.Context, sess Session, payload []byte) error
+type HandlerFunc func(ctx context.Context, sess Session, seq uint64, payload []byte) error
 
-// Router 按 clientpb.CmdId 分发 WebSocket 二进制帧。
+// Router 按 CmdId 分发 WebSocket 业务帧。
 type Router struct {
+	mu       sync.RWMutex
 	handlers map[uint32]HandlerFunc
 }
 
@@ -17,13 +24,17 @@ func NewRouter() *Router {
 }
 
 func (r *Router) Handle(cmdID uint32, fn HandlerFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.handlers[cmdID] = fn
 }
 
-func (r *Router) Dispatch(ctx context.Context, sess Session, cmdID uint32, payload []byte) error {
-	if fn, ok := r.handlers[cmdID]; ok {
-		return fn(ctx, sess, payload)
+func (r *Router) Dispatch(ctx context.Context, sess Session, cmdID uint32, seq uint64, payload []byte) error {
+	r.mu.RLock()
+	fn, ok := r.handlers[cmdID]
+	r.mu.RUnlock()
+	if !ok {
+		return ErrUnknownCommand
 	}
-	// TODO: 返回 ERR_INVALID_PARAM Envelope
-	return nil
+	return fn(ctx, sess, seq, payload)
 }

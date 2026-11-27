@@ -19,10 +19,12 @@ PROTO_FILES=(
 )
 
 echo "[proto] Generating Go protobuf & gRPC stubs -> ${GO_OUT}"
+rm -rf "${GO_OUT}"
+mkdir -p "${GO_OUT}"
 protoc \
   -I "${PROTO_DIR}" \
-  --go_out="${GO_OUT}" --go_opt=paths=source_relative \
-  --go-grpc_out="${GO_OUT}" --go-grpc_opt=paths=source_relative \
+  --go_out="${ROOT_DIR}/server-go" --go_opt=module=xiangqi-arena \
+  --go-grpc_out="${ROOT_DIR}/server-go" --go-grpc_opt=module=xiangqi-arena \
   "${PROTO_FILES[@]}"
 
 GRPC_CPP_PLUGIN="$(command -v grpc_cpp_plugin || true)"
