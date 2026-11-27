@@ -158,8 +158,10 @@ func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, bo
 				return
 			}
 			mvCtx, mvCancel := context.WithTimeout(ctx, 3*time.Second)
+			moveStart := time.Now()
 			outcome, mvErr := s.battle.SubmitMove(mvCtx, roomID, botUID, mv)
 			mvCancel()
+			s.observeMoveMetric(roomID, latest.Mode, time.Since(moveStart), mvErr == nil)
 			if mvErr != nil {
 				// C++ 权威引擎拒绝（如送将/将帅对面）时自动尝试下一候选走法。
 				continue

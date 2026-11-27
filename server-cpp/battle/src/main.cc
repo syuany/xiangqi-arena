@@ -1,7 +1,8 @@
+#include <spdlog/spdlog.h>
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
-#include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -17,9 +18,11 @@ void HandleSignal(int) { g_shutdown_requested = 1; }
 }  // namespace
 
 int main() {
+  spdlog::flush_on(spdlog::level::info);
+
   xiangqi::TimingWheel wheel(/*tick_ms=*/100, /*wheel_size=*/600);
   if (!wheel.InitLinuxFds()) {
-    std::cerr << "[battle_server] failed to initialize Linux epoll/timerfd\n";
+    spdlog::error("[battle_server] failed to initialize Linux epoll/timerfd");
     return 1;
   }
   std::signal(SIGINT, HandleSignal);
@@ -40,8 +43,8 @@ int main() {
   builder.RegisterService(&service);
   std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
   if (!server) {
-    std::cerr << "[battle_server] failed to start gRPC server on "
-              << listen_addr << "\n";
+    spdlog::error("[battle_server] failed to start gRPC server on {}",
+                  listen_addr);
     return 1;
   }
 
@@ -56,9 +59,10 @@ int main() {
     }
   });
   std::thread wheel_thread([&wheel]() { wheel.RunEventLoop(); });
-  std::cout << "[battle_server] Linux epoll+timerfd timing wheel & gRPC "
-               "BattleService listening on "
-            << listen_addr << "\n";
+  spdlog::info(
+      "[battle_server] Linux epoll+timerfd timing wheel & gRPC BattleService "
+      "listening on {}",
+      listen_addr);
   server->Wait();
   exiting.store(true);
   wheel.Stop();
@@ -78,11 +82,13 @@ int main() {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
   });
-  std::cout << "[battle_server] Linux epoll+timerfd timing wheel started "
-               "(active_rooms="
-            << room_manager.ActiveRoomCount() << ")\n";
-  std::cout << "[battle_server] gRPC disabled; run `make proto` on Linux to "
-               "enable BattleService on 0.0.0.0:50051\n";
+  spdlog::info(
+      "[battle_server] Linux epoll+timerfd timing wheel started "
+      "(active_rooms={})",
+      room_manager.ActiveRoomCount());
+  spdlog::warn(
+      "[battle_server] gRPC disabled; run `make proto` on Linux to enable "
+      "BattleService on 0.0.0.0:50051");
   wheel.RunEventLoop();
   exiting.store(true);
   if (signal_watcher.joinable()) {
@@ -90,6 +96,6 @@ int main() {
   }
 #endif
 
-  std::cout << "[battle_server] shutdown cleanly\n";
+  spdlog::info("[battle_server] shutdown cleanly");
   return 0;
 }

@@ -40,14 +40,15 @@
 | **[Sogou Workflow](https://github.com/sogou/workflow)** | 搜狗开源 C++ 异步任务流引擎 | 任务 DAG 编排、异步网络与计算线程池解耦思想 |
 
 ### 2. 推荐直接集成复用的 C++ 轮子
-| 库名 | 用途 | 在本项目中的落地场景 |
-| :--- | :--- | :--- |
-| **[gRPC](https://github.com/grpc/grpc) + [Protobuf](https://github.com/protocolbuffers/protobuf)** | 跨语言 RPC & 序列化 | `Go Gateway/Match` 与 `C++ Battle/AI` 通信；双向流推送读秒超时与 AI 自动落子 |
-| **[spdlog](https://github.com/gabime/spdlog) + [fmt](https://github.com/fmtlib/fmt)** | 高性能异步日志与格式化 | 战斗服开启异步日志模式，避免磁盘 I/O 抖动拖慢房间逻辑 |
-| **[GoogleTest](https://github.com/google/googletest) + [Google Benchmark](https://github.com/google/benchmark)** | 单元测试 & 微基准测试 | 编写揭棋规则单测（防透视、蹩马腿、将帅对面）及 AI 走法生成/棋盘拷贝的纳秒级性能对比 |
-| **[Abseil-cpp](https://github.com/abseil/abseil-cpp)** | Google C++ 基础库 | `absl::flat_hash_map`（开放寻址哈希表）替代 `std::unordered_map` 提升房间表与缓存命中率 |
-| **[prometheus-cpp](https://github.com/jupp0r/prometheus-cpp)** | C++ 指标埋点 | 给 `battle_server` 暴露 `/metrics`（活跃房间数、时间轮触发延迟、每步裁决耗时） |
-| **[jemalloc](https://github.com/jemalloc/jemalloc) / [mimalloc](https://github.com/microsoft/mimalloc)** | 高性能内存分配器 | 生产部署通过 `LD_PRELOAD` 替换默认 `glibc malloc`，降低高并发房间创建/销毁导致的内存碎片 |
+| 库名 | 用途 | 状态 | 在本项目中的落地场景 |
+| :--- | :--- | :--- | :--- |
+| **[gRPC](https://github.com/grpc/grpc) + [Protobuf](https://github.com/protocolbuffers/protobuf)** | 跨语言 RPC & 序列化 | ✅ 已落地 | `Go Gateway/Match` 与 `C++ Battle/AI` 通信；双向流推送读秒超时与 AI 自动落子 |
+| **[nlohmann/json](https://github.com/nlohmann/json)** (`v3.11.3`) | 现代 C++ JSON 解析与序列化 | ✅ 已落地 | `battle_bridge` JSON-Line 桥接协议解析与脱敏快照构造（无异常模式 `allow_exceptions=false`） |
+| **[spdlog](https://github.com/gabime/spdlog)** (`v1.15.0`) + [fmt](https://github.com/fmtlib/fmt) | 高性能日志与格式化 | ✅ 已落地 | `battle_server` / `ai_server` 结构化启动、运行与停机日志（`CMake FetchContent` 自动集成） |
+| **[GoogleTest](https://github.com/google/googletest)** (`v1.15.2`) + [Google Benchmark](https://github.com/google/benchmark) | 单元测试 & 微基准测试 | ✅ 已落地（GTest） | `jieqi_logic_test` / `room_manager_test` / `ai_engine_test` / `timing_wheel_test` 全量标准 GTest 用例 |
+| **[Abseil-cpp](https://github.com/abseil/abseil-cpp)** | Google C++ 基础库 | 待按需引入 | `absl::flat_hash_map`（开放寻址哈希表）替代 `std::unordered_map` 提升房间表与缓存命中率 |
+| **[prometheus-cpp](https://github.com/jupp0r/prometheus-cpp)** | C++ 指标埋点 | 待按需引入 | 给 `battle_server` 暴露 `/metrics`（活跃房间数、时间轮触发延迟、每步裁决耗时） |
+| **[jemalloc](https://github.com/jemalloc/jemalloc) / [mimalloc](https://github.com/microsoft/mimalloc)** | 高性能内存分配器 | 部署可选 | 生产部署通过 `LD_PRELOAD` 替换默认 `glibc malloc`，降低高并发房间创建/销毁导致的内存碎片 |
 
 ---
 
@@ -62,15 +63,15 @@
 | **[gnet](https://github.com/panjf2000/gnet)** + **[gobwas/ws](https://github.com/gobwas/ws)** | 高性能事件驱动网络库 + 零拷贝 WS | 进阶优化参考：对比标准 `gorilla/websocket`（每连接 2 个 Goroutine），研究如何用 epoll 事件驱动把单机并发连接内存压到极致 |
 
 ### 2. 推荐直接集成复用的 Go 轮子
-| 库名 | 用途 | 在本项目中的落地场景 |
-| :--- | :--- | :--- |
-| **[gorilla/websocket](https://github.com/gorilla/websocket)** 或 **[coder/websocket](https://github.com/coder/websocket)** | WebSocket 长连接 | Gateway 接入 H5 客户端（前期推荐先用这两个稳定落地，第 6 周压测后再做 `gobwas/ws` 对比优化） |
-| **[go-redis/v9](https://github.com/redis/go-redis)** | Redis 客户端 | 聊天室 Pub/Sub、排行榜 ZSET、皮肤缓存、AI 复盘 Stream 队列 |
-| **[redsync](https://github.com/go-redsync/redsync)** | Redis 分布式锁 | 商城皮肤兑换防并发连点（结合 MySQL 条件更新做双保险） |
-| **[uber-go/zap](https://github.com/uber-go/zap)** | 零分配结构化日志 | Gateway / Match / Shop 生产级高性能 JSON 日志 |
-| **[golang-jwt/jwt](https://github.com/golang-jwt/jwt)** | JWT 鉴权 | Lobby 签发令牌、Gateway 握手校验身份 |
-| **[prometheus/client_golang](https://github.com/prometheus/client_golang)** | 指标监控 | 暴露在线连接数、匹配平均耗时、商城 QPS、gRPC P99 延迟 |
-| **[golang.org/x/sync/errgroup](https://pkg.go.dev/golang.org/x/sync/errgroup)** | 并发编排 | 压测机器人集群与多微服务优雅启动/退出 |
+| 库名 | 用途 | 状态 | 在本项目中的落地场景 |
+| :--- | :--- | :--- | :--- |
+| **[gorilla/websocket](https://github.com/gorilla/websocket)** 或 **[coder/websocket](https://github.com/coder/websocket)** | WebSocket 长连接 | ✅ 已落地 | Gateway 接入 H5 客户端（单写协程 `writePump` + 顶号踢人） |
+| **[go-redis/v9](https://github.com/redis/go-redis)** | Redis 客户端 | ✅ 已落地 | 聊天室 Pub/Sub、排行榜 ZSET、皮肤缓存与分布式锁 |
+| **[redsync](https://github.com/go-redsync/redsync)** | Redis 分布式锁 | 待按需升级 | 商城皮肤兑换防并发连点（当前基于 `go-redis/v9` SET NX + Lua 原子解锁） |
+| **[uber-go/zap](https://github.com/uber-go/zap)** | 零分配结构化日志 | ✅ 已落地 | `internal/logging` 统一初始化，Gateway / Match / Lobby / Shop 全量结构化 JSON 日志 |
+| **[golang-jwt/jwt/v5](https://github.com/golang-jwt/jwt)** | JWT 鉴权 | ✅ 已落地 | `internal/lobby/auth.go` 标准 HS256 签发与强校验（禁止 `alg=none`、强制 `exp > 0`） |
+| **[prometheus/client_golang](https://github.com/prometheus/client_golang)** | 指标监控 | ✅ 已落地 | `internal/metrics` 注册在线连接、活跃房间、走子计数/延迟、商城购买指标，Gateway 暴露 `GET /metrics` |
+| **[golang.org/x/sync/errgroup](https://pkg.go.dev/golang.org/x/sync/errgroup)** | 并发编排 | 待按需引入 | 压测机器人集群与多微服务优雅启动/退出 |
 
 ---
 

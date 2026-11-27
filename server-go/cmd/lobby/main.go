@@ -2,15 +2,20 @@ package main
 
 import (
 	"context"
-	"log"
 	"os/signal"
 	"syscall"
 
+	"go.uber.org/zap"
+
 	"xiangqi-arena/internal/config"
 	"xiangqi-arena/internal/lobby"
+	"xiangqi-arena/internal/logging"
 )
 
 func main() {
+	logger := logging.New("lobby")
+	defer func() { _ = logger.Sync() }()
+
 	cfg := config.LoadFromEnv()
 	tokens := lobby.NewTokenManager(cfg.JWTSecret, lobby.DefaultTokenTTL)
 	users := lobby.NewUserStore()
@@ -21,8 +26,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("[lobby] started (addr=%s, redis=%s)", cfg.LobbyAddr, cfg.RedisAddr)
+	logger.Info("lobby service started",
+		zap.String("addr", cfg.LobbyAddr),
+		zap.String("redis", cfg.RedisAddr),
+	)
 
 	<-ctx.Done()
-	log.Println("[lobby] stopped")
+	logger.Info("lobby service stopped")
 }

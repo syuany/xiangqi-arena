@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestTokenManagerSignVerifyTamperAndExpiry(t *testing.T) {
@@ -54,11 +56,30 @@ func TestTokenManagerSignVerifyTamperAndExpiry(t *testing.T) {
 	}
 
 	// exp <= 0 的畸形令牌必须拒绝（返回 ErrInvalidToken）。
-	zeroExpPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"uid":10001,"nickname":"x","iat":100,"exp":0}`))
-	signingInput := parts[0] + "." + zeroExpPayload
-	zeroExpToken := signingInput + "." + base64.RawURLEncoding.EncodeToString(tm.computeMAC(signingInput))
+	zeroExpToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"uid":      10001,
+		"nickname": "x",
+		"iat":      100,
+		"exp":      0,
+	}).SignedString([]byte("unit-test-secret"))
+	if err != nil {
+		t.Fatalf("sign zero exp token: %v", err)
+	}
 	if _, err := tm.Verify(zeroExpToken); !errors.Is(err, ErrInvalidToken) {
 		t.Errorf("Verify(exp=0) = %v, want %v", err, ErrInvalidToken)
+	}
+
+	// 缺少 exp 声明的令牌必须拒绝（返回 ErrInvalidToken）。
+	missingExpToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"uid":      10001,
+		"nickname": "x",
+		"iat":      100,
+	}).SignedString([]byte("unit-test-secret"))
+	if err != nil {
+		t.Fatalf("sign missing exp token: %v", err)
+	}
+	if _, err := tm.Verify(missingExpToken); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("Verify(missing exp) = %v, want %v", err, ErrInvalidToken)
 	}
 }
 

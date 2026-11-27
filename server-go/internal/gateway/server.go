@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,9 +13,11 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"go.uber.org/zap"
 
 	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/match"
+	"xiangqi-arena/internal/metrics"
 	"xiangqi-arena/internal/replay"
 	"xiangqi-arena/internal/rpc"
 	"xiangqi-arena/internal/shop"
@@ -270,6 +271,24 @@ func WithReplayRecorder(rec *replay.Recorder) ServerOption {
 	}
 }
 
+// WithLogger 注入结构化 zap.Logger；未提供时使用无副作用的 zap.NewNop。
+func WithLogger(logger *zap.Logger) ServerOption {
+	return func(s *Server) {
+		if logger != nil {
+			s.logger = logger
+		}
+	}
+}
+
+// WithMetrics 注入 Prometheus 指标集合；未提供时使用全局默认 metrics.Default。
+func WithMetrics(m *metrics.Metrics) ServerOption {
+	return func(s *Server) {
+		if m != nil {
+			s.metrics = m
+		}
+	}
+}
+
 // Server 承载 WebSocket 接入、Hub 会话管理、Router 指令分发、匹配撮合、聊天、排行榜、商城换肤与 C++ 引擎对接。
 type Server struct {
 	hub      *Hub
@@ -277,6 +296,8 @@ type Server struct {
 	battle   rpc.BattleBackend
 	ai       rpc.AIBackend
 	upgrader websocket.Upgrader
+	logger   *zap.Logger
+	metrics  *metrics.Metrics
 
 	tokens      *lobby.TokenManager
 	users       *lobby.UserStore
@@ -315,6 +336,8 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		hub:              hub,
 		router:           router,
 		battle:           battle,
+		logger:           zap.NewNop(),
+		metrics:          metrics.Default(),
 		tokens:           lobby.NewTokenManager(defaultJWTSecret, lobby.DefaultTokenTTL),
 		users:            lobby.NewUserStore(),
 		matchPool:        match.NewPool(),
@@ -408,7 +431,55 @@ func (s *Server) Shutdown() {
 	}
 
 	s.hub.CloseAll()
+	s.syncOnlineMetric()
 	s.wg.Wait()
+}
+
+// MetricsHandler 返回绑定到当前 Server 指标注册表的 Prometheus HTTP 处理器。
+func (s *Server) MetricsHandler() http.Handler {
+	return s.metrics.Handler()
+}
+
+func (s *Server) syncOnlineMetric() {
+	if s.metrics != nil && s.hub != nil {
+		s.metrics.WSOnlineConnections.Set(float64(s.hub.OnlineCount()))
+	}
+}
+
+func (s *Server) setActiveRoomsMetric(count int) {
+	if s.metrics != nil {
+		s.metrics.ActiveRooms.Set(float64(count))
+	}
+}
+
+func (s *Server) observeMoveMetric(roomID string, mode rpc.GameMode, elapsed time.Duration, ok bool) {
+	if s.metrics == nil {
+		return
+	}
+	if mode == 0 {
+		if b := s.getRoomBinding(roomID); b != nil {
+			mode = b.mode
+		}
+	}
+	result := "rejected"
+	if ok {
+		result = "ok"
+	}
+	s.metrics.MovesTotal.WithLabelValues(gameModeLabel(mode), result).Inc()
+	s.metrics.MoveLatencySeconds.Observe(elapsed.Seconds())
+}
+
+func gameModeLabel(mode rpc.GameMode) string {
+	switch mode {
+	case rpc.GameModeJieqi:
+		return "jieqi"
+	case rpc.GameModeXiangqi:
+		return "xiangqi"
+	case rpc.GameModeBanqi:
+		return "banqi"
+	default:
+		return "unknown"
+	}
 }
 
 func (s *Server) registerHandlers() {
@@ -432,7 +503,7 @@ func (s *Server) registerHandlers() {
 func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("[gateway] websocket upgrade failed: %v", err)
+		s.logger.Warn("websocket upgrade failed", zap.Error(err))
 		return
 	}
 
@@ -442,6 +513,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		uid := sess.UID()
 		removed := s.hub.Unregister(sess)
+		s.syncOnlineMetric()
 		_ = sess.Close()
 		// 仅当当前活跃会话真正断开时移除匹配排队并通知 C++ 触发掉线倒计时；
 		// 顶号被踢的旧连接退出时 removed==false，绝不误取消新连接匹配或误标离线。
@@ -552,6 +624,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		ws.SetIdentity(user.UID, user.Nickname)
 	}
 	s.hub.Register(sess)
+	s.syncOnlineMetric()
 	s.syncUserToLeaderboard(ctx, user)
 
 	activeRoom := s.roomOfUID(user.UID)
@@ -810,7 +883,11 @@ func (s *Server) onMatchFound(res match.Result) {
 		BlackNickname: res.BlackNickname,
 	})
 	if err != nil {
-		log.Printf("[gateway] create matched room %s failed: %v", res.RoomID, err)
+		s.logger.Warn("create matched room failed",
+			zap.String("room_id", res.RoomID),
+			zap.String("match_id", res.MatchID),
+			zap.Error(err),
+		)
 		return
 	}
 
@@ -1147,7 +1224,13 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 	roomID := strings.TrimSpace(req.RoomID)
 	move := rpc.Move{From: req.From, To: req.To}
 
+	moveStart := time.Now()
 	outcome, err := s.battle.SubmitMove(ctx, roomID, sess.UID(), move)
+	var moveMode rpc.GameMode
+	if outcome != nil && outcome.Snapshot != nil {
+		moveMode = outcome.Snapshot.Mode
+	}
+	s.observeMoveMetric(roomID, moveMode, time.Since(moveStart), err == nil)
 	if err != nil {
 		s.sendError(sess, CmdMoveBroadcast, seq, ErrIllegalMove, err.Error())
 		return nil
@@ -1431,18 +1514,23 @@ func (s *Server) sendError(sess Session, cmd uint32, seq uint64, code int32, msg
 
 func (s *Server) reserveRoom(roomID string, redUID int64) bool {
 	s.roomMu.Lock()
-	defer s.roomMu.Unlock()
 	if _, exists := s.rooms[roomID]; exists {
+		s.roomMu.Unlock()
 		return false
 	}
 	s.rooms[roomID] = &roomBinding{redUID: redUID}
+	roomCount := len(s.rooms)
+	s.roomMu.Unlock()
+	s.setActiveRoomsMetric(roomCount)
 	return true
 }
 
 func (s *Server) releaseRoomReservation(roomID string) {
 	s.roomMu.Lock()
-	defer s.roomMu.Unlock()
 	delete(s.rooms, roomID)
+	roomCount := len(s.rooms)
+	s.roomMu.Unlock()
+	s.setActiveRoomsMetric(roomCount)
 }
 
 func (s *Server) bindRoom(roomID string, binding *roomBinding) {
@@ -1458,7 +1546,9 @@ func (s *Server) bindRoom(roomID string, binding *roomBinding) {
 	if _, subscribed := s.roomChatCancels[roomID]; !subscribed {
 		needSubscribe = true
 	}
+	roomCount := len(s.rooms)
 	s.roomMu.Unlock()
+	s.setActiveRoomsMetric(roomCount)
 
 	if needSubscribe {
 		if cancelFn, err := s.chat.SubscribeRoom(s.ctx, roomID, s.onRoomChat); err == nil {
@@ -1540,7 +1630,9 @@ func (s *Server) unbindRoom(roomID string) {
 		cancelChat = fn
 		delete(s.roomChatCancels, roomID)
 	}
+	roomCount := len(s.rooms)
 	s.roomMu.Unlock()
+	s.setActiveRoomsMetric(roomCount)
 
 	if cancelChat != nil {
 		cancelChat()
@@ -1610,8 +1702,18 @@ func (s *Server) handleShopBuy(ctx context.Context, sess Session, seq uint64, pa
 		ClientOrderNo: req.ClientOrderNo,
 	})
 	if err != nil {
+		if s.metrics != nil {
+			s.metrics.ShopPurchasesTotal.WithLabelValues("error").Inc()
+		}
 		s.sendError(sess, CmdShopBuyResp, seq, mapShopError(err), err.Error())
 		return nil
+	}
+	if s.metrics != nil {
+		status := "ok"
+		if order.IdempotentHit {
+			status = "idempotent"
+		}
+		s.metrics.ShopPurchasesTotal.WithLabelValues(status).Inc()
 	}
 
 	frame, err := MarshalEnvelope(CmdShopBuyResp, seq, ErrOK, "", ShopBuyResp{
@@ -1882,7 +1984,10 @@ func (s *Server) startReplayForRoom(roomID string, snap *rpc.RoomSnapshot) {
 	s.roomMu.Unlock()
 
 	if err := s.replays.StartGame(params); err != nil {
-		log.Printf("[gateway] replay StartGame(%s) failed: %v", params.MatchID, err)
+		s.logger.Warn("replay StartGame failed",
+			zap.String("match_id", params.MatchID),
+			zap.Error(err),
+		)
 	}
 }
 
@@ -1939,7 +2044,10 @@ func (s *Server) recordReplayMove(roomID string, actorUID int64, side rpc.Side, 
 		ElapsedMs:     elapsedMs,
 		TimestampMs:   nowMs,
 	}); err != nil {
-		log.Printf("[gateway] replay RecordMove(%s) failed: %v", matchID, err)
+		s.logger.Warn("replay RecordMove failed",
+			zap.String("match_id", matchID),
+			zap.Error(err),
+		)
 	}
 }
 

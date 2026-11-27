@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"net/http"
 	"os/signal"
 	"strconv"
@@ -11,12 +10,17 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 
 	"xiangqi-arena/internal/config"
+	"xiangqi-arena/internal/logging"
 	"xiangqi-arena/internal/shop"
 )
 
 func main() {
+	logger := logging.New("shop")
+	defer func() { _ = logger.Sync() }()
+
 	cfg := config.LoadFromEnv()
 
 	var opts []shop.Option
@@ -27,10 +31,15 @@ func main() {
 		if err := candidate.Ping(pingCtx).Err(); err == nil {
 			rdb = candidate
 			opts = append(opts, shop.WithLocker(shop.NewRedisLocker(rdb)), shop.WithRedisCache(rdb))
-			log.Printf("[shop] connected to Redis distributed locker & skin cache (%s)", cfg.RedisAddr)
+			logger.Info("connected to Redis distributed locker and skin cache",
+				zap.String("redis_addr", cfg.RedisAddr),
+			)
 		} else {
 			_ = candidate.Close()
-			log.Printf("[shop] Redis unavailable (%s), falling back to in-memory locker", cfg.RedisAddr)
+			logger.Warn("Redis unavailable, falling back to in-memory locker",
+				zap.String("redis_addr", cfg.RedisAddr),
+				zap.Error(err),
+			)
 		}
 		cancel()
 	}
@@ -73,9 +82,9 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("[shop] listening on %s", cfg.ShopAddr)
+		logger.Info("shop service listening", zap.String("addr", cfg.ShopAddr))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("[shop] listen error: %v", err)
+			logger.Fatal("shop listen error", zap.Error(err))
 		}
 	}()
 
@@ -83,5 +92,5 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
-	log.Println("[shop] stopped")
+	logger.Info("shop service stopped")
 }

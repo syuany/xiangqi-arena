@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,13 +14,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+	"github.com/prometheus/client_golang/prometheus"
+
 	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/match"
+	"xiangqi-arena/internal/metrics"
 	"xiangqi-arena/internal/replay"
 	"xiangqi-arena/internal/rpc"
 	"xiangqi-arena/internal/shop"
-
-	"github.com/gorilla/websocket"
 )
 
 // mockSession 用于单元测试 Hub 并发与顶号踢人逻辑
@@ -1349,5 +1352,126 @@ func TestGatewayReplayRecordingAndHTTPAPI(t *testing.T) {
 	_ = missResp.Body.Close()
 	if missResp.StatusCode != http.StatusNotFound {
 		t.Errorf("missing match_id status = %d, want 404", missResp.StatusCode)
+	}
+}
+
+func TestGatewayMetricsEndpoint(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer backend.Close()
+
+	reg := prometheus.NewRegistry()
+	m := metrics.New(reg)
+	shopSvc := shop.NewService()
+
+	hub := NewHub()
+	router := NewRouter()
+	gw := NewServer(hub, router, backend,
+		WithMetrics(m),
+		WithShopService(shopSvc),
+	)
+	defer gw.Shutdown()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", gw.ServeWS)
+	mux.Handle("/metrics", gw.MetricsHandler())
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	conn1, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws1: %v", err)
+	}
+	defer conn1.Close()
+
+	conn2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws2: %v", err)
+	}
+	defer conn2.Close()
+
+	login1 := wsSendAndRead(t, conn1, CmdLoginReq, 1, LoginReq{UID: 8101, Nickname: "指标红方"})
+	if login1.Code != ErrOK {
+		t.Fatalf("login1 failed: %+v", login1)
+	}
+	login2 := wsSendAndRead(t, conn2, CmdLoginReq, 1, LoginReq{UID: 8102, Nickname: "指标黑方"})
+	if login2.Code != ErrOK {
+		t.Fatalf("login2 failed: %+v", login2)
+	}
+
+	// Create and join a room, then play one valid move.
+	createResp := wsSendAndRead(t, conn1, CmdRoomCreateReq, 2, RoomCreateReq{
+		RoomID: "ROOM-METRIC-1",
+		Mode:   rpc.GameModeJieqi,
+	})
+	if createResp.Code != ErrOK {
+		t.Fatalf("create room failed: %+v", createResp)
+	}
+	joinResp := wsSendAndRead(t, conn2, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "ROOM-METRIC-1"})
+	if joinResp.Code != ErrOK {
+		t.Fatalf("join room failed: %+v", joinResp)
+	}
+	_ = wsReadEnv(t, conn1) // join broadcast
+
+	mvResp := wsSendAndRead(t, conn1, CmdMoveReq, 3, MoveReq{
+		RoomID: "ROOM-METRIC-1",
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	if mvResp.Code != ErrOK {
+		t.Fatalf("move failed: %+v", mvResp)
+	}
+	_ = wsReadEnv(t, conn2) // move broadcast
+
+	// Trigger shop purchases: ok (skin 2, 500 pts), idempotent retry, and error (skin 102, 800 pts with 500 left).
+	buyOK := wsSendAndRead(t, conn1, CmdShopBuyReq, 4, ShopBuyReq{
+		SkinID:        2,
+		ClientOrderNo: "ord-metric-ok",
+	})
+	if buyOK.Code != ErrOK {
+		t.Fatalf("shop buy ok failed: %+v", buyOK)
+	}
+	buyIdem := wsSendAndRead(t, conn1, CmdShopBuyReq, 5, ShopBuyReq{
+		SkinID:        2,
+		ClientOrderNo: "ord-metric-ok",
+	})
+	if buyIdem.Code != ErrOK {
+		t.Fatalf("shop buy idempotent failed: %+v", buyIdem)
+	}
+	buyErr := wsSendAndRead(t, conn1, CmdShopBuyReq, 6, ShopBuyReq{
+		SkinID:        102,
+		ClientOrderNo: "ord-metric-insufficient",
+	})
+	if buyErr.Code != ErrInsufficientPoints {
+		t.Fatalf("shop buy insufficient code = %d, want %d", buyErr.Code, ErrInsufficientPoints)
+	}
+
+	resp, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+	}
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	body := string(bodyBytes)
+
+	expectedSnippets := []string{
+		"xiangqi_ws_online_connections 2",
+		"xiangqi_active_rooms 1",
+		`xiangqi_moves_total{mode="jieqi",result="ok"} 1`,
+		"xiangqi_move_latency_seconds_count 1",
+		`xiangqi_shop_purchases_total{status="ok"} 1`,
+		`xiangqi_shop_purchases_total{status="idempotent"} 1`,
+		`xiangqi_shop_purchases_total{status="error"} 1`,
+	}
+	for _, want := range expectedSnippets {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics missing expected line %q\nbody:\n%s", want, body)
+		}
 	}
 }

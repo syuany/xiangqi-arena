@@ -2,25 +2,33 @@ package main
 
 import (
 	"context"
-	"log"
 	"net/http"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.uber.org/zap"
+
 	"xiangqi-arena/internal/config"
 	"xiangqi-arena/internal/gateway"
+	"xiangqi-arena/internal/logging"
 	"xiangqi-arena/internal/match"
+	"xiangqi-arena/internal/metrics"
 	"xiangqi-arena/internal/replay"
 	"xiangqi-arena/internal/rpc"
 	"xiangqi-arena/internal/shop"
 )
 
 func main() {
+	logger := logging.New("gateway")
+	defer func() { _ = logger.Sync() }()
+
 	cfg := config.LoadFromEnv()
 	hub := gateway.NewHub()
 	router := gateway.NewRouter()
+	appMetrics := metrics.Default()
 
 	var (
 		battleBackend rpc.BattleBackend
@@ -36,7 +44,10 @@ func main() {
 	} else {
 		bridgeClient, err := rpc.NewSubprocessBattleClient(cfg.BattleBridgeBin)
 		if err != nil {
-			log.Fatalf("[gateway] failed to start C++ battle_bridge: %v (set BATTLE_BRIDGE_BIN or build server-cpp first)", err)
+			logger.Fatal("failed to start C++ battle_bridge (set BATTLE_BRIDGE_BIN or build server-cpp first)",
+				zap.String("bin", cfg.BattleBridgeBin),
+				zap.Error(err),
+			)
 		}
 		battleBackend = bridgeClient
 		fallbackAI = bridgeClient
@@ -57,17 +68,21 @@ func main() {
 		if pikafishBin != "" {
 			pikaClient, err := rpc.NewPikafishAIClient(pikafishBin)
 			if err != nil {
-				log.Printf("[gateway] WARN: failed to start Pikafish AI (%s): %v; falling back to %s",
-					pikafishBin, err, fallbackAI.Target())
+				logger.Warn("failed to start Pikafish AI; falling back",
+					zap.String("pikafish_bin", pikafishBin),
+					zap.String("fallback", fallbackAI.Target()),
+					zap.Error(err),
+				)
 				aiBackend = fallbackAI
 			} else {
-				log.Printf("[gateway] AI engine enabled: %s", pikaClient.Target())
+				logger.Info("AI engine enabled", zap.String("target", pikaClient.Target()))
 				aiBackend = pikaClient
 				aiClosers = append(aiClosers, pikaClient.Close)
 			}
 		} else {
-			log.Printf("[gateway] INFO: PikaJieQi binary not found (set PIKAFISH_BIN or run scripts/build_pikafish_jieqi.sh); falling back to %s",
-				fallbackAI.Target())
+			logger.Info("PikaJieQi binary not found (set PIKAFISH_BIN or run scripts/build_pikafish_jieqi.sh); falling back",
+				zap.String("fallback", fallbackAI.Target()),
+			)
 			aiBackend = fallbackAI
 		}
 	case "grpc":
@@ -84,7 +99,10 @@ func main() {
 
 	replayRecorder, err := replay.NewRecorder(cfg.ReplayDir)
 	if err != nil {
-		log.Fatalf("[gateway] failed to initialize replay recorder (%q): %v", cfg.ReplayDir, err)
+		logger.Fatal("failed to initialize replay recorder",
+			zap.String("replay_dir", cfg.ReplayDir),
+			zap.Error(err),
+		)
 	}
 
 	fallback := time.Duration(cfg.BotFallbackMs) * time.Millisecond
@@ -104,6 +122,8 @@ func main() {
 		gateway.WithJWTSecret(cfg.JWTSecret),
 		gateway.WithMatchPool(pool),
 		gateway.WithEstimatedWaitSec(int32(fallback/time.Second)),
+		gateway.WithLogger(logger),
+		gateway.WithMetrics(appMetrics),
 	)
 	defer gwServer.Shutdown()
 
@@ -111,12 +131,13 @@ func main() {
 	mux.HandleFunc("/ws", gwServer.ServeWS)
 	mux.HandleFunc("/api/replays", gwServer.ServeReplays)
 	mux.HandleFunc("/api/replays/", gwServer.ServeReplays)
+	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
 	if cfg.StaticDir != "" {
-		log.Printf("[gateway] serving H5 static assets from %s on /", cfg.StaticDir)
+		logger.Info("serving H5 static assets", zap.String("static_dir", cfg.StaticDir))
 		mux.Handle("/", http.FileServer(http.Dir(cfg.StaticDir)))
 	}
 
@@ -126,20 +147,45 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	var metricsSrv *http.Server
+	if cfg.MetricsAddr != "" && cfg.MetricsAddr != cfg.GatewayAddr {
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("/metrics", promhttp.Handler())
+		metricsSrv = &http.Server{
+			Addr:              cfg.MetricsAddr,
+			Handler:           metricsMux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			logger.Info("metrics endpoint listening", zap.String("addr", cfg.MetricsAddr))
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Error("metrics server error", zap.String("addr", cfg.MetricsAddr), zap.Error(err))
+			}
+		}()
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	go func() {
-		log.Printf("[gateway] listening on %s (battle=%s, ai=%s, replay_dir=%q, online=%d)",
-			cfg.GatewayAddr, battleBackend.Target(), aiBackend.Target(), cfg.ReplayDir, hub.OnlineCount())
+		logger.Info("gateway listening",
+			zap.String("addr", cfg.GatewayAddr),
+			zap.String("battle", battleBackend.Target()),
+			zap.String("ai", aiBackend.Target()),
+			zap.String("replay_dir", cfg.ReplayDir),
+			zap.Int("online", hub.OnlineCount()),
+		)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("[gateway] listen error: %v", err)
+			logger.Fatal("gateway listen error", zap.Error(err))
 		}
 	}()
 
 	<-ctx.Done()
-	log.Println("[gateway] shutting down gracefully...")
+	logger.Info("gateway shutting down gracefully")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(shutdownCtx)
+	}
 }

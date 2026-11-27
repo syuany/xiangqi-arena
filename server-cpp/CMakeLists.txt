@@ -11,8 +11,55 @@ option(ENABLE_SANITIZERS "Enable ASan + UBSan in Debug builds on Linux" ON)
 
 include(cmake/CompilerWarnings.cmake)
 include(CTest)
+include(FetchContent)
 
 find_package(Threads REQUIRED)
+
+# ---------------------------------------------------------------------------
+# 0. Third-Party Open-Source Dependencies (find_package first, FetchContent fallback)
+# ---------------------------------------------------------------------------
+find_package(nlohmann_json 3.11.0 QUIET)
+if(NOT nlohmann_json_FOUND)
+  set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+  set(JSON_Install OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  FetchContent_MakeAvailable(nlohmann_json)
+endif()
+
+find_package(spdlog 1.12.0 QUIET)
+if(NOT spdlog_FOUND)
+  set(SPDLOG_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+  set(SPDLOG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(SPDLOG_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+  set(SPDLOG_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    spdlog
+    GIT_REPOSITORY https://github.com/gabime/spdlog.git
+    GIT_TAG v1.15.0
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(spdlog)
+endif()
+
+if(BUILD_TESTING)
+  find_package(GTest QUIET)
+  if(NOT GTest_FOUND)
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      googletest
+      GIT_REPOSITORY https://github.com/google/googletest.git
+      GIT_TAG v1.15.2
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(googletest)
+  endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # 1. Pure C++20 Game Rules Engine (零网络依赖，便于单元测试与 perf 基准测试)
@@ -70,11 +117,12 @@ target_link_libraries(battle_bridge PRIVATE
   xiangqi_ai
   xiangqi_battle
   xiangqi_engine
+  nlohmann_json::nlohmann_json
 )
 xiangqi_apply_warnings(battle_bridge)
 
 # ---------------------------------------------------------------------------
-# 3. Optional Protobuf + gRPC Generated Library (由 `make proto` 生成到 gen/)
+# 4. Optional Protobuf + gRPC Generated Library (由 `make proto` 生成到 gen/)
 # ---------------------------------------------------------------------------
 set(XIANGQI_PROTO_TARGETS "")
 set(XIANGQI_HAS_GRPC_DEF OFF)
@@ -98,7 +146,7 @@ if(ENABLE_GRPC)
 endif()
 
 # ---------------------------------------------------------------------------
-# 4. Linux Battle Room Server (epoll + timerfd 时间轮 + 房间状态机 + gRPC)
+# 5. Linux Battle Room Server (epoll + timerfd 时间轮 + 房间状态机 + gRPC)
 # ---------------------------------------------------------------------------
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_library(xiangqi_linux_runtime STATIC
@@ -117,6 +165,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     xiangqi_battle
     xiangqi_engine
     xiangqi_linux_runtime
+    spdlog::spdlog_header_only
     ${XIANGQI_PROTO_TARGETS}
   )
   if(XIANGQI_HAS_GRPC_DEF)
@@ -132,6 +181,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(ai_server PRIVATE
     xiangqi_ai
     xiangqi_engine
+    spdlog::spdlog_header_only
     ${XIANGQI_PROTO_TARGETS}
   )
   if(XIANGQI_HAS_GRPC_DEF)
@@ -143,16 +193,23 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# 5. Unit Tests
+# 6. Unit Tests (GoogleTest)
 # ---------------------------------------------------------------------------
 if(BUILD_TESTING)
   add_executable(jieqi_logic_test tests/jieqi_logic_test.cc)
-  target_link_libraries(jieqi_logic_test PRIVATE xiangqi_engine)
+  target_link_libraries(jieqi_logic_test PRIVATE
+    xiangqi_engine
+    GTest::gtest_main
+  )
   xiangqi_apply_warnings(jieqi_logic_test)
   add_test(NAME jieqi_logic_test COMMAND jieqi_logic_test)
 
   add_executable(room_manager_test tests/room_manager_test.cc)
-  target_link_libraries(room_manager_test PRIVATE xiangqi_battle xiangqi_engine)
+  target_link_libraries(room_manager_test PRIVATE
+    xiangqi_battle
+    xiangqi_engine
+    GTest::gtest_main
+  )
   xiangqi_apply_warnings(room_manager_test)
   add_test(NAME room_manager_test COMMAND room_manager_test)
 
@@ -161,6 +218,7 @@ if(BUILD_TESTING)
     xiangqi_ai
     xiangqi_battle
     xiangqi_engine
+    GTest::gtest_main
   )
   xiangqi_apply_warnings(ai_engine_test)
   add_test(NAME ai_engine_test COMMAND ai_engine_test)
@@ -171,6 +229,7 @@ if(BUILD_TESTING)
       xiangqi_linux_runtime
       xiangqi_battle
       xiangqi_engine
+      GTest::gtest_main
     )
     xiangqi_apply_warnings(timing_wheel_test)
     add_test(NAME timing_wheel_test COMMAND timing_wheel_test)

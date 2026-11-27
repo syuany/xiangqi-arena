@@ -1,8 +1,9 @@
+#include <spdlog/spdlog.h>
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
-#include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -19,6 +20,7 @@ void HandleSignal(int) { g_shutdown_requested = 1; }
 }  // namespace
 
 int main() {
+  spdlog::flush_on(spdlog::level::info);
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
@@ -35,8 +37,7 @@ int main() {
   builder.RegisterService(&service);
   std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
   if (!server) {
-    std::cerr << "[ai_server] failed to start gRPC server on " << listen_addr
-              << "\n";
+    spdlog::error("[ai_server] failed to start gRPC server on {}", listen_addr);
     return 1;
   }
 
@@ -51,19 +52,18 @@ int main() {
     }
   });
 
-  std::cout << "[ai_server] C++20 ChessAIService listening on " << listen_addr
-            << "\n"
-            << std::flush;
+  spdlog::info("[ai_server] C++20 ChessAIService listening on {}", listen_addr);
   server->Wait();
   exiting.store(true, std::memory_order_relaxed);
   if (signal_watcher.joinable()) {
     signal_watcher.join();
   }
-  std::cout << "[ai_server] shutdown cleanly\n";
+  spdlog::info("[ai_server] shutdown cleanly");
 #else
   (void)engine;
-  std::cout << "[ai_server] gRPC disabled; run `make proto` on Linux to "
-               "enable ChessAIService on 0.0.0.0:50052\n";
+  spdlog::warn(
+      "[ai_server] gRPC disabled; run `make proto` on Linux to enable "
+      "ChessAIService on 0.0.0.0:50052");
 #endif
 
   return 0;

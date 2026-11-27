@@ -1,11 +1,11 @@
 #include "xiangqi/common/timing_wheel.h"
 
+#include <gtest/gtest.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdlib>
-#include <iostream>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -26,16 +26,6 @@ using xiangqi::Side;
 using xiangqi::TimerScheduler;
 using xiangqi::TimingWheel;
 
-void CheckOrAbort(bool condition, const char* expr, int line) {
-  if (!condition) {
-    std::cerr << "[FAIL] timing_wheel_test.cc:" << line
-              << " check failed: " << expr << '\n';
-    std::abort();
-  }
-}
-
-#define XIANGQI_CHECK(expr) CheckOrAbort((expr), #expr, __LINE__)
-
 int64_t ElapsedMs(Clock::time_point start, Clock::time_point end) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
       .count();
@@ -45,19 +35,25 @@ int64_t ElapsedMs(Clock::time_point start, Clock::time_point end) {
 // cleanly stops and joins it before any caller state is destroyed.
 class ScopedTimingWheelRunner {
  public:
-  explicit ScopedTimingWheelRunner(TimingWheel* wheel) : wheel_(wheel) {
-    const bool initialized = wheel_->InitLinuxFds();
-    XIANGQI_CHECK(initialized);
-    thread_ = std::thread([this]() { wheel_->RunEventLoop(); });
-  }
+  explicit ScopedTimingWheelRunner(TimingWheel* wheel) : wheel_(wheel) {}
 
   ~ScopedTimingWheelRunner() { Stop(); }
 
   ScopedTimingWheelRunner(const ScopedTimingWheelRunner&) = delete;
   ScopedTimingWheelRunner& operator=(const ScopedTimingWheelRunner&) = delete;
 
+  bool Start() {
+    if (!wheel_->InitLinuxFds()) {
+      return false;
+    }
+    started_ = true;
+    stopped_ = false;
+    thread_ = std::thread([this]() { wheel_->RunEventLoop(); });
+    return true;
+  }
+
   void Stop() {
-    if (stopped_) return;
+    if (!started_ || stopped_) return;
     stopped_ = true;
     wheel_->Stop();
     if (thread_.joinable()) {
@@ -68,10 +64,11 @@ class ScopedTimingWheelRunner {
  private:
   TimingWheel* wheel_;
   std::thread thread_;
+  bool started_ = false;
   bool stopped_ = false;
 };
 
-void TestSingleAndMultiRoundBoundary() {
+TEST(TimingWheelTest, SingleAndMultiRoundBoundary) {
   constexpr uint32_t kTickMs = 10;
   constexpr size_t kWheelSize = 8;  // One full revolution = 80ms.
 
@@ -82,6 +79,7 @@ void TestSingleAndMultiRoundBoundary() {
 
   TimingWheel wheel(kTickMs, kWheelSize);
   ScopedTimingWheelRunner runner(&wheel);
+  ASSERT_TRUE(runner.Start());
 
   const auto start = Clock::now();
   auto record = [&](int index) {
@@ -105,24 +103,24 @@ void TestSingleAndMultiRoundBoundary() {
     std::unique_lock<std::mutex> lock(mu);
     const bool ok = cv.wait_for(lock, std::chrono::seconds(3),
                                 [&]() { return fired_order.size() == 4; });
-    XIANGQI_CHECK(ok);
+    ASSERT_TRUE(ok);
   }
   runner.Stop();
 
-  XIANGQI_CHECK(fired_order.size() == 4);
-  XIANGQI_CHECK(fired_order[0] == 0);
-  XIANGQI_CHECK(fired_order[1] == 1);
-  XIANGQI_CHECK(fired_order[2] == 2);
-  XIANGQI_CHECK(fired_order[3] == 3);
+  ASSERT_EQ(fired_order.size(), 4U);
+  EXPECT_EQ(fired_order[0], 0);
+  EXPECT_EQ(fired_order[1], 1);
+  EXPECT_EQ(fired_order[2], 2);
+  EXPECT_EQ(fired_order[3], 3);
 
   // Verify timing bounds with tolerance for timerfd scheduling jitter.
-  XIANGQI_CHECK(fired_ms[0] >= 15);
-  XIANGQI_CHECK(fired_ms[1] >= 60);
-  XIANGQI_CHECK(fired_ms[2] >= 105);
-  XIANGQI_CHECK(fired_ms[3] >= 135);
+  EXPECT_GE(fired_ms[0], 15);
+  EXPECT_GE(fired_ms[1], 60);
+  EXPECT_GE(fired_ms[2], 105);
+  EXPECT_GE(fired_ms[3], 135);
 }
 
-void TestCancelPreventsExecution() {
+TEST(TimingWheelTest, CancelPreventsExecution) {
   constexpr uint32_t kTickMs = 10;
   constexpr size_t kWheelSize = 8;
 
@@ -131,28 +129,24 @@ void TestCancelPreventsExecution() {
 
   TimingWheel wheel(kTickMs, kWheelSize);
   ScopedTimingWheelRunner runner(&wheel);
+  ASSERT_TRUE(runner.Start());
 
-  const bool cancel_zero = wheel.Cancel(0);
-  XIANGQI_CHECK(!cancel_zero);
-  const bool cancel_missing = wheel.Cancel(999999);
-  XIANGQI_CHECK(!cancel_missing);
+  EXPECT_FALSE(wheel.Cancel(0));
+  EXPECT_FALSE(wheel.Cancel(999999));
 
   // Cancel a single-round timer immediately.
   const TimerScheduler::TimerId single_id =
       wheel.ScheduleAfterMs(40, [&]() { cancelled_fired.fetch_add(1); });
-  XIANGQI_CHECK(single_id != 0);
-  const bool cancel_single_first = wheel.Cancel(single_id);
-  XIANGQI_CHECK(cancel_single_first);
-  const bool cancel_single_second = wheel.Cancel(single_id);
-  XIANGQI_CHECK(!cancel_single_second);
+  ASSERT_NE(single_id, 0U);
+  EXPECT_TRUE(wheel.Cancel(single_id));
+  EXPECT_FALSE(wheel.Cancel(single_id));
 
   // Cancel a multi-round timer after a short wait.
   const TimerScheduler::TimerId multi_id =
       wheel.ScheduleAfterMs(120, [&]() { cancelled_fired.fetch_add(1); });
-  XIANGQI_CHECK(multi_id != 0);
+  ASSERT_NE(multi_id, 0U);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  const bool cancel_multi = wheel.Cancel(multi_id);
-  XIANGQI_CHECK(cancel_multi);
+  EXPECT_TRUE(wheel.Cancel(multi_id));
 
   // Control timer ensures the wheel ran past both cancelled deadlines.
   wheel.ScheduleAfterMs(160, [&]() { control_fired.store(true); });
@@ -160,14 +154,14 @@ void TestCancelPreventsExecution() {
   for (int i = 0; i < 200 && !control_fired.load(); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  XIANGQI_CHECK(control_fired.load());
+  ASSERT_TRUE(control_fired.load());
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
   runner.Stop();
 
-  XIANGQI_CHECK(cancelled_fired.load() == 0);
+  EXPECT_EQ(cancelled_fired.load(), 0);
 }
 
-void TestConcurrentScheduleAndCancelStress() {
+TEST(TimingWheelTest, ConcurrentScheduleAndCancelStress) {
   constexpr uint32_t kTickMs = 5;
   constexpr size_t kWheelSize = 16;
   constexpr int kThreads = 6;
@@ -185,6 +179,7 @@ void TestConcurrentScheduleAndCancelStress() {
 
   TimingWheel wheel(kTickMs, kWheelSize);
   ScopedTimingWheelRunner runner(&wheel);
+  ASSERT_TRUE(runner.Start());
 
   std::vector<std::thread> producers;
   producers.reserve(kThreads);
@@ -211,8 +206,7 @@ void TestConcurrentScheduleAndCancelStress() {
       }
 
       for (const auto id : cancel_ids) {
-        const bool cancelled = wheel.Cancel(id);
-        XIANGQI_CHECK(cancelled);
+        EXPECT_TRUE(wheel.Cancel(id));
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(15));
       for (const auto id : race_ids) {
@@ -236,12 +230,12 @@ void TestConcurrentScheduleAndCancelStress() {
   }
   runner.Stop();
 
-  XIANGQI_CHECK(keep_fired.load() == kExpectedKeep);
-  XIANGQI_CHECK(cancelled_fired.load() == 0);
-  XIANGQI_CHECK(race_fired.load() + race_cancelled.load() == kTotalRace);
+  EXPECT_EQ(keep_fired.load(), kExpectedKeep);
+  EXPECT_EQ(cancelled_fired.load(), 0);
+  EXPECT_EQ(race_fired.load() + race_cancelled.load(), kTotalRace);
 }
 
-void TestRoomManagerStepTimeoutWithTimingWheel() {
+TEST(TimingWheelTest, RoomManagerStepTimeoutWithTimingWheel) {
   constexpr uint32_t kTickMs = 10;
   constexpr size_t kWheelSize = 32;
 
@@ -251,6 +245,7 @@ void TestRoomManagerStepTimeoutWithTimingWheel() {
 
   TimingWheel wheel(kTickMs, kWheelSize);
   ScopedTimingWheelRunner runner(&wheel);
+  ASSERT_TRUE(runner.Start());
 
   RoomManager mgr(&wheel, [&](const RoomEvent& ev) {
     if (ev.type == RoomEvent::Type::kGameOver) {
@@ -267,8 +262,8 @@ void TestRoomManagerStepTimeoutWithTimingWheel() {
                  .disconnect_timeout_ms = 5'000};
   auto room = mgr.CreateRoom("room-tw-step", "match-tw-step", GameMode::kJieqi,
                              red, black, cfg);
-  XIANGQI_CHECK(room != nullptr);
-  XIANGQI_CHECK(room->State() == RoomState::kPlaying);
+  ASSERT_NE(room, nullptr);
+  EXPECT_EQ(room->State(), RoomState::kPlaying);
 
   for (int i = 0; i < 200 && !game_over.load(); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -276,14 +271,13 @@ void TestRoomManagerStepTimeoutWithTimingWheel() {
 
   runner.Stop();
 
-  XIANGQI_CHECK(game_over.load());
-  XIANGQI_CHECK(room->State() == RoomState::kFinished);
-  XIANGQI_CHECK(winner_side.load() == static_cast<int>(Side::kBlack));
-  XIANGQI_CHECK(reason_code.load() ==
-                static_cast<int>(GameOverReason::kStepTimeout));
+  EXPECT_TRUE(game_over.load());
+  EXPECT_EQ(room->State(), RoomState::kFinished);
+  EXPECT_EQ(winner_side.load(), static_cast<int>(Side::kBlack));
+  EXPECT_EQ(reason_code.load(), static_cast<int>(GameOverReason::kStepTimeout));
 }
 
-void TestRoomManagerDisconnectTimeoutWithTimingWheel() {
+TEST(TimingWheelTest, RoomManagerDisconnectTimeoutWithTimingWheel) {
   constexpr uint32_t kTickMs = 10;
   constexpr size_t kWheelSize = 32;
 
@@ -293,6 +287,7 @@ void TestRoomManagerDisconnectTimeoutWithTimingWheel() {
 
   TimingWheel wheel(kTickMs, kWheelSize);
   ScopedTimingWheelRunner runner(&wheel);
+  ASSERT_TRUE(runner.Start());
 
   RoomManager mgr(&wheel, [&](const RoomEvent& ev) {
     if (ev.type == RoomEvent::Type::kGameOver) {
@@ -309,44 +304,29 @@ void TestRoomManagerDisconnectTimeoutWithTimingWheel() {
                  .disconnect_timeout_ms = 80};
   auto room = mgr.CreateRoom("room-tw-dc", "match-tw-dc", GameMode::kJieqi, red,
                              black, cfg);
-  XIANGQI_CHECK(room != nullptr);
+  ASSERT_NE(room, nullptr);
 
   // Red disconnects briefly and reconnects before timeout; must remain playing.
-  const bool red_offline = room->UpdatePresence(801, false);
-  XIANGQI_CHECK(red_offline);
+  ASSERT_TRUE(room->UpdatePresence(801, false));
   std::this_thread::sleep_for(std::chrono::milliseconds(25));
-  const bool red_online = room->UpdatePresence(801, true);
-  XIANGQI_CHECK(red_online);
+  ASSERT_TRUE(room->UpdatePresence(801, true));
   std::this_thread::sleep_for(std::chrono::milliseconds(90));
-  XIANGQI_CHECK(!game_over.load());
-  XIANGQI_CHECK(room->State() == RoomState::kPlaying);
+  EXPECT_FALSE(game_over.load());
+  EXPECT_EQ(room->State(), RoomState::kPlaying);
 
   // Black disconnects and stays offline past disconnect_timeout_ms -> Red wins.
-  const bool black_offline = room->UpdatePresence(802, false);
-  XIANGQI_CHECK(black_offline);
+  ASSERT_TRUE(room->UpdatePresence(802, false));
   for (int i = 0; i < 200 && !game_over.load(); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 
   runner.Stop();
 
-  XIANGQI_CHECK(game_over.load());
-  XIANGQI_CHECK(room->State() == RoomState::kFinished);
-  XIANGQI_CHECK(winner_side.load() == static_cast<int>(Side::kRed));
-  XIANGQI_CHECK(reason_code.load() ==
-                static_cast<int>(GameOverReason::kDisconnectTimeout));
+  EXPECT_TRUE(game_over.load());
+  EXPECT_EQ(room->State(), RoomState::kFinished);
+  EXPECT_EQ(winner_side.load(), static_cast<int>(Side::kRed));
+  EXPECT_EQ(reason_code.load(),
+            static_cast<int>(GameOverReason::kDisconnectTimeout));
 }
 
 }  // namespace
-
-int main() {
-  TestSingleAndMultiRoundBoundary();
-  TestCancelPreventsExecution();
-  TestConcurrentScheduleAndCancelStress();
-  TestRoomManagerStepTimeoutWithTimingWheel();
-  TestRoomManagerDisconnectTimeoutWithTimingWheel();
-
-  std::cout << "[PASS] timing_wheel_test: all 5 Linux TimingWheel unit & "
-               "RoomManager integration tests passed!\n";
-  return 0;
-}

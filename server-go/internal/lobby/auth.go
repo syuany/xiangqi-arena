@@ -1,16 +1,14 @@
 package lobby
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/golang-jwt/jwt/v5"
 
 	"xiangqi-arena/internal/match"
 )
@@ -47,9 +45,10 @@ var (
 	ErrSamePlayerMatch = errors.New("red and black player uid must differ")
 )
 
-type jwtHeader struct {
-	Alg string `json:"alg"`
-	Typ string `json:"typ"`
+type jwtClaims struct {
+	UID      int64  `json:"uid"`
+	Nickname string `json:"nickname"`
+	jwt.RegisteredClaims
 }
 
 // Claims 表示 JWT 令牌中携带的玩家身份载荷。
@@ -72,7 +71,7 @@ func WithTokenNowFunc(fn func() time.Time) TokenOption {
 	}
 }
 
-// TokenManager 基于标准库 HMAC-SHA256 提供零外部依赖的 HS256 JWT 签发与校验能力。
+// TokenManager 基于 github.com/golang-jwt/jwt/v5 提供标准 HS256 JWT 签发与校验能力。
 type TokenManager struct {
 	secret  []byte
 	ttl     time.Duration
@@ -107,24 +106,20 @@ func (m *TokenManager) Sign(uid int64, nickname string) (string, error) {
 	}
 
 	now := m.nowFunc().UTC()
-	headerJSON, err := json.Marshal(jwtHeader{Alg: jwtAlgorithm, Typ: jwtType})
-	if err != nil {
-		return "", fmt.Errorf("marshal jwt header: %w", err)
+	jc := jwtClaims{
+		UID:      uid,
+		Nickname: nickname,
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(m.ttl)),
+		},
 	}
-	payloadJSON, err := json.Marshal(Claims{
-		UID:       uid,
-		Nickname:  nickname,
-		IssuedAt:  now.Unix(),
-		ExpiresAt: now.Add(m.ttl).Unix(),
-	})
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jc)
+	signed, err := token.SignedString(m.secret)
 	if err != nil {
-		return "", fmt.Errorf("marshal jwt payload: %w", err)
+		return "", fmt.Errorf("sign jwt token: %w", err)
 	}
-
-	enc := base64.RawURLEncoding
-	signingInput := enc.EncodeToString(headerJSON) + "." + enc.EncodeToString(payloadJSON)
-	sig := m.computeMAC(signingInput)
-	return signingInput + "." + enc.EncodeToString(sig), nil
+	return signed, nil
 }
 
 // Verify 校验 HS256 JWT 签名与有效期，并解析玩家身份载荷。
@@ -132,54 +127,60 @@ func (m *TokenManager) Verify(token string) (Claims, error) {
 	if len(m.secret) == 0 {
 		return Claims{}, ErrInvalidSecret
 	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
+
+	var jc jwtClaims
+	parsed, err := jwt.ParseWithClaims(
+		token,
+		&jc,
+		func(t *jwt.Token) (any, error) {
+			if t.Method != jwt.SigningMethodHS256 {
+				return nil, ErrInvalidToken
+			}
+			return m.secret, nil
+		},
+		jwt.WithValidMethods([]string{jwtAlgorithm}),
+		jwt.WithTimeFunc(func() time.Time { return m.nowFunc().UTC() }),
+		jwt.WithExpirationRequired(),
+	)
+
+	if err != nil {
+		if errors.Is(err, jwt.ErrTokenExpired) {
+			if jc.UID <= 0 || jc.ExpiresAt == nil || jc.ExpiresAt.Unix() <= 0 {
+				return Claims{}, ErrInvalidToken
+			}
+			if parsed != nil {
+				if typ, ok := parsed.Header["typ"].(string); !ok || typ != jwtType {
+					return Claims{}, ErrInvalidToken
+				}
+			}
+			return Claims{}, ErrTokenExpired
+		}
 		return Claims{}, ErrInvalidToken
 	}
 
-	enc := base64.RawURLEncoding
-	headerBytes, err := enc.DecodeString(parts[0])
-	if err != nil {
+	if parsed == nil || !parsed.Valid {
 		return Claims{}, ErrInvalidToken
 	}
-	var hdr jwtHeader
-	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
+	if typ, ok := parsed.Header["typ"].(string); !ok || typ != jwtType {
 		return Claims{}, ErrInvalidToken
 	}
-	if hdr.Alg != jwtAlgorithm || hdr.Typ != jwtType {
+	if jc.UID <= 0 || jc.ExpiresAt == nil || jc.ExpiresAt.Unix() <= 0 {
 		return Claims{}, ErrInvalidToken
 	}
-
-	gotSig, err := enc.DecodeString(parts[2])
-	if err != nil {
-		return Claims{}, ErrInvalidToken
-	}
-	expectedSig := m.computeMAC(parts[0] + "." + parts[1])
-	if !hmac.Equal(gotSig, expectedSig) {
-		return Claims{}, ErrInvalidToken
-	}
-
-	payloadBytes, err := enc.DecodeString(parts[1])
-	if err != nil {
-		return Claims{}, ErrInvalidToken
-	}
-	var claims Claims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return Claims{}, ErrInvalidToken
-	}
-	if claims.UID <= 0 || claims.ExpiresAt <= 0 {
-		return Claims{}, ErrInvalidToken
-	}
-	if m.nowFunc().UTC().Unix() >= claims.ExpiresAt {
+	if m.nowFunc().UTC().Unix() >= jc.ExpiresAt.Unix() {
 		return Claims{}, ErrTokenExpired
 	}
-	return claims, nil
-}
 
-func (m *TokenManager) computeMAC(signingInput string) []byte {
-	mac := hmac.New(sha256.New, m.secret)
-	_, _ = mac.Write([]byte(signingInput))
-	return mac.Sum(nil)
+	var issuedAt int64
+	if jc.IssuedAt != nil {
+		issuedAt = jc.IssuedAt.Unix()
+	}
+	return Claims{
+		UID:       jc.UID,
+		Nickname:  jc.Nickname,
+		IssuedAt:  issuedAt,
+		ExpiresAt: jc.ExpiresAt.Unix(),
+	}, nil
 }
 
 // User 表示大厅中存储的玩家基础档案与战绩。
