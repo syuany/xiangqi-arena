@@ -28,7 +28,24 @@ target_link_libraries(xiangqi_engine PUBLIC Threads::Threads)
 xiangqi_apply_warnings(xiangqi_engine)
 
 # ---------------------------------------------------------------------------
-# 2. Cross-Platform Battle Room State Machine & Std Timer Scheduler
+# 2. Pure C++20 Imperfect-Information Jieqi AI Search Engine (跨平台静态库)
+# ---------------------------------------------------------------------------
+add_library(xiangqi_ai STATIC
+  ai/src/zobrist.cc
+  ai/src/search_engine.cc
+)
+target_include_directories(xiangqi_ai PUBLIC
+  common/include
+  ai/include
+)
+target_link_libraries(xiangqi_ai PUBLIC
+  xiangqi_engine
+  Threads::Threads
+)
+xiangqi_apply_warnings(xiangqi_ai)
+
+# ---------------------------------------------------------------------------
+# 3. Cross-Platform Battle Room State Machine & Std Timer Scheduler
 # ---------------------------------------------------------------------------
 add_library(xiangqi_battle STATIC
   common/src/std_timer_scheduler.cc
@@ -50,6 +67,7 @@ add_executable(battle_bridge
   battle/src/bridge_main.cc
 )
 target_link_libraries(battle_bridge PRIVATE
+  xiangqi_ai
   xiangqi_battle
   xiangqi_engine
 )
@@ -107,13 +125,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   xiangqi_apply_warnings(battle_server)
 
   add_executable(ai_server
+    ai/src/ai_service.cc
     ai/src/main.cc
   )
   target_include_directories(ai_server PRIVATE ai/include)
   target_link_libraries(ai_server PRIVATE
+    xiangqi_ai
     xiangqi_engine
     ${XIANGQI_PROTO_TARGETS}
   )
+  if(XIANGQI_HAS_GRPC_DEF)
+    target_compile_definitions(ai_server PRIVATE XIANGQI_HAS_GRPC=1)
+  endif()
   xiangqi_apply_warnings(ai_server)
 else()
   message(STATUS "Non-Linux host detected: skipping Linux epoll/timerfd battle_server & ai_server targets. xiangqi_engine, xiangqi_battle, battle_bridge & tests remain enabled.")
@@ -132,6 +155,15 @@ if(BUILD_TESTING)
   target_link_libraries(room_manager_test PRIVATE xiangqi_battle xiangqi_engine)
   xiangqi_apply_warnings(room_manager_test)
   add_test(NAME room_manager_test COMMAND room_manager_test)
+
+  add_executable(ai_engine_test tests/ai_engine_test.cc)
+  target_link_libraries(ai_engine_test PRIVATE
+    xiangqi_ai
+    xiangqi_battle
+    xiangqi_engine
+  )
+  xiangqi_apply_warnings(ai_engine_test)
+  add_test(NAME ai_engine_test COMMAND ai_engine_test)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(timing_wheel_test tests/timing_wheel_test.cc)

@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -9,6 +11,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "xiangqi/ai/search_engine.h"
 #include "xiangqi/battle/room_manager.h"
 #include "xiangqi/common/std_timer_scheduler.h"
 
@@ -242,6 +245,7 @@ int main() {
   };
 
   xiangqi::StdTimerScheduler scheduler;
+  xiangqi::ai::SearchEngine ai_engine;
   xiangqi::RoomManager room_manager(
       &scheduler, [&write_line](const xiangqi::RoomEvent& ev) {
         if (ev.type != xiangqi::RoomEvent::Type::kGameOver) return;
@@ -474,6 +478,65 @@ int main() {
       room_manager.RemoveRoom(room_id);
       std::ostringstream os;
       os << "{\"type\":\"resp\",\"req_id\":" << req_id << ",\"ok\":true}";
+      write_line(os.str());
+      continue;
+    }
+
+    if (op == "compute_ai_move") {
+      const std::string room_id = req.GetString("room_id");
+      auto room = room_manager.FindRoom(room_id);
+      if (!room) {
+        send_err("room not found");
+        continue;
+      }
+
+      // 严格防透视：AI 仅接收 FullSnapshotFor(0) 脱敏局面，绝不接触暗子真实身份
+      const auto view = room->FullSnapshotFor(0);
+      const int raw_side = static_cast<int>(req.GetInt("ai_side", 0));
+      xiangqi::Side ai_side = view.board.current_turn;
+      if (raw_side == static_cast<int>(xiangqi::Side::kRed)) {
+        ai_side = xiangqi::Side::kRed;
+      } else if (raw_side == static_cast<int>(xiangqi::Side::kBlack)) {
+        ai_side = xiangqi::Side::kBlack;
+      }
+
+      const int raw_diff = static_cast<int>(req.GetInt("difficulty", 2));
+      xiangqi::ai::SearchConfig ai_cfg{};
+      if (raw_diff <= 1) {
+        ai_cfg.difficulty = xiangqi::ai::Difficulty::kEasy;
+        ai_cfg.worker_threads = 1;
+      } else if (raw_diff >= 3) {
+        ai_cfg.difficulty = xiangqi::ai::Difficulty::kMaster;
+        ai_cfg.worker_threads = std::clamp(
+            static_cast<int32_t>(req.GetInt("worker_threads", 4)), 1, 16);
+      } else {
+        ai_cfg.difficulty = xiangqi::ai::Difficulty::kMedium;
+        ai_cfg.worker_threads = 1;
+      }
+      const int64_t budget = req.GetInt("time_budget_ms", 1000);
+      if (budget > 0) {
+        ai_cfg.time_budget_ms = static_cast<int32_t>(budget);
+      }
+
+      const xiangqi::ai::SearchOutput out =
+          ai_engine.ComputeBestMove(view.board, ai_side, ai_cfg);
+      if (!out.best_move.from.IsValidXiangqi() ||
+          !out.best_move.to.IsValidXiangqi()) {
+        send_err("no legal move available");
+        continue;
+      }
+
+      std::ostringstream os;
+      os << std::fixed << std::setprecision(4)
+         << "{\"type\":\"resp\",\"req_id\":" << req_id << ",\"ok\":true,"
+         << "\"from_row\":" << out.best_move.from.row << ","
+         << "\"from_col\":" << out.best_move.from.col << ","
+         << "\"to_row\":" << out.best_move.to.row << ","
+         << "\"to_col\":" << out.best_move.to.col << ","
+         << "\"winrate_estimate\":" << out.winrate_estimate << ","
+         << "\"search_depth\":" << out.search_depth << ","
+         << "\"nodes_searched\":" << out.nodes_searched << ","
+         << "\"elapsed_ms\":" << out.elapsed_ms << "}";
       write_line(os.str());
       continue;
     }
