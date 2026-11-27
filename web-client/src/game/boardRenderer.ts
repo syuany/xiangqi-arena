@@ -72,7 +72,7 @@ export interface PieceSkinMeta {
 export const BOARD_SKINS: Readonly<Record<number, BoardSkinMeta>> = {
   1: {
     id: 1,
-    name: '经典木纹棋盘',
+    name: '经典红木棋盘',
     assetKey: 'board_classic_wood',
     fallbackBg: '#d6b586',
     fallbackLine: '#705032',
@@ -91,13 +91,62 @@ export const BOARD_SKINS: Readonly<Record<number, BoardSkinMeta>> = {
     fallbackBg: '#1a2322',
     fallbackLine: '#b09458',
   },
+  4: {
+    id: 4,
+    name: '游园惊梦棋盘',
+    assetKey: 'board_peony_garden',
+    fallbackBg: '#d5d6d3',
+    fallbackLine: '#7c8185',
+  },
+  5: {
+    id: 5,
+    name: '鎏金岁月棋盘',
+    assetKey: 'board_gilded_years',
+    fallbackBg: '#27241e',
+    fallbackLine: '#b89c56',
+  },
+  6: {
+    id: 6,
+    name: '龙腾天坛棋盘',
+    assetKey: 'board_dragon_tiantan',
+    fallbackBg: '#e0d3b8',
+    fallbackLine: '#8a6430',
+  },
+  7: {
+    id: 7,
+    name: '皮影戏棋盘',
+    assetKey: 'board_shadow_puppet',
+    fallbackBg: '#e4b976',
+    fallbackLine: '#5c3016',
+  },
+  8: {
+    id: 8,
+    name: '朱漆雕龙棋盘',
+    assetKey: 'board_cinnabar_dragon',
+    fallbackBg: '#924230',
+    fallbackLine: '#d4a46c',
+  },
+  9: {
+    id: 9,
+    name: '问道武当棋盘',
+    assetKey: 'board_wudang_ink',
+    fallbackBg: '#e7e6e0',
+    fallbackLine: '#4a4f4d',
+  },
+  10: {
+    id: 10,
+    name: '盘古开天棋盘',
+    assetKey: 'board_pangu_stone',
+    fallbackBg: '#828683',
+    fallbackLine: '#303533',
+  },
 };
 
 /** Built-in static piece skin packs aligned with `deploy/sql/001_init.sql`. */
 export const PIECE_SKINS: Readonly<Record<number, PieceSkinMeta>> = {
   101: {
     id: 101,
-    name: '传统旋木棋子',
+    name: '传统檀木棋子',
     assetKey: 'piece_classic_wood',
     fallbackFace: '#e8c690',
     fallbackRed: '#921e14',
@@ -118,6 +167,38 @@ export const PIECE_SKINS: Readonly<Record<number, PieceSkinMeta>> = {
     fallbackFace: '#343942',
     fallbackRed: '#e46658',
     fallbackBlack: '#e0e4ea',
+  },
+  104: {
+    id: 104,
+    name: '宋韵通宝棋子',
+    assetKey: 'piece_song_coin',
+    fallbackFace: '#4c2b1b',
+    fallbackRed: '#d6a27a',
+    fallbackBlack: '#c4be8c',
+  },
+  105: {
+    id: 105,
+    name: '林间石径棋子',
+    assetKey: 'piece_forest_stone',
+    fallbackFace: '#984e3e',
+    fallbackRed: '#faf4e8',
+    fallbackBlack: '#f4f7f2',
+  },
+  106: {
+    id: 106,
+    name: '烽火棋驹棋子',
+    assetKey: 'piece_beacon_gold',
+    fallbackFace: '#881c12',
+    fallbackRed: '#eece82',
+    fallbackBlack: '#eed086',
+  },
+  107: {
+    id: 107,
+    name: '墨染武当棋子',
+    assetKey: 'piece_wudang_ink',
+    fallbackFace: '#7e1e1a',
+    fallbackRed: '#faf8f4',
+    fallbackBlack: '#fafbfa',
   },
 };
 

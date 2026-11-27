@@ -21,8 +21,8 @@ func TestListSkinsAndStarterLoadout(t *testing.T) {
 	if points != DefaultInitialPoints {
 		t.Fatalf("initial points = %d, want %d", points, DefaultInitialPoints)
 	}
-	if len(allSkins) != 6 {
-		t.Fatalf("len(allSkins) = %d, want 6", len(allSkins))
+	if len(allSkins) != 17 {
+		t.Fatalf("len(allSkins) = %d, want 17", len(allSkins))
 	}
 
 	loadout, err := svc.GetLoadout(ctx, 1001)
@@ -37,8 +37,16 @@ func TestListSkinsAndStarterLoadout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSkins(CategoryBoard) error = %v, want nil", err)
 	}
-	if len(boardSkins) != 3 {
-		t.Fatalf("len(boardSkins) = %d, want 3", len(boardSkins))
+	if len(boardSkins) != 10 {
+		t.Fatalf("len(boardSkins) = %d, want 10", len(boardSkins))
+	}
+
+	_, pieceSkins, err := svc.ListSkins(ctx, 1001, CategoryPiece)
+	if err != nil {
+		t.Fatalf("ListSkins(CategoryPiece) error = %v, want nil", err)
+	}
+	if len(pieceSkins) != 7 {
+		t.Fatalf("len(pieceSkins) = %d, want 7", len(pieceSkins))
 	}
 }
 

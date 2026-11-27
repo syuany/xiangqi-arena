@@ -134,9 +134,20 @@ func defaultCatalogSkins() []skinCatalogEntry {
 		{SkinID: 1, Name: "经典红木棋盘", Category: CategoryBoard, PricePoints: 0, AssetKey: "board_classic_wood", Active: true},
 		{SkinID: 2, Name: "青花瓷韵棋盘", Category: CategoryBoard, PricePoints: 500, AssetKey: "board_blue_porcelain", Active: true},
 		{SkinID: 3, Name: "墨玉鎏金棋盘", Category: CategoryBoard, PricePoints: 1200, AssetKey: "board_jade_gold", Active: true},
+		{SkinID: 4, Name: "游园惊梦棋盘", Category: CategoryBoard, PricePoints: 800, AssetKey: "board_peony_garden", Active: true},
+		{SkinID: 5, Name: "鎏金岁月棋盘", Category: CategoryBoard, PricePoints: 1200, AssetKey: "board_gilded_years", Active: true},
+		{SkinID: 6, Name: "龙腾天坛棋盘", Category: CategoryBoard, PricePoints: 1500, AssetKey: "board_dragon_tiantan", Active: true},
+		{SkinID: 7, Name: "皮影戏棋盘", Category: CategoryBoard, PricePoints: 1600, AssetKey: "board_shadow_puppet", Active: true},
+		{SkinID: 8, Name: "朱漆雕龙棋盘", Category: CategoryBoard, PricePoints: 1500, AssetKey: "board_cinnabar_dragon", Active: true},
+		{SkinID: 9, Name: "问道武当棋盘", Category: CategoryBoard, PricePoints: 1800, AssetKey: "board_wudang_ink", Active: true},
+		{SkinID: 10, Name: "盘古开天棋盘", Category: CategoryBoard, PricePoints: 1800, AssetKey: "board_pangu_stone", Active: true},
 		{SkinID: 101, Name: "传统檀木棋子", Category: CategoryPiece, PricePoints: 0, AssetKey: "piece_classic_wood", Active: true},
 		{SkinID: 102, Name: "翡翠玉石棋子", Category: CategoryPiece, PricePoints: 800, AssetKey: "piece_emerald_jade", Active: true},
 		{SkinID: 103, Name: "玄铁战甲棋子", Category: CategoryPiece, PricePoints: 1500, AssetKey: "piece_obsidian_iron", Active: true},
+		{SkinID: 104, Name: "宋韵通宝棋子", Category: CategoryPiece, PricePoints: 1000, AssetKey: "piece_song_coin", Active: true},
+		{SkinID: 105, Name: "林间石径棋子", Category: CategoryPiece, PricePoints: 800, AssetKey: "piece_forest_stone", Active: true},
+		{SkinID: 106, Name: "烽火棋驹棋子", Category: CategoryPiece, PricePoints: 1400, AssetKey: "piece_beacon_gold", Active: true},
+		{SkinID: 107, Name: "墨染武当棋子", Category: CategoryPiece, PricePoints: 1500, AssetKey: "piece_wudang_ink", Active: true},
 	}
 }
 

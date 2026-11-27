@@ -1040,8 +1040,8 @@ func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
 	}
 	var listResp ShopListResp
 	_ = json.Unmarshal(listEnv.Payload, &listResp)
-	if listResp.CurrentPoints != 1000 || len(listResp.Items) != 6 {
-		t.Fatalf("shop list = (points=%d, items=%d), want (1000, 6)", listResp.CurrentPoints, len(listResp.Items))
+	if listResp.CurrentPoints != 1000 || len(listResp.Items) != 17 {
+		t.Fatalf("shop list = (points=%d, items=%d), want (1000, 17)", listResp.CurrentPoints, len(listResp.Items))
 	}
 
 	// 2. 幂等兑换皮肤 2（500 积分），重复提交同一 client_order_no 不二次扣款
