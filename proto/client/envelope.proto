@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package xiangqi.client;
+
+option go_package = "xiangqi-arena/gen/client;clientpb";
+
+import "common/types.proto";
+
+// WebSocket 业务指令集
+enum CmdId {
+  CMD_UNSPECIFIED = 0;
+
+  // 连接与鉴权 (100~199)
+  CMD_LOGIN_REQ = 101;
+  CMD_LOGIN_RESP = 102;
+  CMD_HEARTBEAT_REQ = 103;
+  CMD_HEARTBEAT_RESP = 104;
+  CMD_KICK_OUT_NOTIFY = 105;
+
+  // 匹配与大厅 (200~299)
+  CMD_MATCH_START_REQ = 201;
+  CMD_MATCH_START_RESP = 202;
+  CMD_MATCH_CANCEL_REQ = 203;
+  CMD_MATCH_CANCEL_RESP = 204;
+  CMD_MATCH_FOUND_NOTIFY = 205;
+  CMD_CHAT_SEND_REQ = 210;
+  CMD_CHAT_BROADCAST = 211;
+  CMD_LEADERBOARD_REQ = 220;
+  CMD_LEADERBOARD_RESP = 221;
+
+  // 对局战斗 (300~399)
+  CMD_ROOM_JOIN_REQ = 301;
+  CMD_ROOM_SNAPSHOT_NOTIFY = 302;
+  CMD_MOVE_REQ = 303;
+  CMD_MOVE_BROADCAST = 304;
+  CMD_RESIGN_REQ = 305;
+  CMD_DRAW_OFFER_REQ = 306;
+  CMD_DRAW_ANSWER_REQ = 307;
+  CMD_GAME_OVER_NOTIFY = 308;
+  CMD_AI_REVIEW_REQ = 320;
+  CMD_AI_REVIEW_NOTIFY = 321;
+
+  // 商城与背包 (400~499)
+  CMD_SHOP_LIST_REQ = 401;
+  CMD_SHOP_LIST_RESP = 402;
+  CMD_SHOP_BUY_REQ = 403;
+  CMD_SHOP_BUY_RESP = 404;
+  CMD_SKIN_EQUIP_REQ = 405;
+  CMD_SKIN_EQUIP_RESP = 406;
+}
+
+// WebSocket 二进制帧统一封包
+message Envelope {
+  CmdId cmd = 1;
+  uint64 seq = 2;                  // 请求序列号，用于客户端关联请求与响应
+  int64 timestamp_ms = 3;
+  xiangqi.common.ErrorCode code = 4;
+  string message = 5;
+  bytes payload = 6;               // 具体业务 Protobuf 序列化字节
+}

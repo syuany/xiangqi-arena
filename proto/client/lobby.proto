@@ -1,0 +1,104 @@
+syntax = "proto3";
+
+package xiangqi.client;
+
+option go_package = "xiangqi-arena/gen/client;clientpb";
+
+import "common/types.proto";
+
+message LoginReq {
+  string token = 1; // JWT
+}
+
+message LoginResp {
+  xiangqi.common.PlayerInfo self = 1;
+  int64 points = 2;
+  string active_room_id = 3; // 非空表示有未结束对局，客户端应立即触发断线重连恢复
+}
+
+message HeartbeatReq {
+  int64 client_time_ms = 1;
+}
+
+message HeartbeatResp {
+  int64 server_time_ms = 1;
+}
+
+message KickOutNotify {
+  xiangqi.common.ErrorCode reason = 1;
+  string detail = 2;
+}
+
+// 匹配（含人机直接开局）
+enum MatchType {
+  MATCH_TYPE_UNSPECIFIED = 0;
+  MATCH_TYPE_RANKED_PVP = 1;
+  MATCH_TYPE_PVE_AI = 2;
+}
+
+enum AiDifficulty {
+  AI_DIFFICULTY_UNSPECIFIED = 0;
+  AI_DIFFICULTY_EASY = 1;
+  AI_DIFFICULTY_MEDIUM = 2;
+  AI_DIFFICULTY_MASTER = 3;
+}
+
+message MatchStartReq {
+  xiangqi.common.GameMode mode = 1;
+  MatchType match_type = 2;
+  AiDifficulty ai_difficulty = 3; // 仅 PVE 模式生效
+}
+
+message MatchStartResp {
+  int32 estimated_wait_sec = 1;
+}
+
+message MatchCancelReq {}
+message MatchCancelResp {}
+
+message MatchFoundNotify {
+  string room_id = 1;
+  xiangqi.common.GameMode mode = 2;
+  xiangqi.common.Side your_side = 3;
+  xiangqi.common.PlayerInfo opponent = 4;
+}
+
+// 聊天频道
+enum ChatChannel {
+  CHAT_CHANNEL_UNSPECIFIED = 0;
+  CHAT_CHANNEL_WORLD = 1;
+  CHAT_CHANNEL_ROOM = 2;
+}
+
+message ChatSendReq {
+  ChatChannel channel = 1;
+  string room_id = 2;
+  string content = 3;
+}
+
+message ChatBroadcast {
+  ChatChannel channel = 1;
+  string room_id = 2;
+  int64 sender_uid = 3;
+  string sender_nickname = 4;
+  string content = 5;
+  int64 sent_at_ms = 6;
+}
+
+// 排行榜
+message LeaderboardReq {
+  xiangqi.common.GameMode mode = 1;
+  int32 top_n = 2;
+}
+
+message LeaderboardEntry {
+  int32 rank = 1;
+  xiangqi.common.PlayerInfo player = 2;
+  int32 wins = 3;
+  int32 losses = 4;
+}
+
+message LeaderboardResp {
+  repeated LeaderboardEntry entries = 1;
+  int32 self_rank = 2;
+}

@@ -1,0 +1,100 @@
+syntax = "proto3";
+
+package xiangqi.client;
+
+option go_package = "xiangqi-arena/gen/client;clientpb";
+
+import "common/types.proto";
+
+message RoomJoinReq {
+  string room_id = 1;
+}
+
+message PlayerClock {
+  int64 total_left_ms = 1; // 剩余总局时
+  int64 step_left_ms = 2;  // 当前步剩余读秒
+  bool online = 3;
+}
+
+// 全量局面快照（用于开局初始化 & 断线重连恢复，暗子已做 Fog-of-War 脱敏）
+message RoomSnapshotNotify {
+  string room_id = 1;
+  xiangqi.common.GameMode mode = 2;
+  uint32 seq_version = 3; // 局面版本号，防乱序
+  xiangqi.common.PlayerInfo red_player = 4;
+  xiangqi.common.PlayerInfo black_player = 5;
+  xiangqi.common.Side current_turn = 6;
+  repeated xiangqi.common.Piece pieces = 7;
+  repeated xiangqi.common.PieceType red_captured = 8;   // 红方吃掉的黑子
+  repeated xiangqi.common.PieceType black_captured = 9; // 黑方吃掉的红子
+  PlayerClock red_clock = 10;
+  PlayerClock black_clock = 11;
+  int32 move_count = 12;
+}
+
+message MoveReq {
+  string room_id = 1;
+  xiangqi.common.Move move = 2;
+}
+
+// 合法走子广播：如移动的是暗子，服务端校验通过后在此揭晓真实子力
+message MoveBroadcast {
+  string room_id = 1;
+  uint32 seq_version = 2;
+  xiangqi.common.Side actor_side = 3;
+  xiangqi.common.Move move = 4;
+  bool revealed = 5;
+  xiangqi.common.PieceType revealed_piece = 6; // 仅 revealed=true 时有效
+  bool captured = 7;
+  xiangqi.common.PieceType captured_piece = 8; // 若吃掉对方暗子，按规则是否翻明由服务端控制
+  bool is_check = 9;
+  xiangqi.common.Side next_turn = 10;
+  PlayerClock red_clock = 11;
+  PlayerClock black_clock = 12;
+}
+
+message ResignReq {
+  string room_id = 1;
+}
+
+message DrawOfferReq {
+  string room_id = 1;
+}
+
+message DrawAnswerReq {
+  string room_id = 1;
+  bool accept = 2;
+}
+
+enum GameOverReason {
+  GAME_OVER_UNSPECIFIED = 0;
+  GAME_OVER_CHECKMATE = 1;
+  GAME_OVER_RESIGN = 2;
+  GAME_OVER_STEP_TIMEOUT = 3;
+  GAME_OVER_TOTAL_TIMEOUT = 4;
+  GAME_OVER_DISCONNECT_TIMEOUT = 5;
+  GAME_OVER_DRAW_AGREED = 6;
+  GAME_OVER_STALEMATE = 7;
+}
+
+message GameOverNotify {
+  string room_id = 1;
+  string match_id = 2; // 全局唯一对局号（用于结算幂等与复盘查询）
+  xiangqi.common.Side winner = 3; // SIDE_NONE 表示和棋
+  GameOverReason reason = 4;
+  int32 red_elo_delta = 5;
+  int32 black_elo_delta = 6;
+  int64 red_points_reward = 7;
+  int64 black_points_reward = 8;
+}
+
+// 异步大模型棋局复盘
+message AiReviewReq {
+  string match_id = 1;
+}
+
+message AiReviewNotify {
+  string match_id = 1;
+  string markdown_report = 2;
+  repeated float red_winrate_curve = 3; // C++ 引擎评估的每步红方胜率
+}

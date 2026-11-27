@@ -1,0 +1,15 @@
+[Unit]
+Description=Xiangqi Arena C++20 Battle Room Server
+After=network.target
+
+[Service]
+Type=simple
+User=xiangqi
+WorkingDirectory=/opt/xiangqi-arena
+ExecStart=/opt/xiangqi-arena/server-cpp/build/battle_server
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

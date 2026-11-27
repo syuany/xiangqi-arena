@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package xiangqi.internal;
+
+option go_package = "xiangqi-arena/gen/internal;internalpb";
+
+import "common/types.proto";
+import "client/battle.proto";
+
+// Go Gateway / Match 调用 C++ 核心战斗服的内部 gRPC 协议
+service BattleService {
+  // Match 服在撮合成功后调用，在 C++ 房间服创建对局并洗牌
+  rpc CreateRoom(CreateRoomReq) returns (CreateRoomResp);
+
+  // 玩家进房或断线重连时拉取脱敏全量局面快照
+  rpc GetSnapshot(GetSnapshotReq) returns (GetSnapshotResp);
+
+  // 玩家提交走子（C++ 侧校验合法性、翻开暗子、更新时钟）
+  rpc SubmitMove(SubmitMoveReq) returns (SubmitMoveResp);
+
+  // 认输
+  rpc Resign(InternalResignReq) returns (InternalResignResp);
+
+  // Gateway 上报玩家掉线/重连状态（触发或取消 60s 掉线时间轮）
+  rpc UpdatePresence(UpdatePresenceReq) returns (UpdatePresenceResp);
+
+  // 服务端流：C++ 房间服主动向 Gateway 推送超时判负、AI 落子广播等事件
+  rpc StreamRoomEvents(StreamRoomEventsReq) returns (stream RoomEvent);
+}
+
+message CreateRoomReq {
+  string room_id = 1;
+  string match_id = 2;
+  xiangqi.common.GameMode mode = 3;
+  xiangqi.common.PlayerInfo red_player = 4;
+  xiangqi.common.PlayerInfo black_player = 5;
+  int32 step_timeout_sec = 6;  // 如 30s
+  int32 total_timeout_sec = 7; // 如 600s
+  int32 ai_difficulty = 8;     // 若一方为 bot，指定 AI 难度
+}
+
+message CreateRoomResp {
+  xiangqi.common.ErrorCode code = 1;
+  string message = 2;
+}
+
+message GetSnapshotReq {
+  string room_id = 1;
+  int64 viewer_uid = 2; // 用于按视角做安全投影
+}
+
+message GetSnapshotResp {
+  xiangqi.common.ErrorCode code = 1;
+  xiangqi.client.RoomSnapshotNotify snapshot = 2;
+}
+
+message SubmitMoveReq {
+  string room_id = 1;
+  int64 uid = 2;
+  xiangqi.common.Move move = 3;
+}
+
+message SubmitMoveResp {
+  xiangqi.common.ErrorCode code = 1;
+  string message = 2;
+  xiangqi.client.MoveBroadcast broadcast = 3;
+  xiangqi.client.GameOverNotify game_over = 4; // 非空表示本步后对局结束
+}
+
+message InternalResignReq {
+  string room_id = 1;
+  int64 uid = 2;
+}
+
+message InternalResignResp {
+  xiangqi.common.ErrorCode code = 1;
+  xiangqi.client.GameOverNotify game_over = 2;
+}
+
+message UpdatePresenceReq {
+  string room_id = 1;
+  int64 uid = 2;
+  bool online = 3;
+}
+
+message UpdatePresenceResp {
+  xiangqi.common.ErrorCode code = 1;
+}
+
+message StreamRoomEventsReq {
+  string gateway_id = 1;
+}
+
+message RoomEvent {
+  string room_id = 1;
+  repeated int64 target_uids = 2;
+  oneof event {
+    xiangqi.client.MoveBroadcast move_broadcast = 3;
+    xiangqi.client.GameOverNotify game_over = 4;
+  }
+}

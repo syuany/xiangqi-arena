@@ -1,0 +1,94 @@
+syntax = "proto3";
+
+package xiangqi.common;
+
+option go_package = "xiangqi-arena/gen/common;commonpb";
+
+// 支持的棋类模式，对应 C++ IGameLogic 子类
+enum GameMode {
+  GAME_MODE_UNSPECIFIED = 0;
+  GAME_MODE_JIEQI = 1;    // 揭棋（首发）
+  GAME_MODE_XIANGQI = 2;  // 标准象棋
+  GAME_MODE_BANQI = 3;    // 翻翻棋
+}
+
+// 阵营
+enum Side {
+  SIDE_NONE = 0;
+  SIDE_RED = 1;
+  SIDE_BLACK = 2;
+}
+
+// 棋子类型：揭棋暗子在未翻开前下发给客户端必须为 PIECE_HIDDEN
+enum PieceType {
+  PIECE_NONE = 0;
+  PIECE_HIDDEN = 1;   // 未翻开的暗子（防透视脱敏值）
+  PIECE_GENERAL = 2;  // 帅 / 将
+  PIECE_ADVISOR = 3;  // 仕 / 士
+  PIECE_ELEPHANT = 4; // 相 / 象
+  PIECE_HORSE = 5;    // 马
+  PIECE_CHARIOT = 6;  // 车
+  PIECE_CANNON = 7;   // 炮
+  PIECE_SOLDIER = 8;  // 兵 / 卒
+}
+
+// 棋盘坐标 (标准象棋/揭棋: row 0..9, col 0..8)
+message Position {
+  int32 row = 1;
+  int32 col = 2;
+}
+
+// 单个棋子对外视图
+message Piece {
+  int32 piece_id = 1;     // 棋子在房间内的唯一编号
+  Side side = 2;
+  PieceType type = 3;     // 暗子一律为 PIECE_HIDDEN
+  bool is_hidden = 4;     // 是否尚未翻开
+  Position pos = 5;
+}
+
+// 走法
+message Move {
+  Position from = 1;
+  Position to = 2;
+}
+
+// 皮肤装扮
+message SkinLoadout {
+  int64 board_skin_id = 1;
+  int64 piece_skin_id = 2;
+  int64 avatar_frame_id = 3;
+}
+
+// 玩家对外基础信息
+message PlayerInfo {
+  int64 uid = 1;
+  string nickname = 2;
+  string avatar_url = 3;
+  int32 elo = 4;
+  bool is_bot = 5;
+  SkinLoadout skins = 6;
+}
+
+// 统一错误码
+enum ErrorCode {
+  ERR_OK = 0;
+  ERR_INTERNAL = 1000;
+  ERR_INVALID_PARAM = 1001;
+  ERR_UNAUTHORIZED = 1002;
+  ERR_DUPLICATE_LOGIN = 1003;
+
+  // 匹配与房间
+  ERR_ALREADY_IN_MATCH = 2001;
+  ERR_ALREADY_IN_ROOM = 2002;
+  ERR_ROOM_NOT_FOUND = 2003;
+  ERR_NOT_YOUR_TURN = 2004;
+  ERR_ILLEGAL_MOVE = 2005;
+  ERR_GAME_ALREADY_OVER = 2006;
+
+  // 商城与积分
+  ERR_INSUFFICIENT_POINTS = 3001;
+  ERR_SKIN_NOT_FOUND = 3002;
+  ERR_SKIN_ALREADY_OWNED = 3003;
+  ERR_DUPLICATE_ORDER = 3004;
+}

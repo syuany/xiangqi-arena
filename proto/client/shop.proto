@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package xiangqi.client;
+
+option go_package = "xiangqi-arena/gen/client;clientpb";
+
+enum SkinCategory {
+  SKIN_CATEGORY_UNSPECIFIED = 0;
+  SKIN_CATEGORY_BOARD = 1;        // 棋盘皮肤
+  SKIN_CATEGORY_PIECE = 2;        // 棋子皮肤
+  SKIN_CATEGORY_AVATAR_FRAME = 3; // 头像框
+}
+
+message SkinItem {
+  int64 skin_id = 1;
+  string name = 2;
+  SkinCategory category = 3;
+  int64 price_points = 4;
+  string preview_url = 5;
+  bool owned = 6;
+  bool equipped = 7;
+}
+
+message ShopListReq {
+  SkinCategory category = 1; // UNSPECIFIED 表示全部
+}
+
+message ShopListResp {
+  int64 current_points = 1;
+  repeated SkinItem items = 2;
+}
+
+message ShopBuyReq {
+  int64 skin_id = 1;
+  string client_order_no = 2; // 客户端生成的幂等订单号（UUID）
+}
+
+message ShopBuyResp {
+  string order_no = 1;
+  int64 remaining_points = 2;
+  int64 skin_id = 3;
+}
+
+message SkinEquipReq {
+  int64 skin_id = 1;
+}
+
+message SkinEquipResp {
+  int64 skin_id = 1;
+  SkinCategory category = 2;
+}

@@ -1,0 +1,42 @@
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment & Secrets
+.env
+.env.local
+*.pem
+*.key
+
+# Go
+server-go/bin/
+server-go/gen/
+*.test
+*.out
+coverage.txt
+
+# C++ / CMake
+server-cpp/build/
+server-cpp/gen/
+*.o
+*.obj
+*.a
+*.so
+*.exe
+compile_commands.json
+
+# Node / Web Client
+web-client/node_modules/
+web-client/dist/
+web-client/src/gen/
+npm-debug.log*
+
+# Profiling & Logs
+*.perf
+perf.data*
+flamegraph*.svg
+*.log

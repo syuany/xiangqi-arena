@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package xiangqi.internal;
+
+option go_package = "xiangqi-arena/gen/internal;internalpb";
+
+import "common/types.proto";
+
+// C++ 揭棋/象棋 AI 搜索服务
+service ChessAIService {
+  // 计算当前局面最佳走法（仅传入 AI 视角可见信息，同样遵守不完全信息规则）
+  rpc ComputeBestMove(ComputeBestMoveReq) returns (ComputeBestMoveResp);
+
+  // 对整局棋谱进行逐步胜率评估（供大模型复盘服务调用）
+  rpc EvaluateReplay(EvaluateReplayReq) returns (EvaluateReplayResp);
+}
+
+message ComputeBestMoveReq {
+  xiangqi.common.GameMode mode = 1;
+  xiangqi.common.Side ai_side = 2;
+  repeated xiangqi.common.Piece visible_pieces = 3;
+  repeated xiangqi.common.PieceType red_captured = 4;
+  repeated xiangqi.common.PieceType black_captured = 5;
+  int32 difficulty = 6;       // 1=入门, 2=进阶, 3=大师
+  int32 time_budget_ms = 7;   // 单步最大搜索时间预算
+}
+
+message ComputeBestMoveResp {
+  xiangqi.common.Move best_move = 1;
+  float winrate_estimate = 2; // [-1.0, 1.0] 或 [0.0, 1.0]
+  int32 search_depth = 3;
+  int64 nodes_searched = 4;
+  int32 elapsed_ms = 5;
+}
+
+message EvaluateReplayReq {
+  xiangqi.common.GameMode mode = 1;
+  repeated xiangqi.common.Move moves = 2;
+  repeated xiangqi.common.PieceType revealed_pieces = 3; // 对应每步翻开的暗子（无则为 PIECE_NONE）
+}
+
+message EvaluateReplayResp {
+  repeated float red_winrate_per_ply = 1;
+}
