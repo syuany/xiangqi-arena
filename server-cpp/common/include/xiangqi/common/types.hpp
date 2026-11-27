@@ -72,6 +72,17 @@ struct BoardSnapshot {
   std::vector<PieceType> black_captured;
 };
 
+enum class GameOverReason : uint8_t {
+  kNone = 0,
+  kCheckmate = 1,
+  kResign = 2,
+  kStepTimeout = 3,
+  kTotalTimeout = 4,
+  kDisconnectTimeout = 5,
+  kDrawAgreed = 6,
+  kStalemate = 7,
+};
+
 struct MoveResult {
   bool ok = false;
   std::string error_message;
@@ -82,6 +93,7 @@ struct MoveResult {
   bool is_check = false;
   bool game_over = false;
   Side winner = Side::kNone;
+  GameOverReason game_over_reason = GameOverReason::kNone;
 };
 
 } // namespace xiangqi

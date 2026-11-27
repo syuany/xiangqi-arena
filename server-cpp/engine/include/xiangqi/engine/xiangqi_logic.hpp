@@ -16,7 +16,11 @@ class XiangqiLogic final : public IGameLogic {
   MoveResult ApplyMove(Side, const Move&) override { return MoveResult{.ok = false, .error_message = "not implemented"}; }
   Side CurrentTurn() const override { return Side::kRed; }
   bool IsGameOver(Side*) const override { return false; }
-  BoardSnapshot BuildSnapshot(Side) const override { return BoardSnapshot{.mode = GameMode::kXiangqi}; }
+  BoardSnapshot BuildSnapshot(Side) const override {
+    BoardSnapshot snap{};
+    snap.mode = GameMode::kXiangqi;
+    return snap;
+  }
 };
 
 } // namespace xiangqi

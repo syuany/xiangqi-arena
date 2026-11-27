@@ -73,7 +73,7 @@ void TimingWheel::Stop() {
 TimingWheel::TimerId TimingWheel::ScheduleAfterMs(uint64_t delay_ms, Callback cb) {
   std::lock_guard<std::mutex> lock(mu_);
   const uint64_t ticks = std::max<uint64_t>(1, (delay_ms + tick_ms_ - 1) / tick_ms_);
-  const size_t rounds = static_cast<size_t>(ticks / wheel_size_);
+  const size_t rounds = static_cast<size_t>((ticks - 1) / wheel_size_);
   const size_t target_slot = (current_slot_ + ticks) % wheel_size_;
 
   const TimerId id = next_id_++;
@@ -83,6 +83,7 @@ TimingWheel::TimerId TimingWheel::ScheduleAfterMs(uint64_t delay_ms, Callback cb
 }
 
 bool TimingWheel::Cancel(TimerId id) {
+  if (id == 0) return false;
   std::lock_guard<std::mutex> lock(mu_);
   auto it = task_slot_index_.find(id);
   if (it == task_slot_index_.end()) return false;

@@ -7,19 +7,18 @@
 #include <unordered_map>
 #include <vector>
 
+#include "xiangqi/common/timer_scheduler.hpp"
+
 namespace xiangqi {
 
 // Linux epoll + timerfd 驱动的轻量级时间轮，用于高效管理海量房间的：
 //   - 每步 30s 读秒超时
 //   - 10min 总局时耗尽
 //   - 掉线 60s 判负
-class TimingWheel {
+class TimingWheel final : public ITimerScheduler {
  public:
-  using TimerId = uint64_t;
-  using Callback = std::function<void()>;
-
   explicit TimingWheel(uint32_t tick_ms = 100, size_t wheel_size = 600);
-  ~TimingWheel();
+  ~TimingWheel() override;
 
   TimingWheel(const TimingWheel&) = delete;
   TimingWheel& operator=(const TimingWheel&) = delete;
@@ -30,8 +29,8 @@ class TimingWheel {
   void Stop();
 
   // 投递一次性延时任务，返回可用于取消的 TimerId
-  TimerId ScheduleAfterMs(uint64_t delay_ms, Callback cb);
-  bool Cancel(TimerId id);
+  TimerId ScheduleAfterMs(uint64_t delay_ms, Callback cb) override;
+  bool Cancel(TimerId id) override;
 
  private:
   struct Task {

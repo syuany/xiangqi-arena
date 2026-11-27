@@ -1,17 +1,20 @@
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <iostream>
+#include <memory>
+#include <string>
 #include <thread>
 
+#include "xiangqi/battle/battle_service.hpp"
 #include "xiangqi/battle/room_manager.hpp"
 #include "xiangqi/common/timing_wheel.hpp"
 
 namespace {
-xiangqi::TimingWheel* g_wheel = nullptr;
+volatile std::sig_atomic_t g_shutdown_requested = 0;
 
 void HandleSignal(int) {
-  if (g_wheel) {
-    g_wheel->Stop();
-  }
+  g_shutdown_requested = 1;
 }
 } // namespace
 
@@ -21,18 +24,69 @@ int main() {
     std::cerr << "[battle_server] failed to initialize Linux epoll/timerfd\n";
     return 1;
   }
-  g_wheel = &wheel;
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
   xiangqi::RoomManager room_manager(wheel);
+  std::atomic<bool> exiting{false};
 
+#ifdef XIANGQI_HAS_GRPC
+  xiangqi::BattleServiceImpl service(room_manager);
+  room_manager.SetEventCallback([&service](const xiangqi::RoomEvent& ev) {
+    service.EnqueueRoomEvent(ev);
+  });
+
+  const std::string listen_addr = "0.0.0.0:50051";
+  grpc::ServerBuilder builder;
+  builder.AddListeningPort(listen_addr, grpc::InsecureServerCredentials());
+  builder.RegisterService(&service);
+  std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
+  if (!server) {
+    std::cerr << "[battle_server] failed to start gRPC server on " << listen_addr << "\n";
+    return 1;
+  }
+
+  std::thread signal_watcher([&]() {
+    while (!exiting.load()) {
+      if (g_shutdown_requested != 0) {
+        wheel.Stop();
+        server->Shutdown();
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  });
+  std::thread wheel_thread([&wheel]() { wheel.RunEventLoop(); });
+  std::cout << "[battle_server] Linux epoll+timerfd timing wheel & gRPC BattleService listening on "
+            << listen_addr << "\n";
+  server->Wait();
+  exiting.store(true);
+  wheel.Stop();
+  if (signal_watcher.joinable()) {
+    signal_watcher.join();
+  }
+  if (wheel_thread.joinable()) {
+    wheel_thread.join();
+  }
+#else
+  std::thread signal_watcher([&]() {
+    while (!exiting.load()) {
+      if (g_shutdown_requested != 0) {
+        wheel.Stop();
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  });
   std::cout << "[battle_server] Linux epoll+timerfd timing wheel started (active_rooms="
             << room_manager.ActiveRoomCount() << ")\n";
-  std::cout << "[battle_server] TODO: mount gRPC BattleService on 0.0.0.0:50051 after `make proto`\n";
-
-  // 运行 Linux epoll + timerfd 事件循环直到收到 SIGINT/SIGTERM
+  std::cout << "[battle_server] gRPC disabled; run `make proto` on Linux to enable BattleService on 0.0.0.0:50051\n";
   wheel.RunEventLoop();
+  exiting.store(true);
+  if (signal_watcher.joinable()) {
+    signal_watcher.join();
+  }
+#endif
 
   std::cout << "[battle_server] shutdown cleanly\n";
   return 0;
