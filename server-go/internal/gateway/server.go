@@ -12,13 +12,18 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xiangqi-arena/internal/rpc"
-
 	"github.com/gorilla/websocket"
+
+	"xiangqi-arena/internal/lobby"
+	"xiangqi-arena/internal/match"
+	"xiangqi-arena/internal/rpc"
 )
 
 var (
+	// ErrSessionClosed 表示连接已关闭，无法继续发送帧。
 	ErrSessionClosed = errors.New("session closed")
+
+	// ErrSendQueueFull 表示单个连接的异步发送缓冲区已满。
 	ErrSendQueueFull = errors.New("session send queue full")
 )
 
@@ -26,6 +31,9 @@ const (
 	defaultReadTimeout  = 45 * time.Second
 	defaultWriteTimeout = 10 * time.Second
 	maxMessageBytes     = 64 * 1024
+	defaultJWTSecret    = "dev-change-me-in-prod"
+	defaultTopN         = 20
+	maxTopN             = 100
 )
 
 // wsSession 封装单个 gorilla/websocket 连接，采用单写协程 (writePump) 确保零并发写冲突。
@@ -89,7 +97,7 @@ func (s *wsSession) KickOut(reason string) error {
 		return err
 	}
 	_ = s.Send(frame)
-	// 给 writePump 短暂时间刷出 KickOut 帧
+	// 给 writePump 短暂时间刷出 KickOut 帧。
 	time.Sleep(15 * time.Millisecond)
 	return nil
 }
@@ -115,7 +123,7 @@ func (s *wsSession) writePump() {
 				return
 			}
 		case <-s.doneCh:
-			// 尽量排空已在队列中的最后一帧（如 KickOutNotify）
+			// 尽量排空已在队列中的最后一帧（如 KickOutNotify）。
 			for {
 				select {
 				case frame := <-s.sendCh:
@@ -129,37 +137,149 @@ func (s *wsSession) writePump() {
 	}
 }
 
-// Server 承载 WebSocket 接入、Hub 会话管理、Router 指令分发与 C++ BattleBackend 对接。
+type roomBinding struct {
+	matchID    string
+	redUID     int64
+	blackUID   int64
+	redELO     int32
+	blackELO   int32
+	blackIsBot bool
+}
+
+// ServerOption 用于自定义 Gateway Server 的鉴权、匹配、聊天、排行榜与 Bot 参数。
+type ServerOption func(*Server)
+
+// WithTokenManager 注入自定义 JWT 令牌管理器。
+func WithTokenManager(tm *lobby.TokenManager) ServerOption {
+	return func(s *Server) {
+		if tm != nil {
+			s.tokens = tm
+		}
+	}
+}
+
+// WithJWTSecret 使用指定密钥初始化默认 HS256 JWT 令牌管理器。
+func WithJWTSecret(secret string) ServerOption {
+	return func(s *Server) {
+		if strings.TrimSpace(secret) != "" {
+			s.tokens = lobby.NewTokenManager(secret, lobby.DefaultTokenTTL)
+		}
+	}
+}
+
+// WithUserStore 注入自定义用户档案与幂等结算存储。
+func WithUserStore(store *lobby.UserStore) ServerOption {
+	return func(s *Server) {
+		if store != nil {
+			s.users = store
+		}
+	}
+}
+
+// WithMatchPool 注入自定义 ELO 匹配池。
+func WithMatchPool(pool *match.Pool) ServerOption {
+	return func(s *Server) {
+		if pool != nil {
+			s.matchPool = pool
+		}
+	}
+}
+
+// WithChatService 注入自定义聊天服务（可挂载 MemoryChatBroker 或 RedisChatBroker）。
+func WithChatService(chatSvc *lobby.ChatService) ServerOption {
+	return func(s *Server) {
+		if chatSvc != nil {
+			s.chat = chatSvc
+		}
+	}
+}
+
+// WithLeaderboard 注入自定义排行榜存储（MemoryLeaderboard 或 RedisLeaderboard）。
+func WithLeaderboard(lb lobby.LeaderboardStore) ServerOption {
+	return func(s *Server) {
+		if lb != nil {
+			s.leaderboard = lb
+		}
+	}
+}
+
+// WithBotThinkDelay 配置拟人化兜底 Bot 的思考延迟区间（生产默认 1~2.5s，单测可缩短）。
+func WithBotThinkDelay(minDelay, maxDelay time.Duration) ServerOption {
+	return func(s *Server) {
+		if minDelay > 0 {
+			s.botThinkMin = minDelay
+		}
+		if maxDelay >= minDelay && maxDelay > 0 {
+			s.botThinkMax = maxDelay
+		}
+	}
+}
+
+// WithEstimatedWaitSec 配置返回给客户端的预估等待秒数提示。
+func WithEstimatedWaitSec(sec int32) ServerOption {
+	return func(s *Server) {
+		if sec > 0 {
+			s.estimatedWaitSec = sec
+		}
+	}
+}
+
+// Server 承载 WebSocket 接入、Hub 会话管理、Router 指令分发、匹配撮合、聊天、排行榜与 C++ BattleBackend 对接。
 type Server struct {
 	hub      *Hub
 	router   *Router
 	battle   rpc.BattleBackend
 	upgrader websocket.Upgrader
 
-	readTimeout time.Duration
-	nextUID     atomic.Int64
-	nextRoomSeq atomic.Int64
+	tokens      *lobby.TokenManager
+	users       *lobby.UserStore
+	matchPool   *match.Pool
+	chat        *lobby.ChatService
+	leaderboard lobby.LeaderboardStore
 
-	roomMu   sync.RWMutex
-	uidRoom  map[int64]string
-	roomUIDs map[string][2]int64 // [0]=red, [1]=black
+	readTimeout      time.Duration
+	botThinkMin      time.Duration
+	botThinkMax      time.Duration
+	estimatedWaitSec int32
+	nextRoomSeq      atomic.Int64
+
+	roomMu          sync.RWMutex
+	uidRoom         map[int64]string
+	rooms           map[string]*roomBinding
+	roomChatCancels map[string]func()
+
+	botMu sync.Mutex
+	bots  map[string]*botRunner
+
+	worldChatCancel func()
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
-func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend) *Server {
+// NewServer 创建 Gateway 服务实例并启动匹配循环、世界聊天订阅与 C++ 战斗事件消费协程。
+func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...ServerOption) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		hub:         hub,
-		router:      router,
-		battle:      battle,
-		readTimeout: defaultReadTimeout,
-		uidRoom:     make(map[int64]string),
-		roomUIDs:    make(map[string][2]int64),
-		ctx:         ctx,
-		cancel:      cancel,
+		hub:              hub,
+		router:           router,
+		battle:           battle,
+		tokens:           lobby.NewTokenManager(defaultJWTSecret, lobby.DefaultTokenTTL),
+		users:            lobby.NewUserStore(),
+		matchPool:        match.NewPool(),
+		chat:             lobby.NewChatService(),
+		leaderboard:      lobby.NewMemoryLeaderboard(),
+		readTimeout:      defaultReadTimeout,
+		botThinkMin:      defaultBotThinkMin,
+		botThinkMax:      defaultBotThinkMax,
+		estimatedWaitSec: int32(match.DefaultBotFallbackAfter / time.Second),
+		uidRoom:          make(map[int64]string),
+		rooms:            make(map[string]*roomBinding),
+		roomChatCancels:  make(map[string]func()),
+		bots:             make(map[string]*botRunner),
+		ctx:              ctx,
+		cancel:           cancel,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -168,8 +288,23 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend) *Server {
 			},
 		},
 	}
-	s.nextUID.Store(10000)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+
 	s.registerHandlers()
+
+	if cancelWorld, err := s.chat.SubscribeWorld(s.ctx, s.onWorldChat); err == nil {
+		s.worldChatCancel = cancelWorld
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.matchPool.RunLoop(s.ctx, s.onMatchFound)
+	}()
 
 	if battle != nil && battle.Events() != nil {
 		s.wg.Add(1)
@@ -178,8 +313,38 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend) *Server {
 	return s
 }
 
+// Shutdown 优雅停止所有匹配/聊天/Bot/事件协程并关闭在线 WebSocket 连接。
 func (s *Server) Shutdown() {
 	s.cancel()
+
+	if s.worldChatCancel != nil {
+		s.worldChatCancel()
+	}
+
+	s.roomMu.Lock()
+	roomCancels := make([]func(), 0, len(s.roomChatCancels))
+	for id, fn := range s.roomChatCancels {
+		roomCancels = append(roomCancels, fn)
+		delete(s.roomChatCancels, id)
+	}
+	s.roomMu.Unlock()
+	for _, fn := range roomCancels {
+		if fn != nil {
+			fn()
+		}
+	}
+
+	s.botMu.Lock()
+	botCancels := make([]context.CancelFunc, 0, len(s.bots))
+	for id, runner := range s.bots {
+		botCancels = append(botCancels, runner.cancel)
+		delete(s.bots, id)
+	}
+	s.botMu.Unlock()
+	for _, cancel := range botCancels {
+		cancel()
+	}
+
 	s.hub.CloseAll()
 	s.wg.Wait()
 }
@@ -187,6 +352,10 @@ func (s *Server) Shutdown() {
 func (s *Server) registerHandlers() {
 	s.router.Handle(CmdLoginReq, s.handleLogin)
 	s.router.Handle(CmdHeartbeatReq, s.handleHeartbeat)
+	s.router.Handle(CmdMatchStartReq, s.handleMatchStart)
+	s.router.Handle(CmdMatchCancelReq, s.handleMatchCancel)
+	s.router.Handle(CmdChatSendReq, s.handleChatSend)
+	s.router.Handle(CmdLeaderboardReq, s.handleLeaderboard)
 	s.router.Handle(CmdRoomCreateReq, s.handleRoomCreate)
 	s.router.Handle(CmdRoomJoinReq, s.handleRoomJoin)
 	s.router.Handle(CmdRoomSnapshotReq, s.handleRoomSnapshot)
@@ -194,6 +363,7 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdResignReq, s.handleResign)
 }
 
+// ServeWS 处理单个客户端的 WebSocket 升级与读写主循环。
 func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -208,9 +378,10 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 		uid := sess.UID()
 		removed := s.hub.Unregister(sess)
 		_ = sess.Close()
-		// 只有当前活跃会话真正断开时才通知 C++ 启动 60s 掉线计时器；
-		// 若是因为顶号被踢导致旧连接退出，removed==false，绝不误标玩家离线。
+		// 仅当当前活跃会话真正断开时移除匹配排队并通知 C++ 触发掉线倒计时；
+		// 顶号被踢的旧连接退出时 removed==false，绝不误取消新连接匹配或误标离线。
 		if removed && uid != 0 {
+			s.matchPool.Cancel(uid)
 			if roomID := s.roomOfUID(uid); roomID != "" && s.battle != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				_ = s.battle.UpdatePresence(ctx, roomID, uid, false)
@@ -260,35 +431,84 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		}
 	}
 
-	uid := req.UID
-	if uid <= 0 {
-		uid = s.nextUID.Add(1)
+	var (
+		user  lobby.User
+		token string
+		err   error
+	)
+
+	trimmedToken := strings.TrimSpace(req.Token)
+	if trimmedToken != "" {
+		claims, verifyErr := s.tokens.Verify(trimmedToken)
+		if verifyErr != nil {
+			s.sendError(sess, CmdLoginResp, seq, ErrUnauthorized, verifyErr.Error())
+			return nil
+		}
+		user = s.users.EnsureUser(claims.UID, claims.Nickname)
+		token = trimmedToken
+	} else if req.UID > 0 {
+		nickname := strings.TrimSpace(req.Nickname)
+		user = s.users.EnsureUser(req.UID, nickname)
+		token, err = s.tokens.Sign(user.UID, user.Nickname)
+		if err != nil {
+			s.sendError(sess, CmdLoginResp, seq, ErrInternal, "failed to sign jwt token")
+			return nil
+		}
+	} else {
+		nickname := strings.TrimSpace(req.Nickname)
+		if nickname == "" {
+			s.sendError(sess, CmdLoginResp, seq, ErrInvalidParam, "nickname or token is required")
+			return nil
+		}
+		user, err = s.users.LoginOrRegister(nickname)
+		if err != nil {
+			s.sendError(sess, CmdLoginResp, seq, ErrInvalidParam, err.Error())
+			return nil
+		}
+		token, err = s.tokens.Sign(user.UID, user.Nickname)
+		if err != nil {
+			s.sendError(sess, CmdLoginResp, seq, ErrInternal, "failed to sign jwt token")
+			return nil
+		}
 	}
-	nickname := strings.TrimSpace(req.Nickname)
-	if nickname == "" {
-		nickname = fmt.Sprintf("棋友%d", uid)
+
+	// 同连接切换账号时，先清理旧 UID 的 Hub 注册、匹配排队与房间在线态，防止会话泄漏或幽灵匹配。
+	prevUID := sess.UID()
+	if prevUID != 0 && prevUID != user.UID {
+		if s.hub.Unregister(sess) {
+			s.matchPool.Cancel(prevUID)
+			if prevRoom := s.roomOfUID(prevUID); prevRoom != "" && s.battle != nil {
+				_ = s.battle.UpdatePresence(ctx, prevRoom, prevUID, false)
+			}
+		}
 	}
 
 	if ws, ok := sess.(*wsSession); ok {
-		ws.SetIdentity(uid, nickname)
+		ws.SetIdentity(user.UID, user.Nickname)
 	}
 	s.hub.Register(sess)
+	s.syncUserToLeaderboard(ctx, user)
 
-	activeRoom := s.roomOfUID(uid)
+	activeRoom := s.roomOfUID(user.UID)
 	frame, err := MarshalEnvelope(CmdLoginResp, seq, ErrOK, "", LoginResp{
-		UID:      uid,
-		Nickname: nickname,
-		RoomID:   activeRoom,
+		UID:       user.UID,
+		Nickname:  user.Nickname,
+		Token:     token,
+		ELO:       user.ELO,
+		RankTitle: match.RankTitle(user.ELO),
+		Wins:      user.Wins,
+		Losses:    user.Losses,
+		RoomID:    activeRoom,
 	})
 	if err != nil {
 		return err
 	}
 	_ = sess.Send(frame)
 
-	// 若玩家在活跃房间中断线重连，取消 60s 掉线倒计时并立刻推送最新脱敏快照
+	// 若玩家在活跃房间中断线重连，取消 60s 掉线倒计时并立刻推送最新脱敏快照。
 	if activeRoom != "" && s.battle != nil {
-		_ = s.battle.UpdatePresence(ctx, activeRoom, uid, true)
-		if snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, uid); snapErr == nil && snap != nil {
+		_ = s.battle.UpdatePresence(ctx, activeRoom, user.UID, true)
+		if snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID); snapErr == nil && snap != nil {
 			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", snap); mErr == nil {
 				_ = sess.Send(snapFrame)
 			}
@@ -300,6 +520,278 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 func (s *Server) handleHeartbeat(_ context.Context, sess Session, seq uint64, _ []byte) error {
 	frame, err := MarshalEnvelope(CmdHeartbeatResp, seq, ErrOK, "", HeartbeatResp{
 		ServerTimeMs: time.Now().UnixMilli(),
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+	return nil
+}
+
+func (s *Server) handleMatchStart(_ context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdMatchStartResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	if s.battle == nil {
+		s.sendError(sess, CmdMatchStartResp, seq, ErrInternal, "battle backend unavailable")
+		return nil
+	}
+	if roomID := s.roomOfUID(sess.UID()); roomID != "" {
+		s.sendError(sess, CmdMatchStartResp, seq, ErrAlreadyInRoom, "already in an active room")
+		return nil
+	}
+
+	var req MatchStartReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdMatchStartResp, seq, ErrInvalidParam, "invalid match start payload")
+			return nil
+		}
+	}
+	mode := req.Mode
+	if mode == 0 {
+		mode = rpc.GameModeJieqi
+	}
+
+	user := s.users.EnsureUser(sess.UID(), sess.Nickname())
+	err := s.matchPool.Enqueue(&match.Ticket{
+		UID:      user.UID,
+		Nickname: user.Nickname,
+		Mode:     int32(mode),
+		ELO:      user.ELO,
+	})
+	if err != nil {
+		code := ErrInvalidParam
+		if errors.Is(err, match.ErrAlreadyQueued) {
+			code = ErrAlreadyInMatch
+		}
+		s.sendError(sess, CmdMatchStartResp, seq, code, err.Error())
+		return nil
+	}
+
+	frame, err := MarshalEnvelope(CmdMatchStartResp, seq, ErrOK, "", MatchStartResp{
+		EstimatedWaitSec: s.estimatedWaitSec,
+		QueueSize:        s.matchPool.QueueSize(),
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+	return nil
+}
+
+func (s *Server) handleMatchCancel(_ context.Context, sess Session, seq uint64, _ []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdMatchCancelResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	cancelled := s.matchPool.Cancel(sess.UID())
+	frame, err := MarshalEnvelope(CmdMatchCancelResp, seq, ErrOK, "", MatchCancelResp{
+		Cancelled: cancelled,
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+	return nil
+}
+
+func (s *Server) onMatchFound(res match.Result) {
+	if s.battle == nil || s.ctx.Err() != nil {
+		return
+	}
+
+	_, redOnline := s.hub.Get(res.RedUID)
+	redAvailable := redOnline && s.roomOfUID(res.RedUID) == ""
+	blackAvailable := res.BlackIsBot
+	if !res.BlackIsBot {
+		_, blackOnline := s.hub.Get(res.BlackUID)
+		blackAvailable = blackOnline && s.roomOfUID(res.BlackUID) == ""
+	}
+	// 若有真人刚掉线或已手动进入其他房间，避免拉入第二房间，并将仍空闲在线的一方放回队列。
+	if !redAvailable || !blackAvailable {
+		if redAvailable {
+			_ = s.matchPool.Enqueue(&match.Ticket{
+				UID:      res.RedUID,
+				Nickname: res.RedNickname,
+				Mode:     res.Mode,
+				ELO:      res.RedELO,
+			})
+		}
+		if !res.BlackIsBot && blackAvailable {
+			_ = s.matchPool.Enqueue(&match.Ticket{
+				UID:      res.BlackUID,
+				Nickname: res.BlackNickname,
+				Mode:     res.Mode,
+				ELO:      res.BlackELO,
+			})
+		}
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+
+	snap, err := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
+		RoomID:        res.RoomID,
+		MatchID:       res.MatchID,
+		Mode:          rpc.GameMode(res.Mode),
+		RedUID:        res.RedUID,
+		RedNickname:   res.RedNickname,
+		BlackUID:      res.BlackUID,
+		BlackNickname: res.BlackNickname,
+	})
+	if err != nil {
+		log.Printf("[gateway] create matched room %s failed: %v", res.RoomID, err)
+		return
+	}
+
+	s.bindRoom(res.RoomID, &roomBinding{
+		matchID:    res.MatchID,
+		redUID:     res.RedUID,
+		blackUID:   res.BlackUID,
+		redELO:     res.RedELO,
+		blackELO:   res.BlackELO,
+		blackIsBot: res.BlackIsBot,
+	})
+
+	redNotify := MatchFoundNotify{
+		RoomID:   res.RoomID,
+		MatchID:  res.MatchID,
+		Mode:     rpc.GameMode(res.Mode),
+		YourSide: rpc.SideRed,
+		Opponent: MatchOpponent{
+			UID:       res.BlackUID,
+			Nickname:  res.BlackNickname,
+			ELO:       res.BlackELO,
+			RankTitle: match.RankTitle(res.BlackELO),
+			IsBot:     res.BlackIsBot,
+		},
+	}
+	if frame, mErr := MarshalEnvelope(CmdMatchFoundNotify, 0, ErrOK, "", redNotify); mErr == nil {
+		s.hub.SendTo(res.RedUID, frame)
+	}
+
+	if !res.BlackIsBot {
+		blackNotify := MatchFoundNotify{
+			RoomID:   res.RoomID,
+			MatchID:  res.MatchID,
+			Mode:     rpc.GameMode(res.Mode),
+			YourSide: rpc.SideBlack,
+			Opponent: MatchOpponent{
+				UID:       res.RedUID,
+				Nickname:  res.RedNickname,
+				ELO:       res.RedELO,
+				RankTitle: match.RankTitle(res.RedELO),
+				IsBot:     false,
+			},
+		}
+		if frame, mErr := MarshalEnvelope(CmdMatchFoundNotify, 0, ErrOK, "", blackNotify); mErr == nil {
+			s.hub.SendTo(res.BlackUID, frame)
+		}
+	}
+
+	s.broadcastRoomSnapshot(res.RoomID, 0, snap)
+
+	if res.BlackIsBot {
+		s.startBotForRoom(res.RoomID, res.BlackUID, rpc.SideBlack)
+	}
+}
+
+func (s *Server) handleChatSend(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdChatBroadcast, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+
+	var req ChatSendReq
+	if err := json.Unmarshal(payload, &req); err != nil {
+		s.sendError(sess, CmdChatBroadcast, seq, ErrInvalidParam, "invalid chat payload")
+		return nil
+	}
+
+	roomID := strings.TrimSpace(req.RoomID)
+	if req.Channel == lobby.ChatChannelRoom {
+		if roomID == "" {
+			roomID = s.roomOfUID(sess.UID())
+		}
+		if roomID == "" {
+			s.sendError(sess, CmdChatBroadcast, seq, ErrRoomNotFound, "not in any active room")
+			return nil
+		}
+		redUID, blackUID := s.playersOfRoom(roomID)
+		if sess.UID() != redUID && sess.UID() != blackUID {
+			s.sendError(sess, CmdChatBroadcast, seq, ErrUnauthorized, "sender is not a member of the room")
+			return nil
+		}
+	}
+
+	_, err := s.chat.Publish(ctx, lobby.ChatMessage{
+		Channel:        req.Channel,
+		RoomID:         roomID,
+		SenderUID:      sess.UID(),
+		SenderNickname: sess.Nickname(),
+		Content:        req.Content,
+	})
+	if err != nil {
+		s.sendError(sess, CmdChatBroadcast, seq, ErrInvalidParam, err.Error())
+		return nil
+	}
+	return nil
+}
+
+func (s *Server) onWorldChat(msg lobby.ChatMessage) {
+	frame, err := MarshalEnvelope(CmdChatBroadcast, 0, ErrOK, "", msg)
+	if err != nil {
+		return
+	}
+	s.hub.Broadcast(frame)
+}
+
+func (s *Server) onRoomChat(msg lobby.ChatMessage) {
+	frame, err := MarshalEnvelope(CmdChatBroadcast, 0, ErrOK, "", msg)
+	if err != nil {
+		return
+	}
+	s.broadcastToRoom(msg.RoomID, frame)
+}
+
+func (s *Server) handleLeaderboard(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	var req LeaderboardReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdLeaderboardResp, seq, ErrInvalidParam, "invalid leaderboard payload")
+			return nil
+		}
+	}
+	topN := req.TopN
+	if topN <= 0 {
+		topN = defaultTopN
+	}
+	if topN > maxTopN {
+		topN = maxTopN
+	}
+
+	entries, err := s.leaderboard.TopN(ctx, topN)
+	if err != nil {
+		s.sendError(sess, CmdLeaderboardResp, seq, ErrInternal, err.Error())
+		return nil
+	}
+	if entries == nil {
+		entries = []lobby.LeaderboardEntry{}
+	}
+
+	var selfRank int32
+	if sess.UID() > 0 {
+		if rank, found, rankErr := s.leaderboard.RankOf(ctx, sess.UID()); rankErr == nil && found {
+			selfRank = rank
+		}
+	}
+
+	frame, err := MarshalEnvelope(CmdLeaderboardResp, seq, ErrOK, "", LeaderboardResp{
+		Entries:  entries,
+		SelfRank: selfRank,
 	})
 	if err != nil {
 		return err
@@ -342,6 +834,8 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 		}
 	}
 
+	s.matchPool.Cancel(sess.UID())
+
 	matchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
 	mode := req.Mode
 	if mode == 0 {
@@ -363,7 +857,13 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 		return nil
 	}
 
-	s.bindRoomPlayers(roomID, snap.RedPlayer.UID, snap.BlackPlayer.UID)
+	redUser := s.users.EnsureUser(sess.UID(), sess.Nickname())
+	s.bindRoom(roomID, &roomBinding{
+		matchID:  snap.MatchID,
+		redUID:   snap.RedPlayer.UID,
+		blackUID: snap.BlackPlayer.UID,
+		redELO:   redUser.ELO,
+	})
 	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", snap)
 	if err != nil {
 		return err
@@ -391,11 +891,11 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 
 	snap, err := s.battle.JoinRoom(ctx, roomID, sess.UID(), sess.Nickname())
 	if err != nil {
-		// 若该玩家本就在该房间内，允许以重连方式直接拉取最新快照
+		// 若该玩家本就在该房间内，允许以重连方式直接拉取最新快照。
 		if existing, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && existing != nil &&
 			(existing.RedPlayer.UID == sess.UID() || existing.BlackPlayer.UID == sess.UID()) {
 			_ = s.battle.UpdatePresence(ctx, roomID, sess.UID(), true)
-			s.bindRoomPlayers(roomID, existing.RedPlayer.UID, existing.BlackPlayer.UID)
+			s.updateRoomPlayers(roomID, existing.MatchID, existing.RedPlayer.UID, existing.BlackPlayer.UID)
 			frame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", existing)
 			if mErr != nil {
 				return mErr
@@ -407,7 +907,8 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 		return nil
 	}
 
-	s.bindRoomPlayers(roomID, snap.RedPlayer.UID, snap.BlackPlayer.UID)
+	s.matchPool.Cancel(sess.UID())
+	s.updateRoomPlayers(roomID, snap.MatchID, snap.RedPlayer.UID, snap.BlackPlayer.UID)
 	s.broadcastRoomSnapshot(roomID, seq, snap)
 	return nil
 }
@@ -484,7 +985,7 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		Snapshot:      outcome.Snapshot,
 	}
 	if outcome.Snapshot != nil {
-		s.bindRoomPlayers(roomID, outcome.Snapshot.RedPlayer.UID, outcome.Snapshot.BlackPlayer.UID)
+		s.updateRoomPlayers(roomID, outcome.Snapshot.MatchID, outcome.Snapshot.RedPlayer.UID, outcome.Snapshot.BlackPlayer.UID)
 	}
 	if frame, mErr := MarshalEnvelope(CmdMoveBroadcast, seq, ErrOK, "", bc); mErr == nil {
 		s.broadcastToRoom(roomID, frame)
@@ -495,6 +996,12 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		matchID := ""
 		if outcome.Snapshot != nil {
 			matchID = outcome.Snapshot.MatchID
+			if redUID == 0 {
+				redUID = outcome.Snapshot.RedPlayer.UID
+			}
+			if blackUID == 0 {
+				blackUID = outcome.Snapshot.BlackPlayer.UID
+			}
 		}
 		s.emitGameOver(rpc.GameOverInfo{
 			RoomID:   roomID,
@@ -504,7 +1011,11 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 			Winner:   outcome.Winner,
 			Reason:   outcome.Reason,
 		})
+		return nil
 	}
+
+	// 若本房间挂载了兜底 Bot，唤醒其落子。
+	s.notifyBotTurn(roomID)
 	return nil
 }
 
@@ -569,33 +1080,124 @@ func (s *Server) consumeBattleEvents() {
 }
 
 func (s *Server) emitGameOver(info rpc.GameOverInfo) {
-	frame, err := MarshalEnvelope(CmdGameOverNotify, 0, ErrOK, "", info)
-	if err != nil {
+	meta := s.getRoomBinding(info.RoomID)
+	if info.MatchID == "" && meta != nil {
+		info.MatchID = meta.matchID
+	}
+	if info.MatchID == "" {
+		info.MatchID = info.RoomID
+	}
+	if info.RedUID == 0 && meta != nil {
+		info.RedUID = meta.redUID
+	}
+	if info.BlackUID == 0 && meta != nil {
+		info.BlackUID = meta.blackUID
+	}
+
+	redFallbackELO := match.DefaultELO
+	blackFallbackELO := match.DefaultELO
+	if meta != nil {
+		if meta.redELO > 0 {
+			redFallbackELO = meta.redELO
+		}
+		if meta.blackELO > 0 {
+			blackFallbackELO = meta.blackELO
+		}
+	}
+
+	var (
+		redDelta   int32
+		blackDelta int32
+		redELO     int32
+		blackELO   int32
+	)
+	if info.MatchID != "" && info.RedUID != 0 && info.BlackUID != 0 && info.RedUID != info.BlackUID {
+		settlement, applied, err := s.users.SettleMatch(
+			info.MatchID,
+			info.RedUID,
+			info.BlackUID,
+			redFallbackELO,
+			blackFallbackELO,
+			int32(info.Winner),
+		)
+		if err == nil {
+			if !applied {
+				// 该 match_id 已完成结算并推送终局通知，严格幂等跳过重复广播与加减分。
+				s.stopBotForRoom(info.RoomID)
+				s.unbindRoom(info.RoomID)
+				return
+			}
+			redDelta = settlement.RedDelta
+			blackDelta = settlement.BlackDelta
+			redELO = settlement.RedELO
+			blackELO = settlement.BlackELO
+
+			syncCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if u, ok := s.users.GetByUID(info.RedUID); ok {
+				s.syncUserToLeaderboard(syncCtx, u)
+			}
+			if u, ok := s.users.GetByUID(info.BlackUID); ok {
+				s.syncUserToLeaderboard(syncCtx, u)
+			}
+			cancel()
+		}
+	}
+
+	notify := GameOverNotify{
+		RoomID:        info.RoomID,
+		MatchID:       info.MatchID,
+		RedUID:        info.RedUID,
+		BlackUID:      info.BlackUID,
+		Winner:        info.Winner,
+		Reason:        info.Reason,
+		RedELODelta:   redDelta,
+		BlackELODelta: blackDelta,
+		RedELO:        redELO,
+		BlackELO:      blackELO,
+	}
+
+	frame, err := MarshalEnvelope(CmdGameOverNotify, 0, ErrOK, "", notify)
+	if err == nil {
+		sent := make(map[int64]struct{}, 2)
+		if info.RedUID > 0 {
+			s.hub.SendTo(info.RedUID, frame)
+			sent[info.RedUID] = struct{}{}
+		}
+		if info.BlackUID > 0 {
+			if _, dup := sent[info.BlackUID]; !dup {
+				s.hub.SendTo(info.BlackUID, frame)
+				sent[info.BlackUID] = struct{}{}
+			}
+		}
+		redUID, blackUID := s.playersOfRoom(info.RoomID)
+		if redUID > 0 {
+			if _, dup := sent[redUID]; !dup {
+				s.hub.SendTo(redUID, frame)
+			}
+		}
+		if blackUID > 0 {
+			if _, dup := sent[blackUID]; !dup {
+				s.hub.SendTo(blackUID, frame)
+			}
+		}
+	}
+
+	s.stopBotForRoom(info.RoomID)
+	s.unbindRoom(info.RoomID)
+}
+
+func (s *Server) syncUserToLeaderboard(ctx context.Context, u lobby.User) {
+	if s.leaderboard == nil || u.UID <= 0 {
 		return
 	}
-	sent := make(map[int64]struct{}, 2)
-	if info.RedUID != 0 {
-		s.hub.SendTo(info.RedUID, frame)
-		sent[info.RedUID] = struct{}{}
-	}
-	if info.BlackUID != 0 {
-		if _, dup := sent[info.BlackUID]; !dup {
-			s.hub.SendTo(info.BlackUID, frame)
-			sent[info.BlackUID] = struct{}{}
-		}
-	}
-	redUID, blackUID := s.playersOfRoom(info.RoomID)
-	if redUID != 0 {
-		if _, dup := sent[redUID]; !dup {
-			s.hub.SendTo(redUID, frame)
-		}
-	}
-	if blackUID != 0 {
-		if _, dup := sent[blackUID]; !dup {
-			s.hub.SendTo(blackUID, frame)
-		}
-	}
-	s.unbindRoom(info.RoomID)
+	_ = s.leaderboard.Upsert(ctx, lobby.LeaderboardEntry{
+		UID:       u.UID,
+		Nickname:  u.Nickname,
+		ELO:       u.ELO,
+		RankTitle: match.RankTitle(u.ELO),
+		Wins:      u.Wins,
+		Losses:    u.Losses,
+	})
 }
 
 func (s *Server) broadcastRoomSnapshot(roomID string, seq uint64, snap *rpc.RoomSnapshot) {
@@ -608,10 +1210,10 @@ func (s *Server) broadcastRoomSnapshot(roomID string, seq uint64, snap *rpc.Room
 
 func (s *Server) broadcastToRoom(roomID string, frame []byte) {
 	redUID, blackUID := s.playersOfRoom(roomID)
-	if redUID != 0 {
+	if redUID > 0 {
 		s.hub.SendTo(redUID, frame)
 	}
-	if blackUID != 0 && blackUID != redUID {
+	if blackUID > 0 && blackUID != redUID {
 		s.hub.SendTo(blackUID, frame)
 	}
 }
@@ -626,42 +1228,118 @@ func (s *Server) sendError(sess Session, cmd uint32, seq uint64, code int32, msg
 func (s *Server) reserveRoom(roomID string, redUID int64) bool {
 	s.roomMu.Lock()
 	defer s.roomMu.Unlock()
-	if _, exists := s.roomUIDs[roomID]; exists {
+	if _, exists := s.rooms[roomID]; exists {
 		return false
 	}
-	s.roomUIDs[roomID] = [2]int64{redUID, 0}
+	s.rooms[roomID] = &roomBinding{redUID: redUID}
 	return true
 }
 
 func (s *Server) releaseRoomReservation(roomID string) {
 	s.roomMu.Lock()
 	defer s.roomMu.Unlock()
-	delete(s.roomUIDs, roomID)
+	delete(s.rooms, roomID)
 }
 
-func (s *Server) bindRoomPlayers(roomID string, redUID, blackUID int64) {
+func (s *Server) bindRoom(roomID string, binding *roomBinding) {
+	var needSubscribe bool
 	s.roomMu.Lock()
-	defer s.roomMu.Unlock()
-	s.roomUIDs[roomID] = [2]int64{redUID, blackUID}
-	if redUID != 0 {
-		s.uidRoom[redUID] = roomID
+	s.rooms[roomID] = binding
+	if binding.redUID > 0 {
+		s.uidRoom[binding.redUID] = roomID
 	}
-	if blackUID != 0 {
-		s.uidRoom[blackUID] = roomID
+	if binding.blackUID > 0 {
+		s.uidRoom[binding.blackUID] = roomID
 	}
+	if _, subscribed := s.roomChatCancels[roomID]; !subscribed {
+		needSubscribe = true
+	}
+	s.roomMu.Unlock()
+
+	if needSubscribe {
+		if cancelFn, err := s.chat.SubscribeRoom(s.ctx, roomID, s.onRoomChat); err == nil {
+			s.roomMu.Lock()
+			if _, stillActive := s.rooms[roomID]; stillActive {
+				if prev, dup := s.roomChatCancels[roomID]; dup && prev != nil {
+					prev()
+				}
+				s.roomChatCancels[roomID] = cancelFn
+			} else {
+				cancelFn()
+			}
+			s.roomMu.Unlock()
+		}
+	}
+}
+
+func (s *Server) updateRoomPlayers(roomID, matchID string, redUID, blackUID int64) {
+	var redELO, blackELO int32
+	if redUID > 0 {
+		if u, ok := s.users.GetByUID(redUID); ok {
+			redELO = u.ELO
+		}
+	}
+	if blackUID > 0 {
+		if u, ok := s.users.GetByUID(blackUID); ok {
+			blackELO = u.ELO
+		}
+	}
+
+	var existing *roomBinding
+	s.roomMu.RLock()
+	if cur, ok := s.rooms[roomID]; ok {
+		cp := *cur
+		existing = &cp
+	}
+	s.roomMu.RUnlock()
+
+	if existing == nil {
+		existing = &roomBinding{}
+	}
+	if matchID != "" {
+		existing.matchID = matchID
+	}
+	existing.redUID = redUID
+	existing.blackUID = blackUID
+	if redELO > 0 {
+		existing.redELO = redELO
+	}
+	if blackELO > 0 {
+		existing.blackELO = blackELO
+	}
+	s.bindRoom(roomID, existing)
+}
+
+func (s *Server) getRoomBinding(roomID string) *roomBinding {
+	s.roomMu.RLock()
+	defer s.roomMu.RUnlock()
+	if b, ok := s.rooms[roomID]; ok {
+		cp := *b
+		return &cp
+	}
+	return nil
 }
 
 func (s *Server) unbindRoom(roomID string) {
+	var cancelChat func()
 	s.roomMu.Lock()
-	defer s.roomMu.Unlock()
-	if pair, ok := s.roomUIDs[roomID]; ok {
-		if pair[0] != 0 && s.uidRoom[pair[0]] == roomID {
-			delete(s.uidRoom, pair[0])
+	if b, ok := s.rooms[roomID]; ok {
+		if b.redUID > 0 && s.uidRoom[b.redUID] == roomID {
+			delete(s.uidRoom, b.redUID)
 		}
-		if pair[1] != 0 && s.uidRoom[pair[1]] == roomID {
-			delete(s.uidRoom, pair[1])
+		if b.blackUID > 0 && s.uidRoom[b.blackUID] == roomID {
+			delete(s.uidRoom, b.blackUID)
 		}
-		delete(s.roomUIDs, roomID)
+		delete(s.rooms, roomID)
+	}
+	if fn, ok := s.roomChatCancels[roomID]; ok {
+		cancelChat = fn
+		delete(s.roomChatCancels, roomID)
+	}
+	s.roomMu.Unlock()
+
+	if cancelChat != nil {
+		cancelChat()
 	}
 }
 
@@ -674,6 +1352,8 @@ func (s *Server) roomOfUID(uid int64) string {
 func (s *Server) playersOfRoom(roomID string) (int64, int64) {
 	s.roomMu.RLock()
 	defer s.roomMu.RUnlock()
-	pair := s.roomUIDs[roomID]
-	return pair[0], pair[1]
+	if b, ok := s.rooms[roomID]; ok {
+		return b.redUID, b.blackUID
+	}
+	return 0, 0
 }

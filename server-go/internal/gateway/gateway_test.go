@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"xiangqi-arena/internal/lobby"
+	"xiangqi-arena/internal/match"
 	"xiangqi-arena/internal/rpc"
 
 	"github.com/gorilla/websocket"
@@ -158,10 +160,19 @@ func (m *mockBattleBackend) RemoveRoom(context.Context, string) error { return n
 func (m *mockBattleBackend) CreateRoom(_ context.Context, p rpc.CreateRoomParams) (*rpc.RoomSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	state := rpc.RoomStateWaiting
+	var blackPlayer rpc.PlayerView
+	if p.BlackUID != 0 {
+		state = rpc.RoomStatePlaying
+		blackPlayer = rpc.PlayerView{
+			UID: p.BlackUID, Nickname: p.BlackNickname, Online: true,
+			TotalLeftMs: 600000, StepLeftMs: 30000,
+		}
+	}
 	snap := &rpc.RoomSnapshot{
 		RoomID:      p.RoomID,
 		MatchID:     p.MatchID,
-		State:       rpc.RoomStateWaiting,
+		State:       state,
 		Mode:        rpc.GameModeJieqi,
 		SeqVersion:  1,
 		CurrentTurn: rpc.SideRed,
@@ -169,10 +180,12 @@ func (m *mockBattleBackend) CreateRoom(_ context.Context, p rpc.CreateRoomParams
 			UID: p.RedUID, Nickname: p.RedNickname, Online: true,
 			TotalLeftMs: 600000, StepLeftMs: 30000,
 		},
+		BlackPlayer: blackPlayer,
 		Pieces: []rpc.VisiblePiece{
 			{PieceID: 1, Side: rpc.SideRed, Type: rpc.PieceGeneral, IsHidden: false, Row: 9, Col: 4},
 			{PieceID: 2, Side: rpc.SideBlack, Type: rpc.PieceGeneral, IsHidden: false, Row: 0, Col: 4},
 			{PieceID: 3, Side: rpc.SideRed, Type: rpc.PieceHidden, IsHidden: true, Row: 6, Col: 0},
+			{PieceID: 4, Side: rpc.SideBlack, Type: rpc.PieceHidden, IsHidden: true, Row: 3, Col: 0},
 		},
 		RedCaptured:   []rpc.PieceType{},
 		BlackCaptured: []rpc.PieceType{},
@@ -215,7 +228,11 @@ func (m *mockBattleBackend) SubmitMove(_ context.Context, roomID string, _ int64
 	}
 	snap.SeqVersion++
 	snap.MoveCount++
-	snap.CurrentTurn = rpc.SideBlack
+	if snap.CurrentTurn == rpc.SideRed {
+		snap.CurrentTurn = rpc.SideBlack
+	} else {
+		snap.CurrentTurn = rpc.SideRed
+	}
 	for i := range snap.Pieces {
 		if snap.Pieces[i].Row == move.From.Row && snap.Pieces[i].Col == move.From.Col {
 			snap.Pieces[i].Row = move.To.Row
@@ -500,5 +517,384 @@ func TestGatewayWithRealCppBridge(t *testing.T) {
 	}
 	if !bc.Revealed || bc.RevealedPiece == rpc.PieceHidden || bc.RevealedPiece == rpc.PieceNone {
 		t.Fatalf("expected revealed real piece after first move, got %+v", bc)
+	}
+}
+
+func dialTestGateway(t *testing.T, opts ...ServerOption) (*Server, *mockBattleBackend, string, func()) {
+	t.Helper()
+	backend := newMockBattleBackend()
+	hub := NewHub()
+	router := NewRouter()
+	gw := NewServer(hub, router, backend, opts...)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", gw.ServeWS)
+	ts := httptest.NewServer(mux)
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	cleanup := func() {
+		ts.Close()
+		gw.Shutdown()
+		_ = backend.Close()
+	}
+	return gw, backend, wsURL, cleanup
+}
+
+func TestGatewayJWTLoginMatchmakingAndDisconnectCleanup(t *testing.T) {
+	pool := match.NewPool(
+		match.WithScanInterval(20*time.Millisecond),
+		match.WithBotFallbackAfter(0),
+	)
+	_, _, wsURL, cleanup := dialTestGateway(t,
+		WithJWTSecret("gw-test-secret"),
+		WithMatchPool(pool),
+	)
+	defer cleanup()
+
+	// 1. 玩家 A 通过昵称登录获取 JWT；校验篡改 JWT 被拒绝。
+	connA, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial A: %v", err)
+	}
+	badLogin := wsSendAndRead(t, connA, CmdLoginReq, 1, LoginReq{Token: "bad.jwt.token"})
+	if badLogin.Code != ErrUnauthorized {
+		t.Fatalf("bad JWT code = %d, want %d", badLogin.Code, ErrUnauthorized)
+	}
+
+	loginAEnv := wsSendAndRead(t, connA, CmdLoginReq, 2, LoginReq{Nickname: "棋友甲"})
+	if loginAEnv.Code != ErrOK {
+		t.Fatalf("login A failed: %+v", loginAEnv)
+	}
+	var loginA LoginResp
+	if err := json.Unmarshal(loginAEnv.Payload, &loginA); err != nil {
+		t.Fatalf("unmarshal loginA: %v", err)
+	}
+	if loginA.Token == "" || loginA.ELO != match.DefaultELO {
+		t.Fatalf("unexpected loginA = %+v", loginA)
+	}
+
+	// 2. 玩家 A 入队 -> 取消 -> 再入队 -> 断线必须自动移出队列（防幽灵匹配）。
+	startEnv := wsSendAndRead(t, connA, CmdMatchStartReq, 3, MatchStartReq{Mode: rpc.GameModeJieqi})
+	if startEnv.Cmd != CmdMatchStartResp || startEnv.Code != ErrOK {
+		t.Fatalf("match start failed: %+v", startEnv)
+	}
+	cancelEnv := wsSendAndRead(t, connA, CmdMatchCancelReq, 4, MatchCancelReq{})
+	if cancelEnv.Cmd != CmdMatchCancelResp || cancelEnv.Code != ErrOK {
+		t.Fatalf("match cancel failed: %+v", cancelEnv)
+	}
+	_ = wsSendAndRead(t, connA, CmdMatchStartReq, 5, MatchStartReq{Mode: rpc.GameModeJieqi})
+	if pool.QueueSize() != 1 {
+		t.Fatalf("QueueSize before disconnect = %d, want 1", pool.QueueSize())
+	}
+	_ = connA.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && pool.QueueSize() != 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if pool.QueueSize() != 0 {
+		t.Fatalf("QueueSize after disconnect = %d, want 0 (ghost match leak)", pool.QueueSize())
+	}
+
+	// 3. 玩家 A 凭 JWT 恢复登录，与玩家 B 双人匹配成局。
+	connA2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial A2: %v", err)
+	}
+	defer connA2.Close()
+
+	resumeEnv := wsSendAndRead(t, connA2, CmdLoginReq, 1, LoginReq{Token: loginA.Token})
+	if resumeEnv.Code != ErrOK {
+		t.Fatalf("JWT resume failed: %+v", resumeEnv)
+	}
+	var resumed LoginResp
+	_ = json.Unmarshal(resumeEnv.Payload, &resumed)
+	if resumed.UID != loginA.UID || resumed.Nickname != loginA.Nickname {
+		t.Fatalf("JWT resumed identity = %+v, want UID=%d Nickname=%q", resumed, loginA.UID, loginA.Nickname)
+	}
+
+	connB, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial B: %v", err)
+	}
+	defer connB.Close()
+	_ = wsSendAndRead(t, connB, CmdLoginReq, 1, LoginReq{Nickname: "棋友乙"})
+
+	_ = wsSendAndRead(t, connA2, CmdMatchStartReq, 2, MatchStartReq{Mode: rpc.GameModeJieqi})
+	_ = wsSendAndRead(t, connB, CmdMatchStartReq, 2, MatchStartReq{Mode: rpc.GameModeJieqi})
+
+	foundA := wsReadEnv(t, connA2)
+	snapA := wsReadEnv(t, connA2)
+	foundB := wsReadEnv(t, connB)
+	snapB := wsReadEnv(t, connB)
+
+	if foundA.Cmd != CmdMatchFoundNotify || foundB.Cmd != CmdMatchFoundNotify {
+		t.Fatalf("expected MatchFoundNotify on both clients, got A=%d B=%d", foundA.Cmd, foundB.Cmd)
+	}
+	if snapA.Cmd != CmdRoomSnapshotNotify || snapB.Cmd != CmdRoomSnapshotNotify {
+		t.Fatalf("expected RoomSnapshotNotify on both clients, got A=%d B=%d", snapA.Cmd, snapB.Cmd)
+	}
+
+	var mfA, mfB MatchFoundNotify
+	_ = json.Unmarshal(foundA.Payload, &mfA)
+	_ = json.Unmarshal(foundB.Payload, &mfB)
+	if mfA.RoomID == "" || mfA.RoomID != mfB.RoomID {
+		t.Fatalf("mismatched RoomID: A=%q B=%q", mfA.RoomID, mfB.RoomID)
+	}
+	if mfA.YourSide == mfB.YourSide {
+		t.Fatalf("expected opposite sides, both got %d", mfA.YourSide)
+	}
+}
+
+func TestGatewayBotFallbackAndAutomatedMove(t *testing.T) {
+	pool := match.NewPool(
+		match.WithScanInterval(20*time.Millisecond),
+		match.WithBotFallbackAfter(60*time.Millisecond),
+	)
+	_, _, wsURL, cleanup := dialTestGateway(t,
+		WithMatchPool(pool),
+		WithBotThinkDelay(10*time.Millisecond, 20*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial human: %v", err)
+	}
+	defer conn.Close()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "单人棋手"})
+	_ = wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{Mode: rpc.GameModeJieqi})
+
+	foundEnv := wsReadEnv(t, conn)
+	if foundEnv.Cmd != CmdMatchFoundNotify {
+		t.Fatalf("expected CmdMatchFoundNotify, got %d", foundEnv.Cmd)
+	}
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(foundEnv.Payload, &mf)
+	if !mf.Opponent.IsBot || mf.YourSide != rpc.SideRed {
+		t.Fatalf("expected bot opponent & Red side, got %+v", mf)
+	}
+
+	snapEnv := wsReadEnv(t, conn)
+	if snapEnv.Cmd != CmdRoomSnapshotNotify {
+		t.Fatalf("expected CmdRoomSnapshotNotify, got %d", snapEnv.Cmd)
+	}
+
+	// 真人执红先走，Bot 随后应基于脱敏快照自动落子。
+	humanMove := wsSendAndRead(t, conn, CmdMoveReq, 3, MoveReq{
+		RoomID: mf.RoomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	if humanMove.Cmd != CmdMoveBroadcast || humanMove.Code != ErrOK {
+		t.Fatalf("human move broadcast failed: %+v", humanMove)
+	}
+
+	botMoveEnv := wsReadEnv(t, conn)
+	if botMoveEnv.Cmd != CmdMoveBroadcast || botMoveEnv.Code != ErrOK {
+		t.Fatalf("expected bot MoveBroadcast, got %+v", botMoveEnv)
+	}
+	var botBC MoveBroadcast
+	_ = json.Unmarshal(botMoveEnv.Payload, &botBC)
+	if botBC.ActorUID != mf.Opponent.UID {
+		t.Errorf("bot MoveBroadcast ActorUID = %d, want %d", botBC.ActorUID, mf.Opponent.UID)
+	}
+}
+
+func TestGatewayChatWorldRoomIsolationLeaderboardAndIdempotentSettlement(t *testing.T) {
+	_, backend, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	dialAndLogin := func(nick string) (*websocket.Conn, LoginResp) {
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial %s: %v", nick, err)
+		}
+		env := wsSendAndRead(t, c, CmdLoginReq, 1, LoginReq{Nickname: nick})
+		if env.Code != ErrOK {
+			t.Fatalf("login %s failed: %+v", nick, env)
+		}
+		var resp LoginResp
+		_ = json.Unmarshal(env.Payload, &resp)
+		return c, resp
+	}
+
+	redConn, redLogin := dialAndLogin("红方大侠")
+	defer redConn.Close()
+	blackConn, blackLogin := dialAndLogin("黑方高手")
+	defer blackConn.Close()
+	outsiderConn, _ := dialAndLogin("旁观路人")
+	defer outsiderConn.Close()
+
+	// 1. 创建并加入房间 CHAT-1。
+	createEnv := wsSendAndRead(t, redConn, CmdRoomCreateReq, 2, RoomCreateReq{RoomID: "CHAT-1"})
+	var createdSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &createdSnap)
+
+	_ = wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "CHAT-1"})
+	_ = wsReadEnv(t, redConn)
+
+	// 2. 世界频道聊天：全员收到且敏感词已脱敏。
+	worldFrame, _ := MarshalEnvelope(CmdChatSendReq, 3, ErrOK, "", ChatSendReq{
+		Channel: lobby.ChatChannelWorld,
+		Content: "大家文明对弈，禁止外挂",
+	})
+	_ = redConn.WriteMessage(websocket.TextMessage, worldFrame)
+
+	for _, c := range []*websocket.Conn{redConn, blackConn, outsiderConn} {
+		ev := wsReadEnv(t, c)
+		if ev.Cmd != CmdChatBroadcast {
+			t.Fatalf("expected world ChatBroadcast, got cmd=%d", ev.Cmd)
+		}
+		var msg lobby.ChatMessage
+		_ = json.Unmarshal(ev.Payload, &msg)
+		if msg.Content != "大家文明对弈，禁止**" {
+			t.Errorf("world chat content = %q, want %q", msg.Content, "大家文明对弈，禁止**")
+		}
+	}
+
+	// 3. 旁观者向房间 CHAT-1 发消息必须被拒绝。
+	outsiderRoomChat := wsSendAndRead(t, outsiderConn, CmdChatSendReq, 4, ChatSendReq{
+		Channel: lobby.ChatChannelRoom,
+		RoomID:  "CHAT-1",
+		Content: "我不在房间里",
+	})
+	if outsiderRoomChat.Code != ErrUnauthorized {
+		t.Errorf("outsider room chat code = %d, want %d", outsiderRoomChat.Code, ErrUnauthorized)
+	}
+
+	// 4. 房间频道聊天：仅红黑双方收到，旁观者收不到。
+	roomFrame, _ := MarshalEnvelope(CmdChatSendReq, 5, ErrOK, "", ChatSendReq{
+		Channel: lobby.ChatChannelRoom,
+		RoomID:  "CHAT-1",
+		Content: "请指教",
+	})
+	_ = redConn.WriteMessage(websocket.TextMessage, roomFrame)
+	rcRed := wsReadEnv(t, redConn)
+	rcBlack := wsReadEnv(t, blackConn)
+	if rcRed.Cmd != CmdChatBroadcast || rcBlack.Cmd != CmdChatBroadcast {
+		t.Fatalf("expected room ChatBroadcast on red & black")
+	}
+
+	// 5. 黑方认输触发结算，再向 backend.eventsCh 注入同 match_id 重复 game_over 验证幂等性。
+	overBlackEnv := wsSendAndRead(t, blackConn, CmdResignReq, 6, ResignReq{RoomID: "CHAT-1"})
+	overRedEnv := wsReadEnv(t, redConn)
+	if overBlackEnv.Cmd != CmdGameOverNotify || overRedEnv.Cmd != CmdGameOverNotify {
+		t.Fatalf("expected GameOverNotify on both players")
+	}
+	var over GameOverNotify
+	_ = json.Unmarshal(overRedEnv.Payload, &over)
+	if over.RedELODelta != 16 || over.BlackELODelta != -16 {
+		t.Errorf("GameOverNotify ELO deltas = (%d, %d), want (16, -16)", over.RedELODelta, over.BlackELODelta)
+	}
+
+	// 注入相同 match_id 的重复异步事件，绝不能再次加减 ELO。
+	backend.eventsCh <- rpc.RoomEvent{
+		Event:    "game_over",
+		RoomID:   "CHAT-1",
+		MatchID:  createdSnap.MatchID,
+		RedUID:   redLogin.UID,
+		BlackUID: blackLogin.UID,
+		Winner:   rpc.SideRed,
+		Reason:   rpc.GameOverResign,
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	// 6. 排行榜校验：红方 1216 第 1 名，黑方 1184（未重复扣分）。
+	lbEnv := wsSendAndRead(t, redConn, CmdLeaderboardReq, 7, LeaderboardReq{TopN: 10})
+	if lbEnv.Cmd != CmdLeaderboardResp || lbEnv.Code != ErrOK {
+		t.Fatalf("leaderboard query failed: %+v", lbEnv)
+	}
+	var lbResp LeaderboardResp
+	_ = json.Unmarshal(lbEnv.Payload, &lbResp)
+	if lbResp.SelfRank != 1 {
+		t.Errorf("red SelfRank = %d, want 1", lbResp.SelfRank)
+	}
+	if len(lbResp.Entries) < 2 {
+		t.Fatalf("expected >= 2 leaderboard entries, got %d", len(lbResp.Entries))
+	}
+	if lbResp.Entries[0].UID != redLogin.UID || lbResp.Entries[0].ELO != 1216 || lbResp.Entries[0].Wins != 1 {
+		t.Errorf("rank 1 entry = %+v, want red UID=%d ELO=1216 Wins=1", lbResp.Entries[0], redLogin.UID)
+	}
+	var foundBlack bool
+	for _, e := range lbResp.Entries {
+		if e.UID == blackLogin.UID {
+			foundBlack = true
+			if e.ELO != 1184 || e.Losses != 1 {
+				t.Errorf("black entry = %+v, want ELO=1184 Losses=1 (no double settle)", e)
+			}
+		}
+	}
+	if !foundBlack {
+		t.Errorf("black player UID=%d missing from leaderboard", blackLogin.UID)
+	}
+}
+
+func TestGatewaySwitchAccountAndDuplicateLoginMatchQueueSafety(t *testing.T) {
+	pool := match.NewPool(
+		match.WithScanInterval(50*time.Millisecond),
+		match.WithBotFallbackAfter(0),
+	)
+	gw, _, wsURL, cleanup := dialTestGateway(t, WithMatchPool(pool))
+	defer cleanup()
+
+	// (a) 同连接切换账号：清理旧 UID 在 Hub 的注册与匹配池中的幽灵票据。
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial switch conn: %v", err)
+	}
+	defer conn.Close()
+
+	envA := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "切换前甲"})
+	var loginA LoginResp
+	_ = json.Unmarshal(envA.Payload, &loginA)
+
+	_ = wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{Mode: rpc.GameModeJieqi})
+	if pool.QueueSize() != 1 {
+		t.Fatalf("QueueSize before switch = %d, want 1", pool.QueueSize())
+	}
+
+	envB := wsSendAndRead(t, conn, CmdLoginReq, 3, LoginReq{Nickname: "切换后乙"})
+	if envB.Code != ErrOK {
+		t.Fatalf("switch account login failed: %+v", envB)
+	}
+	var loginB LoginResp
+	_ = json.Unmarshal(envB.Payload, &loginB)
+	if loginB.UID == loginA.UID {
+		t.Fatalf("expected different UID after switch, both=%d", loginB.UID)
+	}
+	if gw.hub.OnlineCount() != 1 {
+		t.Errorf("hub.OnlineCount() after switch = %d, want 1", gw.hub.OnlineCount())
+	}
+	if _, ok := gw.hub.Get(loginA.UID); ok {
+		t.Errorf("old UID %d still present in Hub after switch", loginA.UID)
+	}
+	if pool.QueueSize() != 0 {
+		t.Errorf("QueueSize after switch = %d, want 0 (stale ghost ticket)", pool.QueueSize())
+	}
+
+	// (b) 顶号登录：旧连接断开时不得误取消新连接在匹配池中的排队。
+	conn2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial duplicate conn2: %v", err)
+	}
+	defer conn2.Close()
+
+	envB2 := wsSendAndRead(t, conn2, CmdLoginReq, 1, LoginReq{Token: loginB.Token})
+	if envB2.Code != ErrOK {
+		t.Fatalf("duplicate login on conn2 failed: %+v", envB2)
+	}
+	kick := wsReadEnv(t, conn)
+	if kick.Cmd != CmdKickOutNotify {
+		t.Fatalf("expected KickOutNotify on old conn, got cmd=%d", kick.Cmd)
+	}
+
+	// 新连接加入匹配队列后，显式关闭旧连接。
+	_ = wsSendAndRead(t, conn2, CmdMatchStartReq, 2, MatchStartReq{Mode: rpc.GameModeJieqi})
+	_ = conn.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	if !pool.IsQueued(loginB.UID) {
+		t.Errorf("new session UID %d was mistakenly removed from match pool when kicked old conn closed", loginB.UID)
 	}
 }

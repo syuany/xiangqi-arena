@@ -1,0 +1,448 @@
+package gateway
+
+import (
+	"context"
+	"math/rand/v2"
+	"time"
+
+	"xiangqi-arena/internal/rpc"
+)
+
+const (
+	boardRows = 10
+	boardCols = 9
+
+	defaultBotThinkMin = 1000 * time.Millisecond
+	defaultBotThinkMax = 2500 * time.Millisecond
+)
+
+type botRunner struct {
+	cancel context.CancelFunc
+	wakeCh chan struct{}
+}
+
+// startBotForRoom 为拟人化兜底 Bot 对局启动独立协程，并在终局或停机时严格回收。
+func (s *Server) startBotForRoom(roomID string, botUID int64, botSide rpc.Side) {
+	if s.battle == nil || roomID == "" || botUID == 0 {
+		return
+	}
+
+	botCtx, cancel := context.WithCancel(s.ctx)
+	wakeCh := make(chan struct{}, 1)
+
+	runner := &botRunner{cancel: cancel, wakeCh: wakeCh}
+
+	s.botMu.Lock()
+	if prev, ok := s.bots[roomID]; ok {
+		prev.cancel()
+	}
+	s.bots[roomID] = runner
+	s.botMu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.cleanupBotEntry(roomID, runner)
+		s.runBotLoop(botCtx, roomID, botUID, botSide, wakeCh)
+	}()
+
+	// 初始唤醒一次，防止首步若轮到 Bot 时遗漏。
+	s.notifyBotTurn(roomID)
+}
+
+func (s *Server) notifyBotTurn(roomID string) {
+	s.botMu.Lock()
+	runner, ok := s.bots[roomID]
+	s.botMu.Unlock()
+	if !ok || runner == nil {
+		return
+	}
+	select {
+	case runner.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) stopBotForRoom(roomID string) {
+	s.botMu.Lock()
+	runner, ok := s.bots[roomID]
+	if ok {
+		delete(s.bots, roomID)
+	}
+	s.botMu.Unlock()
+	if ok && runner != nil {
+		runner.cancel()
+	}
+}
+
+func (s *Server) cleanupBotEntry(roomID string, runner *botRunner) {
+	runner.cancel()
+	s.botMu.Lock()
+	if cur, ok := s.bots[roomID]; ok && cur == runner {
+		// 仅删除自身，避免并发重用同名房间时误删新协程。
+		delete(s.bots, roomID)
+	}
+	s.botMu.Unlock()
+}
+
+func (s *Server) runBotLoop(ctx context.Context, roomID string, botUID int64, botSide rpc.Side, wakeCh <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wakeCh:
+		}
+
+		reqCtx, reqCancel := context.WithTimeout(ctx, 3*time.Second)
+		snap, err := s.battle.GetSnapshot(reqCtx, roomID, botUID)
+		reqCancel()
+		if err != nil || snap == nil || snap.State != rpc.RoomStatePlaying {
+			return
+		}
+		if snap.CurrentTurn != botSide {
+			continue
+		}
+
+		// 模拟人类思考延迟（默认 1.0s ~ 2.5s），响应退出信号不阻塞关服。
+		delay := s.nextBotThinkDelay()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		// 思考结束后重新拉取脱敏快照，仅基于公开盘面挑选候选走法并提交 C++ 权威校验。
+		snapCtx, snapCancel := context.WithTimeout(ctx, 3*time.Second)
+		latest, snapErr := s.battle.GetSnapshot(snapCtx, roomID, botUID)
+		snapCancel()
+		if snapErr != nil || latest == nil || latest.State != rpc.RoomStatePlaying {
+			return
+		}
+		if latest.CurrentTurn != botSide {
+			continue
+		}
+
+		candidates := generateBotCandidateMoves(latest, botSide)
+		moved := false
+		for _, mv := range candidates {
+			if ctx.Err() != nil {
+				return
+			}
+			mvCtx, mvCancel := context.WithTimeout(ctx, 3*time.Second)
+			outcome, mvErr := s.battle.SubmitMove(mvCtx, roomID, botUID, mv)
+			mvCancel()
+			if mvErr != nil {
+				// C++ 权威引擎拒绝（如送将/将帅对面）时自动尝试下一候选走法。
+				continue
+			}
+
+			moved = true
+			bc := MoveBroadcast{
+				RoomID:        roomID,
+				ActorUID:      botUID,
+				Move:          mv,
+				Revealed:      outcome.Revealed,
+				RevealedPiece: outcome.RevealedPiece,
+				Captured:      outcome.Captured,
+				CapturedPiece: outcome.CapturedPiece,
+				IsCheck:       outcome.IsCheck,
+				Snapshot:      outcome.Snapshot,
+			}
+			if frame, mErr := MarshalEnvelope(CmdMoveBroadcast, 0, ErrOK, "", bc); mErr == nil {
+				s.broadcastToRoom(roomID, frame)
+			}
+
+			if outcome.GameOver {
+				redUID, blackUID := s.playersOfRoom(roomID)
+				matchID := latest.MatchID
+				if outcome.Snapshot != nil {
+					if outcome.Snapshot.MatchID != "" {
+						matchID = outcome.Snapshot.MatchID
+					}
+					if redUID == 0 {
+						redUID = outcome.Snapshot.RedPlayer.UID
+					}
+					if blackUID == 0 {
+						blackUID = outcome.Snapshot.BlackPlayer.UID
+					}
+				}
+				if redUID == 0 {
+					redUID = latest.RedPlayer.UID
+				}
+				if blackUID == 0 {
+					blackUID = latest.BlackPlayer.UID
+				}
+				s.emitGameOver(rpc.GameOverInfo{
+					RoomID:   roomID,
+					MatchID:  matchID,
+					RedUID:   redUID,
+					BlackUID: blackUID,
+					Winner:   outcome.Winner,
+					Reason:   outcome.Reason,
+				})
+				return
+			}
+			break
+		}
+
+		if !moved {
+			// 无合法候选步（或对局已结束），退出避免空转。
+			return
+		}
+	}
+}
+
+func (s *Server) nextBotThinkDelay() time.Duration {
+	minD := s.botThinkMin
+	maxD := s.botThinkMax
+	if minD <= 0 {
+		minD = defaultBotThinkMin
+	}
+	if maxD < minD {
+		maxD = minD
+	}
+	span := maxD - minD
+	if span <= 0 {
+		return minD
+	}
+	return minD + time.Duration(rand.Int64N(int64(span)+1))
+}
+
+// generateBotCandidateMoves 严格基于 C++ 下发的脱敏快照生成候选走法。
+// 对于未翻暗子仅依据公开初始站位推算规则，绝不读取或依赖任何暗子真实身份。
+func generateBotCandidateMoves(snap *rpc.RoomSnapshot, side rpc.Side) []rpc.Move {
+	if snap == nil {
+		return nil
+	}
+	var grid [boardRows][boardCols]*rpc.VisiblePiece
+	for i := range snap.Pieces {
+		p := &snap.Pieces[i]
+		if inBoard(p.Row, p.Col) {
+			grid[p.Row][p.Col] = p
+		}
+	}
+
+	var captures []rpc.Move
+	var reveals []rpc.Move
+	var quiet []rpc.Move
+
+	for i := range snap.Pieces {
+		p := &snap.Pieces[i]
+		if p.Side != side || !inBoard(p.Row, p.Col) {
+			continue
+		}
+		moveType := p.Type
+		if p.IsHidden || moveType == rpc.PieceHidden {
+			moveType = initialSlotPieceType(p.Side, p.Row, p.Col)
+		}
+		if moveType == rpc.PieceNone || moveType == rpc.PieceHidden {
+			continue
+		}
+
+		targets := pseudoLegalTargets(&grid, p, moveType)
+		for _, to := range targets {
+			mv := rpc.Move{
+				From: rpc.Position{Row: p.Row, Col: p.Col},
+				To:   to,
+			}
+			dst := grid[to.Row][to.Col]
+			switch {
+			case dst != nil && dst.Side != side:
+				captures = append(captures, mv)
+			case p.IsHidden:
+				reveals = append(reveals, mv)
+			default:
+				quiet = append(quiet, mv)
+			}
+		}
+	}
+
+	shuffleMoves(captures)
+	shuffleMoves(reveals)
+	shuffleMoves(quiet)
+
+	all := make([]rpc.Move, 0, len(captures)+len(reveals)+len(quiet))
+	all = append(all, captures...)
+	all = append(all, reveals...)
+	all = append(all, quiet...)
+	return all
+}
+
+func shuffleMoves(moves []rpc.Move) {
+	rand.Shuffle(len(moves), func(i, j int) {
+		moves[i], moves[j] = moves[j], moves[i]
+	})
+}
+
+func inBoard(row, col int32) bool {
+	return row >= 0 && row < boardRows && col >= 0 && col < boardCols
+}
+
+func inPalace(side rpc.Side, row, col int32) bool {
+	if col < 3 || col > 5 {
+		return false
+	}
+	if side == rpc.SideRed {
+		return row >= 7 && row <= 9
+	}
+	return row >= 0 && row <= 2
+}
+
+func hasCrossedRiver(side rpc.Side, row int32) bool {
+	if side == rpc.SideRed {
+		return row <= 4
+	}
+	return row >= 5
+}
+
+func initialSlotPieceType(side rpc.Side, row, col int32) rpc.PieceType {
+	r := row
+	if side == rpc.SideBlack {
+		r = 9 - row
+	}
+	switch r {
+	case 9:
+		switch col {
+		case 0, 8:
+			return rpc.PieceChariot
+		case 1, 7:
+			return rpc.PieceHorse
+		case 2, 6:
+			return rpc.PieceElephant
+		case 3, 5:
+			return rpc.PieceAdvisor
+		case 4:
+			return rpc.PieceGeneral
+		}
+	case 7:
+		if col == 1 || col == 7 {
+			return rpc.PieceCannon
+		}
+	case 6:
+		if col%2 == 0 {
+			return rpc.PieceSoldier
+		}
+	}
+	return rpc.PieceNone
+}
+
+func pseudoLegalTargets(grid *[boardRows][boardCols]*rpc.VisiblePiece, p *rpc.VisiblePiece, moveType rpc.PieceType) []rpc.Position {
+	var out []rpc.Position
+	addIfValid := func(r, c int32) {
+		if !inBoard(r, c) {
+			return
+		}
+		if dst := grid[r][c]; dst != nil && dst.Side == p.Side {
+			return
+		}
+		out = append(out, rpc.Position{Row: r, Col: c})
+	}
+
+	switch moveType {
+	case rpc.PieceGeneral:
+		dirs := [4][2]int32{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}
+		for _, d := range dirs {
+			nr, nc := p.Row+d[0], p.Col+d[1]
+			if inPalace(p.Side, nr, nc) {
+				addIfValid(nr, nc)
+			}
+		}
+
+	case rpc.PieceAdvisor:
+		dirs := [4][2]int32{{-1, -1}, {-1, 1}, {1, -1}, {1, 1}}
+		for _, d := range dirs {
+			nr, nc := p.Row+d[0], p.Col+d[1]
+			if !inBoard(nr, nc) {
+				continue
+			}
+			// 暗仕初位须走九宫内斜步，明仕在揭棋中可出九宫。
+			if p.IsHidden && !inPalace(p.Side, nr, nc) {
+				continue
+			}
+			addIfValid(nr, nc)
+		}
+
+	case rpc.PieceElephant:
+		dirs := [4][2]int32{{-2, -2}, {-2, 2}, {2, -2}, {2, 2}}
+		for _, d := range dirs {
+			nr, nc := p.Row+d[0], p.Col+d[1]
+			er, ec := p.Row+d[0]/2, p.Col+d[1]/2
+			if !inBoard(nr, nc) || grid[er][ec] != nil {
+				continue
+			}
+			if p.IsHidden && hasCrossedRiver(p.Side, nr) {
+				continue
+			}
+			addIfValid(nr, nc)
+		}
+
+	case rpc.PieceHorse:
+		steps := [8][4]int32{
+			{-2, -1, -1, 0}, {-2, 1, -1, 0},
+			{2, -1, 1, 0}, {2, 1, 1, 0},
+			{-1, -2, 0, -1}, {1, -2, 0, -1},
+			{-1, 2, 0, 1}, {1, 2, 0, 1},
+		}
+		for _, st := range steps {
+			nr, nc := p.Row+st[0], p.Col+st[1]
+			lr, lc := p.Row+st[2], p.Col+st[3]
+			if inBoard(nr, nc) && inBoard(lr, lc) && grid[lr][lc] == nil {
+				addIfValid(nr, nc)
+			}
+		}
+
+	case rpc.PieceChariot:
+		dirs := [4][2]int32{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}
+		for _, d := range dirs {
+			for nr, nc := p.Row+d[0], p.Col+d[1]; inBoard(nr, nc); nr, nc = nr+d[0], nc+d[1] {
+				dst := grid[nr][nc]
+				if dst == nil {
+					out = append(out, rpc.Position{Row: nr, Col: nc})
+					continue
+				}
+				if dst.Side != p.Side {
+					out = append(out, rpc.Position{Row: nr, Col: nc})
+				}
+				break
+			}
+		}
+
+	case rpc.PieceCannon:
+		dirs := [4][2]int32{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}
+		for _, d := range dirs {
+			screened := false
+			for nr, nc := p.Row+d[0], p.Col+d[1]; inBoard(nr, nc); nr, nc = nr+d[0], nc+d[1] {
+				dst := grid[nr][nc]
+				if !screened {
+					if dst == nil {
+						out = append(out, rpc.Position{Row: nr, Col: nc})
+					} else {
+						screened = true
+					}
+					continue
+				}
+				if dst != nil {
+					if dst.Side != p.Side {
+						out = append(out, rpc.Position{Row: nr, Col: nc})
+					}
+					break
+				}
+			}
+		}
+
+	case rpc.PieceSoldier:
+		forward := int32(-1)
+		if p.Side == rpc.SideBlack {
+			forward = 1
+		}
+		addIfValid(p.Row+forward, p.Col)
+		if hasCrossedRiver(p.Side, p.Row) {
+			addIfValid(p.Row, p.Col-1)
+			addIfValid(p.Row, p.Col+1)
+		}
+	}
+
+	return out
+}

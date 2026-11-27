@@ -11,6 +11,7 @@ import (
 
 	"xiangqi-arena/internal/config"
 	"xiangqi-arena/internal/gateway"
+	"xiangqi-arena/internal/match"
 	"xiangqi-arena/internal/rpc"
 )
 
@@ -33,7 +34,20 @@ func main() {
 		_ = battleBackend.Close()
 	}()
 
-	gwServer := gateway.NewServer(hub, router, battleBackend)
+	fallback := time.Duration(cfg.BotFallbackMs) * time.Millisecond
+	if fallback <= 0 {
+		fallback = match.DefaultBotFallbackAfter
+	}
+	pool := match.NewPool(match.WithBotFallbackAfter(fallback))
+
+	gwServer := gateway.NewServer(
+		hub,
+		router,
+		battleBackend,
+		gateway.WithJWTSecret(cfg.JWTSecret),
+		gateway.WithMatchPool(pool),
+		gateway.WithEstimatedWaitSec(int32(fallback/time.Second)),
+	)
 	defer gwServer.Shutdown()
 
 	mux := http.NewServeMux()

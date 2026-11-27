@@ -2,11 +2,22 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { BoardRenderer } from './game/boardRenderer';
 import {
+  type ChatBroadcast,
+  ChatChannel,
+  type ChatChannelValue,
   CmdId,
+  ErrorCode,
+  GameMode,
   type GameOverNotify,
+  type LeaderboardEntry,
+  type LeaderboardResp,
   type LoginResp,
+  type MatchCancelResp,
+  type MatchFoundNotify,
+  type MatchStartResp,
   type Move,
   type MoveBroadcast,
+  PieceType,
   type Position,
   type RoomSnapshot,
   RoomState,
@@ -17,6 +28,26 @@ import {
   pieceLabel,
 } from './game/types';
 import { type ConnectionStatus, WsClient } from './net/wsClient';
+
+const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
+const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
+
+const DEFAULT_STEP_TIME_MS = 30_000;
+const DEFAULT_TOTAL_TIME_MS = 600_000;
+const DEFAULT_ELO = 1200;
+const DEFAULT_MATCH_ESTIMATED_SEC = 8;
+const SECONDS_PER_MINUTE = 60;
+const CLOCK_TICK_MS = 1_000;
+const MAX_LOG_ENTRIES = 40;
+const MAX_CHAT_HISTORY = 80;
+const LEADERBOARD_TOP_N = 20;
+const MATCH_TIER_ONE_SEC = 5;
+const MATCH_TIER_TWO_SEC = 10;
+const MATCH_TIER_ONE_RADIUS = 50;
+const MATCH_TIER_TWO_RADIUS = 150;
+const MATCH_TIER_MAX_RADIUS = 300;
+const RANDOM_NICK_MIN = 1000;
+const RANDOM_NICK_SPAN = 9000;
 
 const defaultWsUrl =
   typeof window !== 'undefined'
@@ -34,6 +65,15 @@ const nicknameInput = ref('');
 const loggedIn = ref(false);
 const myUid = ref<number>(0);
 const myNickname = ref<string>('');
+const myToken = ref<string>('');
+const myElo = ref<number>(DEFAULT_ELO);
+const myRankTitle = ref<string>('业余 3-3');
+const myWins = ref<number>(0);
+const myLosses = ref<number>(0);
+
+const isMatching = ref(false);
+const matchElapsedSec = ref(0);
+const matchEstimatedSec = ref(DEFAULT_MATCH_ESTIMATED_SEC);
 
 const createRoomIdInput = ref('');
 const joinRoomIdInput = ref('');
@@ -43,18 +83,28 @@ const selectedPos = ref<Position | null>(null);
 const lastMove = ref<Move | null>(null);
 const isCheck = ref(false);
 const manualFlip = ref(false);
+const lastSettlement = ref<GameOverNotify | null>(null);
 const logs = ref<string[]>([]);
 
+const activeChatChannel = ref<ChatChannelValue>(ChatChannel.WORLD);
+const chatInput = ref('');
+const worldMessages = ref<ChatBroadcast[]>([]);
+const roomMessages = ref<ChatBroadcast[]>([]);
+
+const leaderboardEntries = ref<LeaderboardEntry[]>([]);
+const selfRank = ref<number>(0);
+
 // 本地展示倒计时（每秒递减，收到服务端快照/广播立即校准）
-const redStepLeftMs = ref(30000);
-const redTotalLeftMs = ref(600000);
-const blackStepLeftMs = ref(30000);
-const blackTotalLeftMs = ref(600000);
+const redStepLeftMs = ref(DEFAULT_STEP_TIME_MS);
+const redTotalLeftMs = ref(DEFAULT_TOTAL_TIME_MS);
+const blackStepLeftMs = ref(DEFAULT_STEP_TIME_MS);
+const blackTotalLeftMs = ref(DEFAULT_TOTAL_TIME_MS);
 let clockTimer: number | null = null;
+let matchTimer: number | null = null;
 
 function appendLog(msg: string): void {
   const ts = new Date().toLocaleTimeString();
-  logs.value = [`[${ts}] ${msg}`, ...logs.value].slice(0, 30);
+  logs.value = [`[${ts}] ${msg}`, ...logs.value].slice(0, MAX_LOG_ENTRIES);
 }
 
 const mySide = computed<SideValue>(() => {
@@ -79,6 +129,26 @@ const isMyTurn = computed(() => {
   );
 });
 
+const hasActiveRoom = computed(
+  () => snapshot.value !== null && snapshot.value.state !== RoomState.FINISHED,
+);
+
+const matchRadiusHint = computed(() => {
+  if (matchElapsedSec.value < MATCH_TIER_ONE_SEC) {
+    return `±${MATCH_TIER_ONE_RADIUS} ELO`;
+  }
+  if (matchElapsedSec.value < MATCH_TIER_TWO_SEC) {
+    return `±${MATCH_TIER_TWO_RADIUS} ELO`;
+  }
+  return `±${MATCH_TIER_MAX_RADIUS} ELO`;
+});
+
+const visibleChatMessages = computed<ChatBroadcast[]>(() =>
+  activeChatChannel.value === ChatChannel.ROOM
+    ? roomMessages.value
+    : worldMessages.value,
+);
+
 const roomStatusText = computed(() => {
   if (!snapshot.value) return '尚未加入房间';
   if (snapshot.value.state === RoomState.WAITING) return '等待对手加入...';
@@ -95,11 +165,49 @@ const roomStatusText = computed(() => {
   return isCheck.value ? `${turnText} · 将军！` : turnText;
 });
 
+const settlementSummary = computed(() => {
+  if (!lastSettlement.value) return '';
+  const over = lastSettlement.value;
+  const winText =
+    over.winner === Side.RED
+      ? '红方胜'
+      : over.winner === Side.BLACK
+        ? '黑方胜'
+        : '和棋';
+  const reasonText = gameOverReasonLabel(over.reason);
+  const redDelta = formatSignedDelta(over.red_elo_delta ?? 0);
+  const blackDelta = formatSignedDelta(over.black_elo_delta ?? 0);
+  return `${winText}（${reasonText}） · 红方 ELO ${redDelta} / 黑方 ELO ${blackDelta}`;
+});
+
+function formatSignedDelta(delta: number): string {
+  return delta >= 0 ? `+${delta}` : `${delta}`;
+}
+
 function formatMs(ms: number): string {
-  const clamped = Math.max(0, Math.ceil(ms / 1000));
-  const m = Math.floor(clamped / 60);
-  const s = clamped % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  const clamped = Math.max(0, Math.ceil(ms / CLOCK_TICK_MS));
+  const minutes = Math.floor(clamped / SECONDS_PER_MINUTE);
+  const seconds = clamped % SECONDS_PER_MINUTE;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function formatTimeMs(tsMs: number): string {
+  return new Date(tsMs).toLocaleTimeString();
+}
+
+function startMatchTimer(): void {
+  stopMatchTimer();
+  matchElapsedSec.value = 0;
+  matchTimer = window.setInterval(() => {
+    matchElapsedSec.value += 1;
+  }, CLOCK_TICK_MS);
+}
+
+function stopMatchTimer(): void {
+  if (matchTimer !== null) {
+    window.clearInterval(matchTimer);
+    matchTimer = null;
+  }
 }
 
 function syncClocksFromSnapshot(snap: RoomSnapshot): void {
@@ -125,8 +233,25 @@ function redrawBoard(): void {
   });
 }
 
+function requestLeaderboard(): void {
+  if (!wsClient.isOpen()) return;
+  wsClient.send(CmdId.LEADERBOARD_REQ, {
+    mode: GameMode.JIEQI,
+    top_n: LEADERBOARD_TOP_N,
+  });
+}
+
 function handleEnvelope(env: WsEnvelope): void {
-  if (env.code !== 0 && env.cmd !== CmdId.KICK_OUT_NOTIFY) {
+  if (env.code !== ErrorCode.OK && env.cmd !== CmdId.KICK_OUT_NOTIFY) {
+    if (env.cmd === CmdId.LOGIN_RESP && env.code === ErrorCode.UNAUTHORIZED) {
+      myToken.value = '';
+      sessionStorage.removeItem(STORAGE_JWT_KEY);
+      loggedIn.value = false;
+    }
+    if (env.cmd === CmdId.MATCH_START_RESP) {
+      isMatching.value = false;
+      stopMatchTimer();
+    }
     appendLog(`提示(${env.code}): ${env.message || '操作失败'}`);
     return;
   }
@@ -136,10 +261,17 @@ function handleEnvelope(env: WsEnvelope): void {
       const data = env.payload as LoginResp;
       myUid.value = data.uid;
       myNickname.value = data.nickname;
+      myToken.value = data.token;
+      myElo.value = data.elo;
+      myRankTitle.value = data.rank_title;
+      myWins.value = data.wins;
+      myLosses.value = data.losses;
+      nicknameInput.value = data.nickname;
       loggedIn.value = true;
-      sessionStorage.setItem('xiangqi_uid', String(data.uid));
-      sessionStorage.setItem('xiangqi_nickname', data.nickname);
-      appendLog(`登录成功：${data.nickname} (UID=${data.uid})`);
+      sessionStorage.setItem(STORAGE_JWT_KEY, data.token);
+      sessionStorage.setItem(STORAGE_NICKNAME_KEY, data.nickname);
+      appendLog(`登录成功：${data.nickname} (${data.rank_title} · ELO ${data.elo})`);
+      requestLeaderboard();
       if (data.room_id) {
         joinRoomIdInput.value = data.room_id;
         wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, { room_id: data.room_id });
@@ -147,11 +279,74 @@ function handleEnvelope(env: WsEnvelope): void {
       break;
     }
 
+    case CmdId.MATCH_START_RESP: {
+      const resp = env.payload as MatchStartResp;
+      isMatching.value = true;
+      matchEstimatedSec.value = resp.estimated_wait_sec;
+      startMatchTimer();
+      appendLog(`已进入在线匹配队列（当前排队 ${resp.queue_size} 人）`);
+      break;
+    }
+
+    case CmdId.MATCH_CANCEL_RESP: {
+      const resp = env.payload as MatchCancelResp;
+      isMatching.value = false;
+      stopMatchTimer();
+      if (resp.cancelled) {
+        appendLog('已取消在线匹配');
+      }
+      break;
+    }
+
+    case CmdId.MATCH_FOUND_NOTIFY: {
+      const found = env.payload as MatchFoundNotify;
+      isMatching.value = false;
+      stopMatchTimer();
+      lastMove.value = null;
+      isCheck.value = false;
+      lastSettlement.value = null;
+      roomMessages.value = [];
+      const sideText = found.your_side === Side.RED ? '执红先手' : '执黑后手';
+      appendLog(
+        `匹配成功！房间 ${found.room_id}（${sideText}），对手：${found.opponent.nickname} (${found.opponent.rank_title} · ELO ${found.opponent.elo})`,
+      );
+      break;
+    }
+
+    case CmdId.CHAT_BROADCAST: {
+      const msg = env.payload as ChatBroadcast;
+      if (msg.channel === ChatChannel.ROOM) {
+        roomMessages.value = [...roomMessages.value, msg].slice(-MAX_CHAT_HISTORY);
+      } else {
+        worldMessages.value = [...worldMessages.value, msg].slice(-MAX_CHAT_HISTORY);
+      }
+      break;
+    }
+
+    case CmdId.LEADERBOARD_RESP: {
+      const resp = env.payload as LeaderboardResp;
+      leaderboardEntries.value = resp.entries || [];
+      selfRank.value = resp.self_rank || 0;
+      const selfEntry = leaderboardEntries.value.find((e) => e.uid === myUid.value);
+      if (selfEntry) {
+        myElo.value = selfEntry.elo;
+        myRankTitle.value = selfEntry.rank_title;
+        myWins.value = selfEntry.wins;
+        myLosses.value = selfEntry.losses;
+      }
+      break;
+    }
+
     case CmdId.ROOM_SNAPSHOT_NOTIFY: {
       const snap = env.payload as RoomSnapshot;
+      const isNewRoom = !snapshot.value || snapshot.value.room_id !== snap.room_id;
       snapshot.value = snap;
       selectedPos.value = null;
       syncClocksFromSnapshot(snap);
+      if (isNewRoom) {
+        roomMessages.value = [];
+        lastSettlement.value = null;
+      }
       if (snap.state !== RoomState.PLAYING) {
         isCheck.value = false;
       }
@@ -187,7 +382,9 @@ function handleEnvelope(env: WsEnvelope): void {
       }
       if (bc.captured) {
         const oppSide = actorSide === Side.RED ? Side.BLACK : Side.RED;
-        parts.push(`吃【${pieceLabel(oppSide, bc.captured_piece, bc.captured_piece === 1)}】`);
+        parts.push(
+          `吃【${pieceLabel(oppSide, bc.captured_piece, bc.captured_piece === PieceType.HIDDEN)}】`,
+        );
       }
       if (bc.is_check) {
         parts.push('将军！');
@@ -200,6 +397,7 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.GAME_OVER_NOTIFY: {
       const over = env.payload as GameOverNotify;
       isCheck.value = false;
+      lastSettlement.value = over;
       if (snapshot.value && snapshot.value.room_id === over.room_id) {
         snapshot.value = {
           ...snapshot.value,
@@ -208,15 +406,35 @@ function handleEnvelope(env: WsEnvelope): void {
           game_over_reason: over.reason,
         };
       }
+      if (myUid.value === over.red_uid && over.red_elo !== undefined) {
+        myElo.value = over.red_elo;
+        if (over.winner === Side.RED) myWins.value += 1;
+        else if (over.winner === Side.BLACK) myLosses.value += 1;
+      } else if (myUid.value === over.black_uid && over.black_elo !== undefined) {
+        myElo.value = over.black_elo;
+        if (over.winner === Side.BLACK) myWins.value += 1;
+        else if (over.winner === Side.RED) myLosses.value += 1;
+      }
       const winText =
         over.winner === Side.RED ? '红方获胜' : over.winner === Side.BLACK ? '黑方获胜' : '和棋';
-      appendLog(`终局：${winText}（${gameOverReasonLabel(over.reason)}）`);
+      const myDelta =
+        myUid.value === over.red_uid
+          ? over.red_elo_delta ?? 0
+          : myUid.value === over.black_uid
+            ? over.black_elo_delta ?? 0
+            : 0;
+      appendLog(
+        `终局：${winText}（${gameOverReasonLabel(over.reason)}），我的 ELO ${formatSignedDelta(myDelta)}`,
+      );
+      requestLeaderboard();
       redrawBoard();
       break;
     }
 
     case CmdId.KICK_OUT_NOTIFY: {
       loggedIn.value = false;
+      isMatching.value = false;
+      stopMatchTimer();
       appendLog(`强制下线：${env.message || '账号在其他地方登录'}`);
       break;
     }
@@ -227,37 +445,54 @@ const wsClient = new WsClient({
   onStatusChange(status, detail) {
     connStatus.value = status;
     statusDetail.value = detail || status;
-    // 断线自动重连成功后自动使用原 UID 重新登录并拉取最新快照
-    if (status === 'connected' && myNickname.value) {
-      wsClient.send(CmdId.LOGIN_REQ, {
-        uid: myUid.value || undefined,
-        nickname: myNickname.value,
-      });
+    if (status === 'disconnected') {
+      isMatching.value = false;
+      stopMatchTimer();
+      return;
+    }
+    if (status === 'connected') {
+      if (myToken.value) {
+        wsClient.send(CmdId.LOGIN_REQ, { token: myToken.value });
+      } else if (myNickname.value) {
+        wsClient.send(CmdId.LOGIN_REQ, { nickname: myNickname.value });
+      }
     }
   },
   onEnvelope: handleEnvelope,
 });
 
 function handleLogin(): void {
-  const nick = nicknameInput.value.trim() || `棋友${Math.floor(1000 + Math.random() * 9000)}`;
+  const nick =
+    nicknameInput.value.trim() ||
+    `棋友${Math.floor(RANDOM_NICK_MIN + Math.random() * RANDOM_NICK_SPAN)}`;
   myNickname.value = nick;
+  myToken.value = '';
+  sessionStorage.removeItem(STORAGE_JWT_KEY);
   if (!wsClient.isOpen()) {
     wsClient.connect(wsUrl.value.trim());
     return;
   }
-  wsClient.send(CmdId.LOGIN_REQ, {
-    uid: myUid.value || undefined,
-    nickname: nick,
-  });
+  wsClient.send(CmdId.LOGIN_REQ, { nickname: nick });
+}
+
+function handleStartMatch(): void {
+  if (!loggedIn.value || isMatching.value || hasActiveRoom.value) return;
+  wsClient.send(CmdId.MATCH_START_REQ, { mode: GameMode.JIEQI });
+}
+
+function handleCancelMatch(): void {
+  if (!loggedIn.value || !isMatching.value) return;
+  wsClient.send(CmdId.MATCH_CANCEL_REQ, {});
 }
 
 function handleCreateRoom(): void {
   if (!loggedIn.value) return;
   lastMove.value = null;
   isCheck.value = false;
+  lastSettlement.value = null;
   wsClient.send(CmdId.ROOM_CREATE_REQ, {
     room_id: createRoomIdInput.value.trim() || undefined,
-    mode: 1,
+    mode: GameMode.JIEQI,
   });
 }
 
@@ -270,6 +505,7 @@ function handleJoinRoom(): void {
   }
   lastMove.value = null;
   isCheck.value = false;
+  lastSettlement.value = null;
   wsClient.send(CmdId.ROOM_JOIN_REQ, { room_id: rid });
 }
 
@@ -281,6 +517,25 @@ function handlePullSnapshot(): void {
 function handleResign(): void {
   if (!snapshot.value || snapshot.value.state !== RoomState.PLAYING) return;
   wsClient.send(CmdId.RESIGN_REQ, { room_id: snapshot.value.room_id });
+}
+
+function handleSendChat(): void {
+  if (!loggedIn.value) return;
+  const content = chatInput.value.trim();
+  if (!content) return;
+  if (activeChatChannel.value === ChatChannel.ROOM && !hasActiveRoom.value) {
+    appendLog('尚未进入活跃对局，无法发送房间聊天');
+    return;
+  }
+  wsClient.send(CmdId.CHAT_SEND_REQ, {
+    channel: activeChatChannel.value,
+    room_id:
+      activeChatChannel.value === ChatChannel.ROOM
+        ? snapshot.value?.room_id
+        : undefined,
+    content,
+  });
+  chatInput.value = '';
 }
 
 function handleBoardClick(ev: MouseEvent): void {
@@ -319,11 +574,23 @@ watch([perspective], () => {
   redrawBoard();
 });
 
+watch(hasActiveRoom, (active) => {
+  if (!active && activeChatChannel.value === ChatChannel.ROOM) {
+    activeChatChannel.value = ChatChannel.WORLD;
+  }
+});
+
 onMounted(() => {
-  const savedUid = Number(sessionStorage.getItem('xiangqi_uid') || '0');
-  const savedNick = sessionStorage.getItem('xiangqi_nickname') || '';
-  if (savedUid > 0) myUid.value = savedUid;
-  if (savedNick) nicknameInput.value = savedNick;
+  const savedToken = sessionStorage.getItem(STORAGE_JWT_KEY) || '';
+  const savedNick = sessionStorage.getItem(STORAGE_NICKNAME_KEY) || '';
+  if (savedNick) {
+    nicknameInput.value = savedNick;
+    myNickname.value = savedNick;
+  }
+  if (savedToken) {
+    myToken.value = savedToken;
+    wsClient.connect(wsUrl.value.trim());
+  }
 
   if (canvasRef.value) {
     renderer = new BoardRenderer(canvasRef.value);
@@ -333,19 +600,20 @@ onMounted(() => {
   clockTimer = window.setInterval(() => {
     if (!snapshot.value || snapshot.value.state !== RoomState.PLAYING) return;
     if (snapshot.value.current_turn === Side.RED) {
-      redStepLeftMs.value = Math.max(0, redStepLeftMs.value - 1000);
-      redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - 1000);
+      redStepLeftMs.value = Math.max(0, redStepLeftMs.value - CLOCK_TICK_MS);
+      redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - CLOCK_TICK_MS);
     } else if (snapshot.value.current_turn === Side.BLACK) {
-      blackStepLeftMs.value = Math.max(0, blackStepLeftMs.value - 1000);
-      blackTotalLeftMs.value = Math.max(0, blackTotalLeftMs.value - 1000);
+      blackStepLeftMs.value = Math.max(0, blackStepLeftMs.value - CLOCK_TICK_MS);
+      blackTotalLeftMs.value = Math.max(0, blackTotalLeftMs.value - CLOCK_TICK_MS);
     }
-  }, 1000);
+  }, CLOCK_TICK_MS);
 });
 
 onBeforeUnmount(() => {
   if (clockTimer !== null) {
     window.clearInterval(clockTimer);
   }
+  stopMatchTimer();
   wsClient.disconnect();
 });
 </script>
@@ -355,11 +623,19 @@ onBeforeUnmount(() => {
     <header class="top-bar">
       <div>
         <h1>Xiangqi Arena · 揭棋实时对战</h1>
-        <p class="subtitle">C++20 权威引擎防透视 · Go WebSocket Gateway · H5 Canvas</p>
+        <p class="subtitle">C++20 权威引擎防透视 · Go Gateway/Match/Lobby · H5 Canvas</p>
       </div>
-      <div class="status-pill" :data-status="connStatus">
-        <span class="dot" />
-        <span>{{ statusDetail }}</span>
+      <div class="header-right">
+        <div v-if="loggedIn" class="profile-pill">
+          <strong>{{ myNickname }}</strong>
+          <span>{{ myRankTitle }}</span>
+          <span>ELO {{ myElo }}</span>
+          <span>{{ myWins }}胜 {{ myLosses }}负</span>
+        </div>
+        <div class="status-pill" :data-status="connStatus">
+          <span class="dot" />
+          <span>{{ statusDetail }}</span>
+        </div>
       </div>
     </header>
 
@@ -373,24 +649,43 @@ onBeforeUnmount(() => {
           @keyup.enter="handleLogin"
         />
         <button class="btn primary" @click="handleLogin">
-          {{ loggedIn ? `已登录: ${myNickname} (#${myUid})` : '连接并登录' }}
+          {{ loggedIn ? `切换账号 (#${myUid})` : '连接并登录' }}
         </button>
       </div>
 
       <div v-if="loggedIn" class="control-group">
+        <button
+          v-if="!isMatching"
+          class="btn match-btn"
+          :disabled="hasActiveRoom"
+          @click="handleStartMatch"
+        >
+          在线匹配
+        </button>
+        <button v-else class="btn danger" @click="handleCancelMatch">
+          取消匹配 ({{ matchElapsedSec }}s · 扩圈 {{ matchRadiusHint }})
+        </button>
+        <span v-if="isMatching" class="match-hint">
+          约 {{ matchEstimatedSec }}s 无人匹配将自动安排拟人化棋友对局
+        </span>
+
+        <span class="divider">|</span>
+
         <input
           v-model="createRoomIdInput"
           class="input room-input"
           placeholder="房间号(可留空自动生成)"
         />
-        <button class="btn accent" @click="handleCreateRoom">创建房间 (执红)</button>
+        <button class="btn accent" :disabled="isMatching" @click="handleCreateRoom">
+          创建房间 (执红)
+        </button>
         <input
           v-model="joinRoomIdInput"
           class="input room-input"
           placeholder="输入房间号加入"
           @keyup.enter="handleJoinRoom"
         />
-        <button class="btn" @click="handleJoinRoom">加入房间 (执黑)</button>
+        <button class="btn" :disabled="isMatching" @click="handleJoinRoom">加入房间 (执黑)</button>
       </div>
     </section>
 
@@ -415,6 +710,9 @@ onBeforeUnmount(() => {
           <div class="turn-banner" :class="{ check: isCheck, active: isMyTurn }">
             {{ roomStatusText }}
           </div>
+          <div v-if="settlementSummary" class="settlement-banner">
+            {{ settlementSummary }}
+          </div>
         </div>
 
         <div class="card players-card">
@@ -433,8 +731,19 @@ onBeforeUnmount(() => {
           <div class="player-row black">
             <div>
               <strong>黑方 · {{ snapshot?.black_player.nickname || '等待对手' }}</strong>
-              <span class="online-tag" :class="{ off: snapshot && snapshot.black_player.uid !== 0 && !snapshot.black_player.online }">
-                {{ !snapshot || snapshot.black_player.uid === 0 ? '空位' : snapshot.black_player.online ? '在线' : '掉线中' }}
+              <span
+                class="online-tag"
+                :class="{
+                  off: snapshot && snapshot.black_player.uid !== 0 && !snapshot.black_player.online,
+                }"
+              >
+                {{
+                  !snapshot || snapshot.black_player.uid === 0
+                    ? '空位'
+                    : snapshot.black_player.online
+                      ? '在线'
+                      : '掉线中'
+                }}
               </span>
             </div>
             <div class="clock">
@@ -453,7 +762,7 @@ onBeforeUnmount(() => {
               :key="`rc-${idx}`"
               class="cap-chip black-chip"
             >
-              {{ pieceLabel(Side.BLACK, t, t === 1) }}
+              {{ pieceLabel(Side.BLACK, t, t === PieceType.HIDDEN) }}
             </span>
           </div>
           <div class="captured-row">
@@ -464,7 +773,7 @@ onBeforeUnmount(() => {
               :key="`bc-${idx}`"
               class="cap-chip red-chip"
             >
-              {{ pieceLabel(Side.RED, t, t === 1) }}
+              {{ pieceLabel(Side.RED, t, t === PieceType.HIDDEN) }}
             </span>
           </div>
         </div>
@@ -486,11 +795,98 @@ onBeforeUnmount(() => {
         <div class="card log-card">
           <div class="card-title">对局动态</div>
           <ul class="log-list">
-            <li v-if="!logs.length" class="muted">连接 Gateway 并创建/加入房间即可开局。</li>
+            <li v-if="!logs.length" class="muted">连接 Gateway 并点击「在线匹配」或创建房间即可开局。</li>
             <li v-for="(line, i) in logs" :key="i">{{ line }}</li>
           </ul>
         </div>
       </aside>
+    </section>
+
+    <section class="community-grid">
+      <div class="card chat-card">
+        <div class="card-header-row">
+          <div class="card-title">即时聊天室</div>
+          <div class="tab-group">
+            <button
+              class="tab-btn"
+              :class="{ active: activeChatChannel === ChatChannel.WORLD }"
+              @click="activeChatChannel = ChatChannel.WORLD"
+            >
+              世界频道
+            </button>
+            <button
+              class="tab-btn"
+              :class="{ active: activeChatChannel === ChatChannel.ROOM }"
+              :disabled="!hasActiveRoom"
+              @click="activeChatChannel = ChatChannel.ROOM"
+            >
+              房间频道
+            </button>
+          </div>
+        </div>
+
+        <ul class="chat-list">
+          <li v-if="!visibleChatMessages.length" class="muted">
+            {{ activeChatChannel === ChatChannel.WORLD ? '世界频道暂无消息，打个招呼吧。' : '房间内暂无聊天消息。' }}
+          </li>
+          <li v-for="(msg, idx) in visibleChatMessages" :key="`${msg.sent_at_ms}-${idx}`">
+            <span class="chat-time">[{{ formatTimeMs(msg.sent_at_ms) }}]</span>
+            <strong class="chat-sender">{{ msg.sender_nickname }}：</strong>
+            <span>{{ msg.content }}</span>
+          </li>
+        </ul>
+
+        <div class="chat-input-row">
+          <input
+            v-model="chatInput"
+            class="input chat-input"
+            :disabled="!loggedIn"
+            :placeholder="activeChatChannel === ChatChannel.WORLD ? '发送世界消息...' : '发送房间消息...'"
+            @keyup.enter="handleSendChat"
+          />
+          <button class="btn primary" :disabled="!loggedIn" @click="handleSendChat">发送</button>
+        </div>
+      </div>
+
+      <div class="card leaderboard-card">
+        <div class="card-header-row">
+          <div class="card-title">
+            ELO 排行榜
+            <span v-if="selfRank > 0" class="self-rank-badge">我的排名：第 {{ selfRank }} 名</span>
+          </div>
+          <button class="btn small-btn" :disabled="!loggedIn" @click="requestLeaderboard">
+            刷新榜单
+          </button>
+        </div>
+
+        <table class="lb-table">
+          <thead>
+            <tr>
+              <th>排名</th>
+              <th>昵称</th>
+              <th>段位</th>
+              <th>ELO</th>
+              <th>胜/负</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="!leaderboardEntries.length">
+              <td colspan="5" class="muted center-cell">暂无排行数据</td>
+            </tr>
+            <tr
+              v-for="entry in leaderboardEntries"
+              :key="entry.uid"
+              :class="{ 'self-row': entry.uid === myUid }"
+            >
+              <td>#{{ entry.rank }}</td>
+              <td>{{ entry.nickname }}</td>
+              <td>{{ entry.rank_title }}</td>
+              <td><strong>{{ entry.elo }}</strong></td>
+              <td>{{ entry.wins }} / {{ entry.losses }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </section>
   </main>
 </template>
@@ -498,7 +894,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .arena-shell {
   font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  max-width: 1080px;
+  max-width: 1120px;
   margin: 0 auto;
   padding: 20px;
   color: #1f2937;
@@ -519,6 +915,23 @@ onBeforeUnmount(() => {
   margin: 4px 0 0;
   font-size: 13px;
   color: #6b7280;
+}
+.header-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.profile-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  font-size: 13px;
+  color: #1e40af;
 }
 .status-pill {
   display: inline-flex;
@@ -560,6 +973,14 @@ onBeforeUnmount(() => {
   gap: 8px;
   align-items: center;
 }
+.divider {
+  color: #d1d5db;
+  margin: 0 2px;
+}
+.match-hint {
+  font-size: 12px;
+  color: #6b7280;
+}
 .input {
   padding: 7px 10px;
   border: 1px solid #d1d5db;
@@ -570,7 +991,7 @@ onBeforeUnmount(() => {
   width: 240px;
 }
 .room-input {
-  width: 175px;
+  width: 170px;
 }
 .btn {
   padding: 7px 14px;
@@ -580,6 +1001,10 @@ onBeforeUnmount(() => {
   cursor: pointer;
   font-size: 14px;
 }
+.small-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
 .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -588,6 +1013,12 @@ onBeforeUnmount(() => {
   background: #2563eb;
   border-color: #2563eb;
   color: #fff;
+}
+.btn.match-btn {
+  background: #059669;
+  border-color: #059669;
+  color: #fff;
+  font-weight: 600;
 }
 .btn.accent {
   background: #b91c1c;
@@ -604,6 +1035,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 20px;
   align-items: flex-start;
+  margin-bottom: 16px;
 }
 .board-stage canvas {
   display: block;
@@ -619,17 +1051,32 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 12px;
 }
+.community-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 16px;
+}
 .card {
   background: #ffffff;
   border: 1px solid #e5e7eb;
   border-radius: 10px;
   padding: 12px 14px;
 }
+.card-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
 .card-title {
   font-weight: 600;
   font-size: 14px;
   margin-bottom: 8px;
   color: #374151;
+}
+.card-header-row .card-title {
+  margin-bottom: 0;
 }
 .room-meta {
   display: flex;
@@ -652,6 +1099,17 @@ onBeforeUnmount(() => {
 .turn-banner.check {
   background: #fee2e2;
   color: #b91c1c;
+}
+.settlement-banner {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
 }
 .players-card {
   display: flex;
@@ -731,10 +1189,85 @@ onBeforeUnmount(() => {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 180px;
+  max-height: 150px;
   overflow-y: auto;
   font-size: 12px;
   line-height: 1.6;
+}
+.tab-group {
+  display: inline-flex;
+  gap: 6px;
+}
+.tab-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #d1d5db;
+  background: #f9fafb;
+  font-size: 12px;
+  cursor: pointer;
+}
+.tab-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+.tab-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.chat-list {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 8px;
+  height: 180px;
+  overflow-y: auto;
+  border: 1px solid #f3f4f6;
+  border-radius: 6px;
+  background: #fafafa;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.chat-time {
+  color: #9ca3af;
+  font-size: 11px;
+  margin-right: 4px;
+}
+.chat-sender {
+  color: #1f2937;
+}
+.chat-input-row {
+  display: flex;
+  gap: 8px;
+}
+.chat-input {
+  flex: 1;
+}
+.self-rank-badge {
+  margin-left: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #2563eb;
+}
+.lb-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.lb-table th,
+.lb-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid #f3f4f6;
+  text-align: left;
+}
+.lb-table th {
+  color: #6b7280;
+  font-weight: 600;
+}
+.lb-table tr.self-row {
+  background: #eff6ff;
+}
+.center-cell {
+  text-align: center;
 }
 .muted {
   color: #9ca3af;

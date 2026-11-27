@@ -79,6 +79,22 @@ func (h *Hub) SendTo(uid int64, frame []byte) bool {
 	return sess.Send(frame) == nil
 }
 
+// Broadcast 向当前所有在线连接广播同一帧数据（在锁外逐一投递以避免阻塞注册注销）。
+func (h *Hub) Broadcast(frame []byte) {
+	h.mu.RLock()
+	list := make([]Session, 0, len(h.sessions))
+	for _, sess := range h.sessions {
+		list = append(list, sess)
+	}
+	h.mu.RUnlock()
+
+	for _, sess := range list {
+		if sess != nil {
+			_ = sess.Send(frame)
+		}
+	}
+}
+
 // OnlineCount 返回当前在线连接数。
 func (h *Hub) OnlineCount() int {
 	h.mu.RLock()

@@ -260,6 +260,37 @@ func (s *UserStore) GetByUID(uid int64) (User, bool) {
 	return *u, true
 }
 
+// EnsureUser 确保指定 UID 对应的玩家记录存在（用于 JWT 令牌恢复或显式 UID 登录）。
+func (s *UserStore) EnsureUser(uid int64, nickname string) User {
+	trimmed := strings.TrimSpace(nickname)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if existing, ok := s.byUID[uid]; ok {
+		if existing.Nickname == "" && trimmed != "" {
+			existing.Nickname = trimmed
+		}
+		return *existing
+	}
+
+	if trimmed == "" {
+		trimmed = fmt.Sprintf("棋友%d", uid)
+	}
+	u := &User{
+		UID:      uid,
+		Nickname: trimmed,
+		ELO:      match.DefaultELO,
+	}
+	s.byUID[uid] = u
+	if _, taken := s.byNickname[trimmed]; !taken {
+		s.byNickname[trimmed] = uid
+	}
+	if uid >= s.nextUID {
+		s.nextUID = uid + 1
+	}
+	return *u
+}
+
 // SettleMatch 按 matchID 幂等执行 ELO 与胜负战绩结算。
 // applied 为 true 表示本次为首次结算；重复传入相同 matchID 时 applied 为 false 且返回原结算结果。
 func (s *UserStore) SettleMatch(

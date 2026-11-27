@@ -9,10 +9,10 @@
 - [x] 实现 `web-client` 9x10 Canvas 棋盘（九宫斜线、楚河汉界、明暗子、选中高亮、上一步轨迹）与双人开房实时对战，端到端验证暗子严格脱敏为 `kHidden` 不会泄露
 
 ## Week 3：核心业务闭环与高可用边界
-- [ ] `server-cpp/common/include/xiangqi/common/timing_wheel.h` 落地 Linux `epoll` + `timerfd` 时间轮压测与集成（每步 30s、局时 10min、断线 60s 判负）
-- [ ] `server-go/internal/gateway` 完善心跳超时检测、顶号踢人 (`KickOutNotify`)、断线重连拉取全量快照
-- [ ] `server-go/cmd/match` 实现 ELO 积分计算 + 动态扩圈匹配队列
-- [ ] `server-go/cmd/lobby` 实现登录鉴权（JWT）、房间/大厅即时聊天（Redis Pub/Sub）与 ELO 排行榜（Redis ZSET）
+- [x] `server-cpp/common/include/xiangqi/common/timing_wheel.h` 落地 Linux `epoll` + `timerfd` 时间轮压测与集成（`timing_wheel_test` 覆盖单圈/多圈/并发压测与 `RoomManager` 步时/断线超时判负，Linux Debug + ASan/UBSan + gRPC 全通过）
+- [x] `server-go/internal/gateway` 完善心跳超时检测、顶号踢人 (`KickOutNotify`)、JWT 令牌鉴权与断线重连拉取全量快照、断线自动退队列（防幽灵匹配）、`match_id` 幂等 ELO 结算与防透视拟人化兜底 Bot 对弈
+- [x] `server-go/internal/match` & `cmd/match` 实现标准 ELO 积分/段位计算 + 分模式动态扩圈匹配队列（0~5s `±50` / 5~10s `±150` / >10s `±300` + 超时拟人化 Bot 兜底）
+- [x] `server-go/internal/lobby` & `cmd/lobby` 实现 HS256 JWT 鉴权、`UserStore`、世界/房间即时聊天（`MemoryChatBroker` + `RedisChatBroker` Pub/Sub、限流与敏感词脱敏）与 ELO 排行榜（`MemoryLeaderboard` + `RedisLeaderboard` ZSET），并同步补齐 H5 完整匹配/聊天/排行榜/结算 UI
 
 ## Week 4：商城并发安全 + C++ 揭棋 AI
 - [ ] `server-go/cmd/shop` 实现皮肤商城、积分流水、Redis 分布式锁 + MySQL 乐观条件更新 + 唯一订单幂等、换肤缓存生效
