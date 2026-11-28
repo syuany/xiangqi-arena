@@ -21,6 +21,10 @@ const (
 	CmdHeartbeatResp uint32 = 104
 	// CmdKickOutNotify 顶号踢人通知。
 	CmdKickOutNotify uint32 = 105
+	// CmdUpdateProfileReq 更新玩家昵称或头像。
+	CmdUpdateProfileReq uint32 = 107
+	// CmdUpdateProfileResp 返回更新后的玩家昵称、头像与今日剩余改名次数。
+	CmdUpdateProfileResp uint32 = 108
 
 	// CmdMatchStartReq 请求加入 ELO 动态扩圈匹配队列。
 	CmdMatchStartReq uint32 = 201
@@ -61,6 +65,18 @@ const (
 	CmdRoomSnapshotReq uint32 = 309
 	// CmdUndoReq 请求在人机对局中悔棋。
 	CmdUndoReq uint32 = 310
+	// CmdHintReq 请求 AI 分析当前局面并给出推荐走法。
+	CmdHintReq uint32 = 311
+	// CmdHintResp 返回 AI 推荐走法与胜率估计。
+	CmdHintResp uint32 = 312
+	// CmdDrawOfferReq 玩家在人机对局中请求和棋。
+	CmdDrawOfferReq uint32 = 313
+	// CmdDrawOfferResp 返回 AI 对和棋请求的评估结果。
+	CmdDrawOfferResp uint32 = 314
+	// CmdAnalyzeReq 请求只读 AI 分析复盘局面最优解。
+	CmdAnalyzeReq uint32 = 315
+	// CmdAnalyzeResp 返回复盘局面 AI 推荐走法与胜率估计。
+	CmdAnalyzeResp uint32 = 316
 
 	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
 	CmdShopListReq uint32 = 401
@@ -157,18 +173,36 @@ type LoginReq struct {
 	Nickname string `json:"nickname,omitempty"`
 }
 
-// LoginResp 表示登录成功响应，返回身份、JWT 令牌、ELO 战绩、积分、皮肤装扮与活跃房间号。
+// LoginResp 表示登录成功响应，返回身份、JWT 令牌、ELO 战绩、分难度人机战绩、积分、皮肤装扮与活跃房间号。
 type LoginResp struct {
-	UID       int64           `json:"uid"`
-	Nickname  string          `json:"nickname"`
-	Token     string          `json:"token"`
-	ELO       int32           `json:"elo"`
-	RankTitle string          `json:"rank_title"`
-	Wins      int32           `json:"wins"`
-	Losses    int32           `json:"losses"`
-	Points    int64           `json:"points"`
-	Skins     rpc.SkinLoadout `json:"skins"`
-	RoomID    string          `json:"room_id,omitempty"`
+	UID              int64           `json:"uid"`
+	Nickname         string          `json:"nickname"`
+	AvatarID         string          `json:"avatar_id,omitempty"`
+	RemainingRenames int             `json:"remaining_renames"`
+	Token            string          `json:"token"`
+	ELO              int32           `json:"elo"`
+	RankTitle        string          `json:"rank_title"`
+	Wins             int32           `json:"wins"`
+	Losses           int32           `json:"losses"`
+	Draws            int32           `json:"draws"`
+	PvEStats         lobby.PvEStats  `json:"pve_stats"`
+	Points           int64           `json:"points"`
+	Skins            rpc.SkinLoadout `json:"skins"`
+	RoomID           string          `json:"room_id,omitempty"`
+}
+
+// UpdateProfileReq 表示修改昵称和/或预设头像请求。
+type UpdateProfileReq struct {
+	Nickname string `json:"nickname,omitempty"`
+	AvatarID string `json:"avatar_id,omitempty"`
+}
+
+// UpdateProfileResp 表示资料更新成功响应。
+type UpdateProfileResp struct {
+	UID              int64  `json:"uid"`
+	Nickname         string `json:"nickname"`
+	AvatarID         string `json:"avatar_id,omitempty"`
+	RemainingRenames int    `json:"remaining_renames"`
 }
 
 // HeartbeatResp 表示心跳响应载荷。
@@ -183,9 +217,10 @@ type KickOutNotify struct {
 
 // MatchStartReq 表示发起在线匹配或人机直接开局请求。
 type MatchStartReq struct {
-	Mode         rpc.GameMode     `json:"mode,omitempty"`
-	MatchType    int32            `json:"match_type,omitempty"`
-	AIDifficulty rpc.AIDifficulty `json:"ai_difficulty,omitempty"`
+	Mode          rpc.GameMode     `json:"mode,omitempty"`
+	MatchType     int32            `json:"match_type,omitempty"`
+	AIDifficulty  rpc.AIDifficulty `json:"ai_difficulty,omitempty"`
+	PreferredSide rpc.Side         `json:"preferred_side,omitempty"`
 }
 
 // MatchStartResp 表示进入匹配队列响应。
@@ -287,7 +322,49 @@ type UndoReq struct {
 	RoomID string `json:"room_id"`
 }
 
-// GameOverNotify 表示终局推送载荷，包含胜负原因、双方 ELO 增减量与幂等积分奖励。
+// HintReq 表示请求 AI 走法提示。
+type HintReq struct {
+	RoomID string `json:"room_id,omitempty"`
+}
+
+// HintResp 表示 AI 推荐走法响应。
+type HintResp struct {
+	RoomID          string       `json:"room_id"`
+	MoveCount       int32        `json:"move_count"`
+	From            rpc.Position `json:"from"`
+	To              rpc.Position `json:"to"`
+	WinrateEstimate float64      `json:"winrate_estimate"`
+}
+
+// DrawOfferReq 表示玩家在人机对局中发起和棋请求。
+type DrawOfferReq struct {
+	RoomID string `json:"room_id,omitempty"`
+}
+
+// DrawOfferResp 表示 AI 评估后的和棋响应。
+type DrawOfferResp struct {
+	RoomID   string `json:"room_id"`
+	Accepted bool   `json:"accepted"`
+	Message  string `json:"message,omitempty"`
+}
+
+// AnalyzeReq 表示复盘只读局面 AI 分析请求。
+type AnalyzeReq struct {
+	RequestID   string             `json:"request_id,omitempty"`
+	Mode        rpc.GameMode       `json:"mode,omitempty"`
+	CurrentTurn rpc.Side           `json:"current_turn"`
+	Pieces      []rpc.VisiblePiece `json:"pieces"`
+}
+
+// AnalyzeResp 表示复盘只读局面 AI 分析响应。
+type AnalyzeResp struct {
+	RequestID       string       `json:"request_id,omitempty"`
+	From            rpc.Position `json:"from"`
+	To              rpc.Position `json:"to"`
+	WinrateEstimate float64      `json:"winrate_estimate"`
+}
+
+// GameOverNotify 表示终局推送载荷，包含胜负原因、双方 ELO 增减量、人机分难度战绩与幂等积分奖励。
 type GameOverNotify struct {
 	RoomID            string             `json:"room_id"`
 	MatchID           string             `json:"match_id"`
@@ -303,6 +380,8 @@ type GameOverNotify struct {
 	BlackPointsReward int64              `json:"black_points_reward,omitempty"`
 	RedPoints         int64              `json:"red_points,omitempty"`
 	BlackPoints       int64              `json:"black_points,omitempty"`
+	RedPvEStats       *lobby.PvEStats    `json:"red_pve_stats,omitempty"`
+	BlackPvEStats     *lobby.PvEStats    `json:"black_pve_stats,omitempty"`
 }
 
 // ShopListReq 表示积分商城列表查询请求。

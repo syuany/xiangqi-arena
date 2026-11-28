@@ -111,6 +111,46 @@ func (s *Server) startBotForRoom(roomID string, botUID int64, botSide rpc.Side, 
 	s.notifyBotTurn(roomID)
 }
 
+// ensureBotForRoom 在单次锁临界区内原子保证房间存在运行中的 Bot 协程；
+// 若已存在则不会杀掉正在运行的 Bot，仅在 wakeIfRunning 为 true 时非阻塞唤醒。
+func (s *Server) ensureBotForRoom(roomID string, botUID int64, botSide rpc.Side, difficulty rpc.AIDifficulty, wakeIfRunning bool) {
+	if s.battle == nil || roomID == "" || botUID == 0 {
+		return
+	}
+	if difficulty < rpc.AIDifficultyEasy || difficulty > rpc.AIDifficultyMaster {
+		difficulty = rpc.AIDifficultyMedium
+	}
+
+	s.botMu.Lock()
+	if existing, ok := s.bots[roomID]; ok && existing != nil {
+		s.botMu.Unlock()
+		if wakeIfRunning {
+			select {
+			case existing.wakeCh <- struct{}{}:
+			default:
+			}
+		}
+		return
+	}
+	botCtx, cancel := context.WithCancel(s.ctx)
+	wakeCh := make(chan struct{}, 1)
+	runner := &botRunner{cancel: cancel, wakeCh: wakeCh}
+	s.bots[roomID] = runner
+	s.botMu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.cleanupBotEntry(roomID, runner)
+		s.runBotLoop(botCtx, runner, roomID, botUID, botSide, difficulty)
+	}()
+
+	select {
+	case runner.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Server) notifyBotTurn(roomID string) {
 	s.botMu.Lock()
 	runner, ok := s.bots[roomID]
@@ -132,7 +172,10 @@ func (s *Server) stopBotForRoom(roomID string) {
 	}
 	s.botMu.Unlock()
 	if ok && runner != nil {
+		runner.invalidateTurn()
 		runner.cancel()
+		runner.opMu.Lock()
+		runner.opMu.Unlock()
 	}
 }
 
@@ -265,6 +308,10 @@ func (s *Server) runBotLoop(ctx context.Context, runner *botRunner, roomID strin
 					// C++ 权威引擎拒绝（如送将/将帅对面）时自动尝试下一候选走法。
 					continue
 				}
+				if ctx.Err() != nil || runner.currentGen() != startGen {
+					stopLoop = true
+					return
+				}
 
 				moved = true
 				s.attachSnapshotSkins(ctx, outcome.Snapshot)
@@ -310,7 +357,7 @@ func (s *Server) runBotLoop(ctx context.Context, runner *botRunner, roomID strin
 			}
 		}()
 
-		if gameOverInfo != nil {
+		if gameOverInfo != nil && ctx.Err() == nil && runner.currentGen() == startGen {
 			s.emitGameOver(*gameOverInfo)
 		}
 		if stopLoop {

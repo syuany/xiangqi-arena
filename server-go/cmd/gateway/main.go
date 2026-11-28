@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -175,7 +177,7 @@ func main() {
 	})
 	if cfg.StaticDir != "" {
 		logger.Info("serving H5 static assets", zap.String("static_dir", cfg.StaticDir))
-		mux.Handle("/", http.FileServer(http.Dir(cfg.StaticDir)))
+		mux.Handle("/", newStaticFileHandler(cfg.StaticDir))
 	}
 
 	srv := &http.Server{
@@ -227,4 +229,48 @@ func main() {
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(shutdownCtx)
 	}
+}
+
+// newStaticFileHandler wraps http.FileServer with tiered Cache-Control headers:
+// HTML/version.json never cache, Vite hashed bundles and content-hash versioned
+// (?v=...) skin/sound/avatar assets cache immutably, while unversioned fixed-path
+// assets fall back to ETag/Last-Modified revalidation (no-cache).
+func newStaticFileHandler(staticDir string) http.Handler {
+	fs := http.FileServer(http.Dir(staticDir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		applyStaticCacheHeaders(w.Header(), r.URL)
+		fs.ServeHTTP(w, r)
+	})
+}
+
+func applyStaticCacheHeaders(h http.Header, u *url.URL) {
+	urlPath := "/"
+	hasVersionParam := false
+	if u != nil {
+		urlPath = u.Path
+		hasVersionParam = strings.TrimSpace(u.Query().Get("v")) != ""
+	}
+	cleaned := path.Clean("/" + strings.TrimPrefix(urlPath, "/"))
+	lower := strings.ToLower(cleaned)
+
+	if cleaned == "/" || strings.HasSuffix(urlPath, "/") || strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm") || lower == "/version.json" {
+		h.Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		h.Set("Pragma", "no-cache")
+		return
+	}
+
+	if strings.HasPrefix(lower, "/assets/") && !strings.HasPrefix(lower, "/assets/skins/") && !strings.HasPrefix(lower, "/assets/sounds/") {
+		switch path.Ext(lower) {
+		case ".js", ".mjs", ".css", ".woff2":
+			h.Set("Cache-Control", "public, max-age=31536000, immutable")
+			return
+		}
+	}
+
+	if hasVersionParam && (strings.HasPrefix(lower, "/assets/skins/") || strings.HasPrefix(lower, "/assets/sounds/") || lower == "/assets/ai-avatar.png") {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+		return
+	}
+
+	h.Set("Cache-Control", "no-cache")
 }

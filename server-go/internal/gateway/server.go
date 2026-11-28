@@ -34,7 +34,7 @@ var (
 const (
 	defaultReadTimeout  = 45 * time.Second
 	defaultWriteTimeout = 10 * time.Second
-	maxMessageBytes     = 64 * 1024
+	maxMessageBytes     = 128 * 1024
 	defaultJWTSecret    = "dev-change-me-in-prod"
 	defaultTopN         = 20
 	maxTopN             = 100
@@ -142,19 +142,21 @@ func (s *wsSession) writePump() {
 }
 
 type roomBinding struct {
-	matchID       string
-	mode          rpc.GameMode
-	redUID        int64
-	blackUID      int64
-	redELO        int32
-	blackELO      int32
-	blackIsBot    bool
-	isPvE         bool
-	aiDifficulty  rpc.AIDifficulty
-	unlimitedTime bool
-	lastFEN       string
-	lastMoveAtMs  int64
-	replayStarted bool
+	matchID          string
+	mode             rpc.GameMode
+	redUID           int64
+	blackUID         int64
+	redELO           int32
+	blackELO         int32
+	blackIsBot       bool
+	isPvE            bool
+	aiDifficulty     rpc.AIDifficulty
+	unlimitedTime    bool
+	lastFEN          string
+	lastMoveAtMs     int64
+	replayStarted    bool
+	lastDrawOfferAt  time.Time
+	drawOfferPending bool
 }
 
 // ServerOption 用于自定义 Gateway Server 的鉴权、匹配、聊天、排行榜与 Bot 参数。
@@ -336,6 +338,9 @@ type Server struct {
 	botMu sync.Mutex
 	bots  map[string]*botRunner
 
+	analyzeMu       sync.Mutex
+	analyzeInflight map[int64]bool
+
 	worldChatCancel func()
 
 	ctx    context.Context
@@ -367,6 +372,7 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		rooms:            make(map[string]*roomBinding),
 		roomChatCancels:  make(map[string]func()),
 		bots:             make(map[string]*botRunner),
+		analyzeInflight:  make(map[int64]bool),
 		ctx:              ctx,
 		cancel:           cancel,
 		upgrader: websocket.Upgrader{
@@ -416,6 +422,27 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 	if battle != nil && battle.Events() != nil {
 		s.wg.Add(1)
 		go s.consumeBattleEvents()
+	}
+
+	// 定期清理超过 7 天未活跃的匿名游客档。
+	if s.users != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			ticker := time.NewTicker(6 * time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-ticker.C:
+					s.users.CleanupInactiveGuestsExcluding(func(uid int64) bool {
+						_, online := s.hub.Get(uid)
+						return online
+					})
+				}
+			}
+		}()
 	}
 	return s
 }
@@ -507,6 +534,7 @@ func gameModeLabel(mode rpc.GameMode) string {
 func (s *Server) registerHandlers() {
 	s.router.Handle(CmdLoginReq, s.handleLogin)
 	s.router.Handle(CmdHeartbeatReq, s.handleHeartbeat)
+	s.router.Handle(CmdUpdateProfileReq, s.handleUpdateProfile)
 	s.router.Handle(CmdMatchStartReq, s.handleMatchStart)
 	s.router.Handle(CmdMatchCancelReq, s.handleMatchCancel)
 	s.router.Handle(CmdChatSendReq, s.handleChatSend)
@@ -517,6 +545,9 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdMoveReq, s.handleMove)
 	s.router.Handle(CmdResignReq, s.handleResign)
 	s.router.Handle(CmdUndoReq, s.handleUndo)
+	s.router.Handle(CmdHintReq, s.handleHint)
+	s.router.Handle(CmdDrawOfferReq, s.handleDrawOffer)
+	s.router.Handle(CmdAnalyzeReq, s.handleAnalyze)
 	s.router.Handle(CmdShopListReq, s.handleShopList)
 	s.router.Handle(CmdShopBuyReq, s.handleShopBuy)
 	s.router.Handle(CmdSkinEquipReq, s.handleSkinEquip)
@@ -658,16 +689,20 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	points := s.userPoints(ctx, user.UID)
 	loadout := s.userSkinLoadout(ctx, user.UID)
 	frame, err := MarshalEnvelope(CmdLoginResp, seq, ErrOK, "", LoginResp{
-		UID:       user.UID,
-		Nickname:  user.Nickname,
-		Token:     token,
-		ELO:       user.ELO,
-		RankTitle: match.RankTitle(user.ELO),
-		Wins:      user.Wins,
-		Losses:    user.Losses,
-		Points:    points,
-		Skins:     loadout,
-		RoomID:    activeRoom,
+		UID:              user.UID,
+		Nickname:         user.Nickname,
+		AvatarID:         user.AvatarID,
+		RemainingRenames: s.users.RemainingRenamesToday(user.UID),
+		Token:            token,
+		ELO:              user.ELO,
+		RankTitle:        match.RankTitle(user.ELO),
+		Wins:             user.Wins,
+		Losses:           user.Losses,
+		Draws:            user.Draws,
+		PvEStats:         user.PvEStats,
+		Points:           points,
+		Skins:            loadout,
+		RoomID:           activeRoom,
 	})
 	if err != nil {
 		return err
@@ -678,6 +713,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	if activeRoom != "" && s.battle != nil {
 		_ = s.battle.UpdatePresence(ctx, activeRoom, user.UID, true)
 		if snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID); snapErr == nil && snap != nil {
+			s.ensureRoomRuntime(snap)
 			s.attachSnapshotSkins(ctx, snap)
 			sanitized := sanitizeSnapshotForViewer(snap, user.UID)
 			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitized); mErr == nil {
@@ -699,6 +735,42 @@ func (s *Server) handleHeartbeat(_ context.Context, sess Session, seq uint64, _ 
 	return nil
 }
 
+func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdUpdateProfileResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	var req UpdateProfileReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, "invalid update profile payload")
+			return nil
+		}
+	}
+
+	user, remaining, err := s.users.UpdateProfile(sess.UID(), req.Nickname, req.AvatarID)
+	if err != nil {
+		s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, err.Error())
+		return nil
+	}
+	if ws, ok := sess.(*wsSession); ok {
+		ws.SetIdentity(user.UID, user.Nickname)
+	}
+	s.syncUserToLeaderboard(ctx, user)
+
+	frame, err := MarshalEnvelope(CmdUpdateProfileResp, seq, ErrOK, "", UpdateProfileResp{
+		UID:              user.UID,
+		Nickname:         user.Nickname,
+		AvatarID:         user.AvatarID,
+		RemainingRenames: remaining,
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+	return nil
+}
+
 func (s *Server) handleMatchStart(ctx context.Context, sess Session, seq uint64, payload []byte) error {
 	if sess.UID() == 0 {
 		s.sendError(sess, CmdMatchStartResp, seq, ErrUnauthorized, "please login first")
@@ -708,11 +780,6 @@ func (s *Server) handleMatchStart(ctx context.Context, sess Session, seq uint64,
 		s.sendError(sess, CmdMatchStartResp, seq, ErrInternal, "battle backend unavailable")
 		return nil
 	}
-	if roomID := s.roomOfUID(sess.UID()); roomID != "" {
-		s.sendError(sess, CmdMatchStartResp, seq, ErrAlreadyInRoom, "already in an active room")
-		return nil
-	}
-
 	var req MatchStartReq
 	if len(payload) > 0 {
 		if err := json.Unmarshal(payload, &req); err != nil {
@@ -725,11 +792,26 @@ func (s *Server) handleMatchStart(ctx context.Context, sess Session, seq uint64,
 		mode = rpc.GameModeJieqi
 	}
 
+	if roomID := s.roomOfUID(sess.UID()); roomID != "" {
+		if req.MatchType == MatchTypePvEAI {
+			if binding := s.getRoomBinding(roomID); binding != nil && binding.isPvE &&
+				(sess.UID() == binding.redUID || sess.UID() == binding.blackUID) {
+				s.abandonPvERoom(roomID)
+			} else {
+				s.sendError(sess, CmdMatchStartResp, seq, ErrAlreadyInRoom, "already in an active room")
+				return nil
+			}
+		} else {
+			s.sendError(sess, CmdMatchStartResp, seq, ErrAlreadyInRoom, "already in an active room")
+			return nil
+		}
+	}
+
 	user := s.users.EnsureUser(sess.UID(), sess.Nickname())
 
 	// PvE 人机模式：跳过排位队列，直接开局对接 C++ 多线程揭棋 AI 引擎。
 	if req.MatchType == MatchTypePvEAI {
-		return s.startPvERoom(ctx, sess, seq, user, mode, req.AIDifficulty)
+		return s.startPvERoom(ctx, sess, seq, user, mode, req.AIDifficulty, req.PreferredSide)
 	}
 
 	err := s.matchPool.Enqueue(&match.Ticket{
@@ -758,7 +840,116 @@ func (s *Server) handleMatchStart(ctx context.Context, sess Session, seq uint64,
 	return nil
 }
 
-func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, user lobby.User, mode rpc.GameMode, diff rpc.AIDifficulty) error {
+// ensureRoomRuntime 在 gateway 重启或内存房间绑定丢失后，依据 battle 权威快照自动恢复
+// roomBinding（含 isPvE、aiDifficulty）并重新拉起缺失的 Bot 协程。
+func (s *Server) ensureRoomRuntime(snap *rpc.RoomSnapshot) {
+	if snap == nil || snap.RoomID == "" || snap.State != rpc.RoomStatePlaying {
+		return
+	}
+	roomID := snap.RoomID
+	redUID := snap.RedPlayer.UID
+	blackUID := snap.BlackPlayer.UID
+	redIsBot := redUID < 0
+	blackIsBot := blackUID < 0
+	isPvE := redIsBot || blackIsBot || strings.HasPrefix(roomID, "PVE-")
+
+	var (
+		botUID  int64
+		botSide rpc.Side
+		botNick string
+	)
+	if redIsBot {
+		botUID = redUID
+		botSide = rpc.SideRed
+		botNick = snap.RedPlayer.Nickname
+	} else if blackIsBot {
+		botUID = blackUID
+		botSide = rpc.SideBlack
+		botNick = snap.BlackPlayer.Nickname
+	}
+
+	inferredDiff := inferAIDifficultyFromNickname(botNick)
+
+	binding := s.getRoomBinding(roomID)
+	if binding == nil {
+		// 防止迟到的旧房间请求在玩家已切入新房间后复活已放弃的旧人机局或覆盖 uidRoom。
+		if redUID > 0 {
+			if curRoom := s.roomOfUID(redUID); curRoom != "" && curRoom != roomID {
+				return
+			}
+		}
+		if blackUID > 0 {
+			if curRoom := s.roomOfUID(blackUID); curRoom != "" && curRoom != roomID {
+				return
+			}
+		}
+		var redELO, blackELO int32
+		if redUID > 0 {
+			if u, ok := s.users.GetByUID(redUID); ok {
+				redELO = u.ELO
+			}
+		} else if redIsBot {
+			_, redELO = aiOpponentProfile(inferredDiff)
+		}
+		if blackUID > 0 {
+			if u, ok := s.users.GetByUID(blackUID); ok {
+				blackELO = u.ELO
+			}
+		} else if blackIsBot {
+			_, blackELO = aiOpponentProfile(inferredDiff)
+		}
+		mode := snap.Mode
+		if mode == 0 {
+			mode = rpc.GameModeJieqi
+		}
+		unlimited := snap.RedPlayer.StepLeftMs == 0 && snap.RedPlayer.TotalLeftMs == 0 &&
+			snap.BlackPlayer.StepLeftMs == 0 && snap.BlackPlayer.TotalLeftMs == 0
+		binding = &roomBinding{
+			matchID:       snap.MatchID,
+			mode:          mode,
+			redUID:        redUID,
+			blackUID:      blackUID,
+			redELO:        redELO,
+			blackELO:      blackELO,
+			blackIsBot:    blackIsBot,
+			isPvE:         isPvE,
+			aiDifficulty:  inferredDiff,
+			unlimitedTime: unlimited,
+		}
+		s.bindRoom(roomID, binding)
+	}
+
+	if isPvE && botUID != 0 {
+		diff := binding.aiDifficulty
+		if diff < rpc.AIDifficultyEasy || diff > rpc.AIDifficultyMaster {
+			diff = inferredDiff
+		}
+		s.ensureBotForRoom(roomID, botUID, botSide, diff, snap.CurrentTurn == botSide)
+	}
+}
+
+func inferAIDifficultyFromNickname(nick string) rpc.AIDifficulty {
+	trimmed := strings.TrimSpace(nick)
+	switch {
+	case strings.Contains(trimmed, "入门"):
+		return rpc.AIDifficultyEasy
+	case strings.Contains(trimmed, "大师"):
+		return rpc.AIDifficultyMaster
+	default:
+		return rpc.AIDifficultyMedium
+	}
+}
+
+// abandonPvERoom 直接中止当前人机对局并释放房间与 Bot 协程，不触发认输、不计胜负、不扣棋力也不下发结算。
+func (s *Server) abandonPvERoom(roomID string) {
+	if roomID == "" {
+		return
+	}
+	s.stopBotForRoom(roomID)
+	s.unbindRoom(roomID)
+}
+
+func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, user lobby.User, mode rpc.GameMode, diff rpc.AIDifficulty, preferredSide rpc.Side) error {
 	if diff < rpc.AIDifficultyEasy || diff > rpc.AIDifficultyMaster {
 		diff = rpc.AIDifficultyMedium
 	}
@@ -776,14 +967,27 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 	botUID := -(900000 + s.nextRoomSeq.Add(1))
 	botNick, botELO := aiOpponentProfile(diff)
 
+	humanSide := rpc.SideRed
+	botSide := rpc.SideBlack
+	redUID, redNick, redELO := user.UID, user.Nickname, user.ELO
+	blackUID, blackNick, blackELO := botUID, botNick, botELO
+	blackIsBot := true
+	if preferredSide == rpc.SideBlack {
+		humanSide = rpc.SideBlack
+		botSide = rpc.SideRed
+		redUID, redNick, redELO = botUID, botNick, botELO
+		blackUID, blackNick, blackELO = user.UID, user.Nickname, user.ELO
+		blackIsBot = false
+	}
+
 	snap, err := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
 		RoomID:         roomID,
 		MatchID:        matchID,
 		Mode:           mode,
-		RedUID:         user.UID,
-		RedNickname:    user.Nickname,
-		BlackUID:       botUID,
-		BlackNickname:  botNick,
+		RedUID:         redUID,
+		RedNickname:    redNick,
+		BlackUID:       blackUID,
+		BlackNickname:  blackNick,
 		StepTimeoutMs:  0,
 		TotalTimeoutMs: 0,
 		UnlimitedTime:  true,
@@ -797,11 +1001,11 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 	s.bindRoom(roomID, &roomBinding{
 		matchID:       matchID,
 		mode:          mode,
-		redUID:        user.UID,
-		blackUID:      botUID,
-		redELO:        user.ELO,
-		blackELO:      botELO,
-		blackIsBot:    true,
+		redUID:        redUID,
+		blackUID:      blackUID,
+		redELO:        redELO,
+		blackELO:      blackELO,
+		blackIsBot:    blackIsBot,
 		isPvE:         true,
 		aiDifficulty:  diff,
 		unlimitedTime: true,
@@ -820,7 +1024,7 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 		RoomID:   roomID,
 		MatchID:  matchID,
 		Mode:     mode,
-		YourSide: rpc.SideRed,
+		YourSide: humanSide,
 		Opponent: MatchOpponent{
 			UID:       botUID,
 			Nickname:  botNick,
@@ -834,7 +1038,7 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 	}
 
 	s.broadcastRoomSnapshotForRoom(ctx, roomID, user.UID, 0, snap)
-	s.startBotForRoom(roomID, botUID, rpc.SideBlack, diff)
+	s.startBotForRoom(roomID, botUID, botSide, diff)
 	return nil
 }
 
@@ -846,6 +1050,29 @@ func aiOpponentProfile(diff rpc.AIDifficulty) (nickname string, elo int32) {
 		return "大师", 1800
 	default:
 		return "进阶", 1400
+	}
+}
+
+func pveRewardRule(diff rpc.AIDifficulty) shop.MatchRewardRule {
+	switch diff {
+	case rpc.AIDifficultyEasy:
+		return shop.MatchRewardRule{
+			WinPoints:  shop.RewardEasyWinPoints,
+			DrawPoints: shop.RewardEasyDrawPoints,
+			LossPoints: shop.RewardEasyLossPoints,
+		}
+	case rpc.AIDifficultyMaster:
+		return shop.MatchRewardRule{
+			WinPoints:  shop.RewardMasterWinPoints,
+			DrawPoints: shop.RewardMasterDrawPoints,
+			LossPoints: shop.RewardMasterLossPoints,
+		}
+	default:
+		return shop.MatchRewardRule{
+			WinPoints:  shop.RewardMediumWinPoints,
+			DrawPoints: shop.RewardMediumDrawPoints,
+			LossPoints: shop.RewardMediumLossPoints,
+		}
 	}
 }
 
@@ -1174,6 +1401,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 		if existing, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && existing != nil &&
 			(existing.RedPlayer.UID == sess.UID() || existing.BlackPlayer.UID == sess.UID()) {
 			_ = s.battle.UpdatePresence(ctx, roomID, sess.UID(), true)
+			s.ensureRoomRuntime(existing)
 			s.updateRoomPlayers(roomID, existing.MatchID, existing.RedPlayer.UID, existing.BlackPlayer.UID)
 			s.attachSnapshotSkins(ctx, existing)
 			frame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(existing, sess.UID()))
@@ -1225,6 +1453,7 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, err.Error())
 		return nil
 	}
+	s.ensureRoomRuntime(snap)
 	s.attachSnapshotSkins(ctx, snap)
 	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(snap, sess.UID()))
 	if err != nil {
@@ -1265,6 +1494,7 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 	}
 
 	if outcome.Snapshot != nil {
+		s.ensureRoomRuntime(outcome.Snapshot)
 		s.updateRoomPlayers(roomID, outcome.Snapshot.MatchID, outcome.Snapshot.RedPlayer.UID, outcome.Snapshot.BlackPlayer.UID)
 		s.attachSnapshotSkins(ctx, outcome.Snapshot)
 	}
@@ -1362,6 +1592,12 @@ func (s *Server) handleUndo(ctx context.Context, sess Session, seq uint64, paylo
 
 	binding := s.getRoomBinding(roomID)
 	if binding == nil {
+		if snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && snap != nil {
+			s.ensureRoomRuntime(snap)
+			binding = s.getRoomBinding(roomID)
+		}
+	}
+	if binding == nil {
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
 		return nil
 	}
@@ -1414,6 +1650,416 @@ func (s *Server) handleUndo(ctx context.Context, sess Session, seq uint64, paylo
 	s.undoReplayMoves(roomID, undone, afterSnap)
 	s.attachSnapshotSkins(ctx, afterSnap)
 	s.broadcastRoomSnapshotForRoom(ctx, roomID, sess.UID(), seq, afterSnap)
+	if afterSnap != nil && afterSnap.State == rpc.RoomStatePlaying && afterSnap.CurrentTurn != humanSide {
+		s.notifyBotTurn(roomID)
+	}
+	return nil
+}
+
+func (s *Server) handleHint(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdHintResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	if s.battle == nil {
+		s.sendError(sess, CmdHintResp, seq, ErrInternal, "battle backend unavailable")
+		return nil
+	}
+
+	var req HintReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdHintResp, seq, ErrInvalidParam, "invalid hint payload")
+			return nil
+		}
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	if roomID == "" {
+		roomID = s.roomOfUID(sess.UID())
+	}
+	if roomID == "" {
+		s.sendError(sess, CmdHintResp, seq, ErrRoomNotFound, "room_id is required")
+		return nil
+	}
+
+	snap, err := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+	if err != nil || snap == nil {
+		s.sendError(sess, CmdHintResp, seq, ErrRoomNotFound, "room not found")
+		return nil
+	}
+	// Defense-in-depth: strictly pass viewer-sanitized Fog-of-War snapshot to AI.
+	sanitized := sanitizeSnapshotForViewer(snap, sess.UID())
+	if sanitized.State != rpc.RoomStatePlaying {
+		s.sendError(sess, CmdHintResp, seq, ErrGameAlreadyOver, "game is not in playing state")
+		return nil
+	}
+
+	playerSide := s.sideOfPlayer(roomID, sess.UID(), sanitized)
+	if playerSide == rpc.SideNone {
+		s.sendError(sess, CmdHintResp, seq, ErrUnauthorized, "player not in room")
+		return nil
+	}
+	if sanitized.CurrentTurn != playerSide {
+		s.sendError(sess, CmdHintResp, seq, ErrNotYourTurn, "not your turn")
+		return nil
+	}
+
+	uid := sess.UID()
+	moveCount := sanitized.MoveCount
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+
+		var (
+			bestMove rpc.Move
+			winrate  = 0.5
+			found    bool
+		)
+		if s.ai != nil {
+			budgetMs := int32(1000)
+			if s.aiTimeBudgetMs > 0 && s.aiTimeBudgetMs < budgetMs {
+				budgetMs = s.aiTimeBudgetMs
+			}
+			aiTimeout := time.Duration(budgetMs)*time.Millisecond + 3*time.Second
+			aiCtx, aiCancel := context.WithTimeout(s.ctx, aiTimeout)
+			aiRes, aiErr := s.ai.ComputeAIMove(aiCtx, rpc.AIMoveRequest{
+				RoomID:        roomID,
+				Snapshot:      sanitized,
+				AISide:        playerSide,
+				Difficulty:    rpc.AIDifficultyMedium,
+				TimeBudgetMs:  budgetMs,
+				WorkerThreads: 2,
+			})
+			aiCancel()
+			if aiErr == nil && aiRes != nil {
+				bestMove = aiRes.BestMove
+				if aiRes.WinrateEstimate >= 0 && aiRes.WinrateEstimate <= 1 {
+					winrate = float64(aiRes.WinrateEstimate)
+				}
+				found = true
+			}
+		}
+
+		if s.ctx.Err() != nil || s.roomOfUID(uid) != roomID {
+			return
+		}
+
+		if !found {
+			candidates := generateBotCandidateMoves(sanitized, playerSide)
+			if len(candidates) == 0 {
+				s.sendError(sess, CmdHintResp, seq, ErrIllegalMove, "no legal hint move available")
+				return
+			}
+			bestMove = candidates[0]
+		}
+
+		if s.ctx.Err() != nil || s.roomOfUID(uid) != roomID {
+			return
+		}
+
+		frame, mErr := MarshalEnvelope(CmdHintResp, seq, ErrOK, "", HintResp{
+			RoomID:          roomID,
+			MoveCount:       moveCount,
+			From:            bestMove.From,
+			To:              bestMove.To,
+			WinrateEstimate: winrate,
+		})
+		if mErr != nil {
+			return
+		}
+		_ = sess.Send(frame)
+	}()
+	return nil
+}
+
+const (
+	drawOfferCooldown        = 5 * time.Second
+	aiAcceptDrawMaxWinrate   = 0.52
+	drawEvalDefaultBudgetMs  = int32(800)
+)
+
+func (s *Server) handleDrawOffer(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	if s.battle == nil {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrInternal, "battle backend unavailable")
+		return nil
+	}
+
+	var req DrawOfferReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdDrawOfferResp, seq, ErrInvalidParam, "invalid draw offer payload")
+			return nil
+		}
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	if roomID == "" {
+		roomID = s.roomOfUID(sess.UID())
+	}
+	if roomID == "" {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrRoomNotFound, "room_id is required")
+		return nil
+	}
+
+	uid := sess.UID()
+	if s.getRoomBinding(roomID) == nil {
+		if snap, snapErr := s.battle.GetSnapshot(ctx, roomID, uid); snapErr == nil && snap != nil {
+			s.ensureRoomRuntime(snap)
+		}
+	}
+	var (
+		binding     roomBinding
+		cooldownHit bool
+	)
+	s.roomMu.Lock()
+	b, ok := s.rooms[roomID]
+	if !ok || b == nil {
+		s.roomMu.Unlock()
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrRoomNotFound, "room not found")
+		return nil
+	}
+	if uid != b.redUID && uid != b.blackUID {
+		s.roomMu.Unlock()
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrUnauthorized, "player not in room")
+		return nil
+	}
+	if !b.isPvE {
+		s.roomMu.Unlock()
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrInvalidParam, "仅人机模式支持向 AI 求和")
+		return nil
+	}
+	if b.drawOfferPending || (!b.lastDrawOfferAt.IsZero() && time.Since(b.lastDrawOfferAt) < drawOfferCooldown) {
+		cooldownHit = true
+	} else {
+		b.drawOfferPending = true
+		b.lastDrawOfferAt = time.Now()
+		binding = *b
+	}
+	s.roomMu.Unlock()
+
+	if cooldownHit {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrInvalidParam, "求和过于频繁，请稍后再试")
+		return nil
+	}
+
+	clearPending := func() {
+		s.roomMu.Lock()
+		if cur, exists := s.rooms[roomID]; exists && cur != nil {
+			cur.drawOfferPending = false
+		}
+		s.roomMu.Unlock()
+	}
+
+	aiUID := binding.blackUID
+	aiSide := rpc.SideBlack
+	if binding.redUID < 0 {
+		aiUID = binding.redUID
+		aiSide = rpc.SideRed
+	}
+
+	snap, err := s.battle.GetSnapshot(ctx, roomID, aiUID)
+	if err != nil || snap == nil {
+		clearPending()
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrRoomNotFound, "room not found")
+		return nil
+	}
+	// Strictly pass AI-perspective Fog-of-War sanitized snapshot.
+	sanitized := sanitizeSnapshotForViewer(snap, aiUID)
+	if sanitized.State != rpc.RoomStatePlaying {
+		clearPending()
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrGameAlreadyOver, "game is not in playing state")
+		return nil
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer clearPending()
+
+		aiWinrate := 0.5
+		if s.ai != nil {
+			budgetMs := drawEvalDefaultBudgetMs
+			if s.aiTimeBudgetMs > 0 && s.aiTimeBudgetMs < budgetMs {
+				budgetMs = s.aiTimeBudgetMs
+			}
+			aiTimeout := time.Duration(budgetMs)*time.Millisecond + 3*time.Second
+			aiCtx, aiCancel := context.WithTimeout(s.ctx, aiTimeout)
+			aiRes, aiErr := s.ai.ComputeAIMove(aiCtx, rpc.AIMoveRequest{
+				RoomID:        roomID,
+				Snapshot:      sanitized,
+				AISide:        aiSide,
+				Difficulty:    binding.aiDifficulty,
+				TimeBudgetMs:  budgetMs,
+				WorkerThreads: 2,
+			})
+			aiCancel()
+			if aiErr == nil && aiRes != nil && aiRes.WinrateEstimate >= 0 && aiRes.WinrateEstimate <= 1 {
+				aiWinrate = float64(aiRes.WinrateEstimate)
+			}
+		}
+
+		if s.ctx.Err() != nil || s.roomOfUID(uid) != roomID || s.getRoomBinding(roomID) == nil {
+			return
+		}
+
+		if aiWinrate <= aiAcceptDrawMaxWinrate {
+			s.stopBotForRoom(roomID)
+			cur := s.getRoomBinding(roomID)
+			if s.ctx.Err() != nil || s.roomOfUID(uid) != roomID || cur == nil || cur.matchID != binding.matchID {
+				return
+			}
+			if frame, mErr := MarshalEnvelope(CmdDrawOfferResp, seq, ErrOK, "", DrawOfferResp{
+				RoomID:   roomID,
+				Accepted: true,
+				Message:  "AI 同意和棋",
+			}); mErr == nil {
+				_ = sess.Send(frame)
+			}
+			s.emitGameOver(rpc.GameOverInfo{
+				RoomID:   roomID,
+				MatchID:  binding.matchID,
+				RedUID:   binding.redUID,
+				BlackUID: binding.blackUID,
+				Winner:   rpc.SideNone,
+				Reason:   rpc.GameOverDrawAgreed,
+			})
+			return
+		}
+
+		if frame, mErr := MarshalEnvelope(CmdDrawOfferResp, seq, ErrOK, "", DrawOfferResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "AI 评估当前占优，婉拒了你的和棋请求",
+		}); mErr == nil {
+			_ = sess.Send(frame)
+		}
+	}()
+	return nil
+}
+
+const analyzeDefaultBudgetMs = int32(800)
+
+func (s *Server) handleAnalyze(_ context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdAnalyzeResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	var req AnalyzeReq
+	if err := json.Unmarshal(payload, &req); err != nil {
+		s.sendError(sess, CmdAnalyzeResp, seq, ErrInvalidParam, "invalid analyze payload")
+		return nil
+	}
+	if req.CurrentTurn != rpc.SideRed && req.CurrentTurn != rpc.SideBlack {
+		s.sendError(sess, CmdAnalyzeResp, seq, ErrInvalidParam, "invalid current_turn")
+		return nil
+	}
+	if len(req.Pieces) == 0 || len(req.Pieces) > 32 {
+		s.sendError(sess, CmdAnalyzeResp, seq, ErrInvalidParam, "invalid pieces count")
+		return nil
+	}
+
+	mode := req.Mode
+	if mode == 0 {
+		mode = rpc.GameModeJieqi
+	}
+	// Strictly validate coordinates/side and sanitize pieces so unrevealed pieces are always PieceHidden.
+	sanitizedPieces := make([]rpc.VisiblePiece, len(req.Pieces))
+	for i, p := range req.Pieces {
+		if p.Row < 0 || p.Row > 9 || p.Col < 0 || p.Col > 8 || (p.Side != rpc.SideRed && p.Side != rpc.SideBlack) {
+			s.sendError(sess, CmdAnalyzeResp, seq, ErrInvalidParam, "invalid piece coordinate or side")
+			return nil
+		}
+		if p.IsHidden {
+			p.Type = rpc.PieceHidden
+		}
+		sanitizedPieces[i] = p
+	}
+
+	uid := sess.UID()
+	s.analyzeMu.Lock()
+	if s.analyzeInflight[uid] {
+		s.analyzeMu.Unlock()
+		s.sendError(sess, CmdAnalyzeResp, seq, ErrInvalidParam, "已有分析任务进行中，请稍候")
+		return nil
+	}
+	s.analyzeInflight[uid] = true
+	s.analyzeMu.Unlock()
+
+	sanitizedSnap := &rpc.RoomSnapshot{
+		RoomID:      "REPLAY-ANALYZE",
+		State:       rpc.RoomStatePlaying,
+		Mode:        mode,
+		CurrentTurn: req.CurrentTurn,
+		Pieces:      sanitizedPieces,
+	}
+
+	reqID := req.RequestID
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.analyzeMu.Lock()
+			delete(s.analyzeInflight, uid)
+			s.analyzeMu.Unlock()
+		}()
+
+		var (
+			bestMove rpc.Move
+			winrate  = 0.5
+			found    bool
+		)
+		if s.ai != nil {
+			budgetMs := analyzeDefaultBudgetMs
+			if s.aiTimeBudgetMs > 0 && s.aiTimeBudgetMs < budgetMs {
+				budgetMs = s.aiTimeBudgetMs
+			}
+			aiTimeout := time.Duration(budgetMs)*time.Millisecond + 3*time.Second
+			aiCtx, aiCancel := context.WithTimeout(s.ctx, aiTimeout)
+			aiRes, aiErr := s.ai.ComputeAIMove(aiCtx, rpc.AIMoveRequest{
+				RoomID:        "REPLAY-ANALYZE",
+				Snapshot:      sanitizedSnap,
+				AISide:        req.CurrentTurn,
+				Difficulty:    rpc.AIDifficultyMedium,
+				TimeBudgetMs:  budgetMs,
+				WorkerThreads: 2,
+			})
+			aiCancel()
+			if aiErr == nil && aiRes != nil {
+				bestMove = aiRes.BestMove
+				if aiRes.WinrateEstimate >= 0 && aiRes.WinrateEstimate <= 1 {
+					winrate = float64(aiRes.WinrateEstimate)
+				}
+				found = true
+			}
+		}
+
+		if s.ctx.Err() != nil {
+			return
+		}
+
+		if !found {
+			candidates := generateBotCandidateMoves(sanitizedSnap, req.CurrentTurn)
+			if len(candidates) == 0 {
+				s.sendError(sess, CmdAnalyzeResp, seq, ErrIllegalMove, "no legal move to analyze")
+				return
+			}
+			bestMove = candidates[0]
+		}
+
+		frame, mErr := MarshalEnvelope(CmdAnalyzeResp, seq, ErrOK, "", AnalyzeResp{
+			RequestID:       reqID,
+			From:            bestMove.From,
+			To:              bestMove.To,
+			WinrateEstimate: winrate,
+		})
+		if mErr != nil {
+			return
+		}
+		_ = sess.Send(frame)
+	}()
 	return nil
 }
 
@@ -1469,10 +2115,12 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 	}
 
 	var (
-		redDelta   int32
-		blackDelta int32
-		redELO     int32
-		blackELO   int32
+		redDelta      int32
+		blackDelta    int32
+		redELO        int32
+		blackELO      int32
+		redPvEStats   *lobby.PvEStats
+		blackPvEStats *lobby.PvEStats
 	)
 	if info.MatchID != "" && info.RedUID != 0 && info.BlackUID != 0 && info.RedUID != info.BlackUID {
 		settlement, applied, err := s.users.SettleMatch(
@@ -1495,6 +2143,34 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 			redELO = settlement.RedELO
 			blackELO = settlement.BlackELO
 
+			if meta != nil && meta.isPvE {
+				diff := int32(meta.aiDifficulty)
+				if info.RedUID > 0 {
+					outcome := int32(0)
+					if info.Winner == rpc.SideRed {
+						outcome = 1
+					} else if info.Winner == rpc.SideBlack {
+						outcome = -1
+					}
+					if stats, ok := s.users.RecordPvEResult(info.RedUID, diff, outcome); ok {
+						cp := stats
+						redPvEStats = &cp
+					}
+				}
+				if info.BlackUID > 0 {
+					outcome := int32(0)
+					if info.Winner == rpc.SideBlack {
+						outcome = 1
+					} else if info.Winner == rpc.SideRed {
+						outcome = -1
+					}
+					if stats, ok := s.users.RecordPvEResult(info.BlackUID, diff, outcome); ok {
+						cp := stats
+						blackPvEStats = &cp
+					}
+				}
+			}
+
 			syncCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			if u, ok := s.users.GetByUID(info.RedUID); ok {
 				s.syncUserToLeaderboard(syncCtx, u)
@@ -1512,9 +2188,11 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		redPoints         int64
 		blackPoints       int64
 	)
-	if s.shop != nil && info.MatchID != "" {
+	// 仅人机对局按难度分级发放积分（PVP 暂不发放人机积分）。
+	if s.shop != nil && info.MatchID != "" && meta != nil && meta.isPvE {
 		rewardCtx, rewardCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if reward, rErr := s.shop.RewardMatch(rewardCtx, info.MatchID, info.RedUID, info.BlackUID, int32(info.Winner)); rErr == nil {
+		rule := pveRewardRule(meta.aiDifficulty)
+		if reward, rErr := s.shop.RewardMatchWithRule(rewardCtx, info.MatchID, info.RedUID, info.BlackUID, int32(info.Winner), rule); rErr == nil {
 			redPointsReward = reward.RedReward
 			blackPointsReward = reward.BlackReward
 			redPoints = reward.RedTotalPoints
@@ -1538,6 +2216,8 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		BlackPointsReward: blackPointsReward,
 		RedPoints:         redPoints,
 		BlackPoints:       blackPoints,
+		RedPvEStats:       redPvEStats,
+		BlackPvEStats:     blackPvEStats,
 	}
 
 	frame, err := MarshalEnvelope(CmdGameOverNotify, 0, ErrOK, "", notify)

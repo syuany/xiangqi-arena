@@ -977,6 +977,7 @@ type mockAIBackend struct {
 	mu          sync.Mutex
 	calls       []rpc.AIDifficulty
 	forcedMoves []rpc.Move
+	winrate     float32
 }
 
 func (m *mockAIBackend) Target() string { return "mock://ai" }
@@ -994,9 +995,13 @@ func (m *mockAIBackend) ComputeAIMove(_ context.Context, req rpc.AIMoveRequest) 
 		mv = m.forcedMoves[0]
 		m.forcedMoves = m.forcedMoves[1:]
 	}
+	wr := m.winrate
+	if wr <= 0 {
+		wr = 0.52
+	}
 	return &rpc.AIMoveResult{
 		BestMove:        mv,
-		WinrateEstimate: 0.52,
+		WinrateEstimate: wr,
 		SearchDepth:     4,
 		NodesSearched:   1234,
 		ElapsedMs:       12,
@@ -1004,7 +1009,7 @@ func (m *mockAIBackend) ComputeAIMove(_ context.Context, req rpc.AIMoveRequest) 
 }
 
 func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
-	_, backend, wsURL, cleanup := dialTestGateway(t)
+	srv, backend, wsURL, cleanup := dialTestGateway(t)
 	defer cleanup()
 
 	dial := func(nick string) (*websocket.Conn, LoginResp) {
@@ -1032,6 +1037,10 @@ func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
 	if redLogin.Skins.BoardSkinID != shop.DefaultBoardSkinID || redLogin.Skins.PieceSkinID != shop.DefaultPieceSkinID {
 		t.Fatalf("red starter skins = %+v, want board=%d piece=%d", redLogin.Skins, shop.DefaultBoardSkinID, shop.DefaultPieceSkinID)
 	}
+	// 为红方补充 15,000 积分用于测试 12,000 积分皮肤兑换与余额不足场景。
+	if _, err := srv.shop.EnsureMinPoints(context.Background(), redLogin.UID, 15000); err != nil {
+		t.Fatalf("EnsureMinPoints(red) error = %v", err)
+	}
 
 	// 1. 拉取商城列表
 	listEnv := wsSendAndRead(t, redConn, CmdShopListReq, 2, ShopListReq{})
@@ -1040,39 +1049,39 @@ func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
 	}
 	var listResp ShopListResp
 	_ = json.Unmarshal(listEnv.Payload, &listResp)
-	if listResp.CurrentPoints != 1000 || len(listResp.Items) != 17 {
-		t.Fatalf("shop list = (points=%d, items=%d), want (1000, 17)", listResp.CurrentPoints, len(listResp.Items))
+	if listResp.CurrentPoints != 15000 || len(listResp.Items) != 14 {
+		t.Fatalf("shop list = (points=%d, items=%d), want (15000, 14)", listResp.CurrentPoints, len(listResp.Items))
 	}
 
-	// 2. 幂等兑换皮肤 2（500 积分），重复提交同一 client_order_no 不二次扣款
-	buy1 := wsSendAndRead(t, redConn, CmdShopBuyReq, 3, ShopBuyReq{SkinID: 2, ClientOrderNo: "ws-idem-001"})
+	// 2. 幂等兑换皮肤 4（12,000 积分），重复提交同一 client_order_no 不二次扣款
+	buy1 := wsSendAndRead(t, redConn, CmdShopBuyReq, 3, ShopBuyReq{SkinID: 4, ClientOrderNo: "ws-idem-001"})
 	if buy1.Cmd != CmdShopBuyResp || buy1.Code != ErrOK {
-		t.Fatalf("buy skin 2 failed: %+v", buy1)
+		t.Fatalf("buy skin 4 failed: %+v", buy1)
 	}
 	var buyResp1 ShopBuyResp
 	_ = json.Unmarshal(buy1.Payload, &buyResp1)
-	if buyResp1.RemainingPoints != 500 || buyResp1.IdempotentHit {
-		t.Fatalf("first buy resp = %+v, want remaining=500 idempotent=false", buyResp1)
+	if buyResp1.RemainingPoints != 3000 || buyResp1.IdempotentHit {
+		t.Fatalf("first buy resp = %+v, want remaining=3000 idempotent=false", buyResp1)
 	}
 
-	buyRetry := wsSendAndRead(t, redConn, CmdShopBuyReq, 4, ShopBuyReq{SkinID: 2, ClientOrderNo: "ws-idem-001"})
+	buyRetry := wsSendAndRead(t, redConn, CmdShopBuyReq, 4, ShopBuyReq{SkinID: 4, ClientOrderNo: "ws-idem-001"})
 	if buyRetry.Code != ErrOK {
 		t.Fatalf("idempotent retry failed: %+v", buyRetry)
 	}
 	var buyResp2 ShopBuyResp
 	_ = json.Unmarshal(buyRetry.Payload, &buyResp2)
-	if buyResp2.RemainingPoints != 500 || !buyResp2.IdempotentHit {
-		t.Fatalf("retry buy resp = %+v, want remaining=500 idempotent=true", buyResp2)
+	if buyResp2.RemainingPoints != 3000 || !buyResp2.IdempotentHit {
+		t.Fatalf("retry buy resp = %+v, want remaining=3000 idempotent=true", buyResp2)
 	}
 
-	// 3. 余额 500 不足兑换 800 积分的皮肤 102，必须返回 ErrInsufficientPoints
-	buyInsuff := wsSendAndRead(t, redConn, CmdShopBuyReq, 5, ShopBuyReq{SkinID: 102, ClientOrderNo: "ws-ord-102"})
+	// 3. 余额 3000 不足兑换 12,000 积分的皮肤 105，必须返回 ErrInsufficientPoints
+	buyInsuff := wsSendAndRead(t, redConn, CmdShopBuyReq, 5, ShopBuyReq{SkinID: 105, ClientOrderNo: "ws-ord-105"})
 	if buyInsuff.Code != ErrInsufficientPoints {
 		t.Fatalf("insufficient points code = %d, want %d", buyInsuff.Code, ErrInsufficientPoints)
 	}
 
-	// 4. 装备未拥有的皮肤 102 必须被拒绝
-	equipUnowned := wsSendAndRead(t, redConn, CmdSkinEquipReq, 6, SkinEquipReq{SkinID: 102})
+	// 4. 装备未拥有的皮肤 105 必须被拒绝
+	equipUnowned := wsSendAndRead(t, redConn, CmdSkinEquipReq, 6, SkinEquipReq{SkinID: 105})
 	if equipUnowned.Code != ErrInvalidParam {
 		t.Fatalf("equip unowned code = %d, want %d", equipUnowned.Code, ErrInvalidParam)
 	}
@@ -1085,14 +1094,14 @@ func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
 	_ = wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "SHOP-ROOM"})
 	_ = wsReadEnv(t, redConn) // join snapshot on red
 
-	equipRespEnv := wsSendAndRead(t, redConn, CmdSkinEquipReq, 8, SkinEquipReq{SkinID: 2})
+	equipRespEnv := wsSendAndRead(t, redConn, CmdSkinEquipReq, 8, SkinEquipReq{SkinID: 4})
 	if equipRespEnv.Cmd != CmdSkinEquipResp || equipRespEnv.Code != ErrOK {
-		t.Fatalf("equip owned skin 2 failed: %+v", equipRespEnv)
+		t.Fatalf("equip owned skin 4 failed: %+v", equipRespEnv)
 	}
 	var equipResp SkinEquipResp
 	_ = json.Unmarshal(equipRespEnv.Payload, &equipResp)
-	if equipResp.Skins.BoardSkinID != 2 || equipResp.Skins.PieceSkinID != shop.DefaultPieceSkinID {
-		t.Fatalf("equipResp skins = %+v, want board=2 piece=%d", equipResp.Skins, shop.DefaultPieceSkinID)
+	if equipResp.Skins.BoardSkinID != 4 || equipResp.Skins.PieceSkinID != shop.DefaultPieceSkinID {
+		t.Fatalf("equipResp skins = %+v, want board=4 piece=%d", equipResp.Skins, shop.DefaultPieceSkinID)
 	}
 
 	// 双方均应立刻收到同步的带皮肤快照
@@ -1103,11 +1112,11 @@ func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
 	}
 	var syncedSnap rpc.RoomSnapshot
 	_ = json.Unmarshal(syncBlack.Payload, &syncedSnap)
-	if syncedSnap.RedPlayer.Skins == nil || syncedSnap.RedPlayer.Skins.BoardSkinID != 2 {
+	if syncedSnap.RedPlayer.Skins == nil || syncedSnap.RedPlayer.Skins.BoardSkinID != 4 {
 		t.Fatalf("opponent snapshot missing updated red board skin: %+v", syncedSnap.RedPlayer.Skins)
 	}
 
-	// 6. 黑方认输 -> 校验赛后积分奖励（红胜 +100 -> 600，黑负 +20 -> 1020）与重复事件幂等
+	// 6. PVP 黑方认输 -> PVP 不发放人机积分（奖励为 0，余额保持 3000 / 1000）
 	overBlackEnv := wsSendAndRead(t, blackConn, CmdResignReq, 3, ResignReq{RoomID: "SHOP-ROOM"})
 	overRedEnv := wsReadEnv(t, redConn)
 	if overBlackEnv.Cmd != CmdGameOverNotify || overRedEnv.Cmd != CmdGameOverNotify {
@@ -1115,15 +1124,11 @@ func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
 	}
 	var over GameOverNotify
 	_ = json.Unmarshal(overRedEnv.Payload, &over)
-	if over.RedPointsReward != shop.RewardWinPoints || over.BlackPointsReward != shop.RewardLossPoints {
-		t.Fatalf("points reward = (%d, %d), want (%d, %d)",
-			over.RedPointsReward, over.BlackPointsReward, shop.RewardWinPoints, shop.RewardLossPoints)
-	}
-	if over.RedPoints != 600 || over.BlackPoints != 1020 {
-		t.Fatalf("total points = (%d, %d), want (600, 1020)", over.RedPoints, over.BlackPoints)
+	if over.RedPointsReward != 0 || over.BlackPointsReward != 0 {
+		t.Fatalf("PVP points reward = (%d, %d), want (0, 0)", over.RedPointsReward, over.BlackPointsReward)
 	}
 
-	// 注入相同 match_id 的重复异步事件，绝不能再次发放积分
+	// 注入相同 match_id 的重复异步事件，余额仍保持不变
 	backend.eventsCh <- rpc.RoomEvent{
 		Event:    "game_over",
 		RoomID:   "SHOP-ROOM",
@@ -1138,8 +1143,8 @@ func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
 	postList := wsSendAndRead(t, redConn, CmdShopListReq, 9, ShopListReq{})
 	var postResp ShopListResp
 	_ = json.Unmarshal(postList.Payload, &postResp)
-	if postResp.CurrentPoints != 600 {
-		t.Fatalf("red points after duplicate game_over = %d, want 600", postResp.CurrentPoints)
+	if postResp.CurrentPoints != 3000 {
+		t.Fatalf("red points after PVP game_over = %d, want 3000", postResp.CurrentPoints)
 	}
 }
 
@@ -1486,23 +1491,26 @@ func TestGatewayMetricsEndpoint(t *testing.T) {
 	}
 	_ = wsReadEnv(t, conn2) // move broadcast
 
-	// Trigger shop purchases: ok (skin 2, 500 pts), idempotent retry, and error (skin 102, 800 pts with 500 left).
+	// Trigger shop purchases: ok (skin 4, 12,000 pts), idempotent retry, and error (skin 105, 12,000 pts with 3,000 left).
+	if _, err := shopSvc.EnsureMinPoints(context.Background(), 8101, 15000); err != nil {
+		t.Fatalf("EnsureMinPoints(8101) error = %v", err)
+	}
 	buyOK := wsSendAndRead(t, conn1, CmdShopBuyReq, 4, ShopBuyReq{
-		SkinID:        2,
+		SkinID:        4,
 		ClientOrderNo: "ord-metric-ok",
 	})
 	if buyOK.Code != ErrOK {
 		t.Fatalf("shop buy ok failed: %+v", buyOK)
 	}
 	buyIdem := wsSendAndRead(t, conn1, CmdShopBuyReq, 5, ShopBuyReq{
-		SkinID:        2,
+		SkinID:        4,
 		ClientOrderNo: "ord-metric-ok",
 	})
 	if buyIdem.Code != ErrOK {
 		t.Fatalf("shop buy idempotent failed: %+v", buyIdem)
 	}
 	buyErr := wsSendAndRead(t, conn1, CmdShopBuyReq, 6, ShopBuyReq{
-		SkinID:        102,
+		SkinID:        105,
 		ClientOrderNo: "ord-metric-insufficient",
 	})
 	if buyErr.Code != ErrInsufficientPoints {
@@ -1915,15 +1923,15 @@ func TestGatewayDevAccountAutoTopUpAndPersistenceRestart(t *testing.T) {
 		t.Fatalf("dev buy board 3 failed: %+v", buyBoard)
 	}
 	if buyPiece := wsSendAndRead(t, conn1, CmdShopBuyReq, 3, ShopBuyReq{
-		SkinID: 103, ClientOrderNo: "dev-ord-piece-103",
+		SkinID: 104, ClientOrderNo: "dev-ord-piece-104",
 	}); buyPiece.Code != ErrOK {
-		t.Fatalf("dev buy piece 103 failed: %+v", buyPiece)
+		t.Fatalf("dev buy piece 104 failed: %+v", buyPiece)
 	}
 	if eqBoard := wsSendAndRead(t, conn1, CmdSkinEquipReq, 4, SkinEquipReq{SkinID: 3}); eqBoard.Code != ErrOK {
 		t.Fatalf("dev equip board 3 failed: %+v", eqBoard)
 	}
-	if eqPiece := wsSendAndRead(t, conn1, CmdSkinEquipReq, 5, SkinEquipReq{SkinID: 103}); eqPiece.Code != ErrOK {
-		t.Fatalf("dev equip piece 103 failed: %+v", eqPiece)
+	if eqPiece := wsSendAndRead(t, conn1, CmdSkinEquipReq, 5, SkinEquipReq{SkinID: 104}); eqPiece.Code != ErrOK {
+		t.Fatalf("dev equip piece 104 failed: %+v", eqPiece)
 	}
 	_ = conn1.Close()
 	cleanup1()
@@ -1949,8 +1957,8 @@ func TestGatewayDevAccountAutoTopUpAndPersistenceRestart(t *testing.T) {
 	if login2.Points != shop.DevAccountMinPoints {
 		t.Fatalf("dev points after restart = %d, want %d", login2.Points, shop.DevAccountMinPoints)
 	}
-	if login2.Skins.BoardSkinID != 3 || login2.Skins.PieceSkinID != 103 {
-		t.Fatalf("dev skins after restart = %+v, want board=3 piece=103", login2.Skins)
+	if login2.Skins.BoardSkinID != 3 || login2.Skins.PieceSkinID != 104 {
+		t.Fatalf("dev skins after restart = %+v, want board=3 piece=104", login2.Skins)
 	}
 
 	lbEnv := wsSendAndRead(t, conn2, CmdLeaderboardReq, 2, LeaderboardReq{TopN: 10})
@@ -1958,5 +1966,449 @@ func TestGatewayDevAccountAutoTopUpAndPersistenceRestart(t *testing.T) {
 	_ = json.Unmarshal(lbEnv.Payload, &lb)
 	if len(lb.Entries) == 0 || lb.Entries[0].UID != login1.UID {
 		t.Fatalf("rebuilt leaderboard after restart = %+v, want DEV UID=%d", lb.Entries, login1.UID)
+	}
+}
+
+func TestGatewayPvERestartDirectWithoutScoring(t *testing.T) {
+	mockAI := &mockAIBackend{}
+	srv, _, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(mockAI),
+		WithBotThinkDelay(15*time.Millisecond, 25*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pve restart: %v", err)
+	}
+	defer conn.Close()
+
+	loginEnv := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "人机重开玩家"})
+	if loginEnv.Code != ErrOK {
+		t.Fatalf("login failed: %+v", loginEnv)
+	}
+	var loginResp LoginResp
+	_ = json.Unmarshal(loginEnv.Payload, &loginResp)
+	initialELO := loginResp.ELO
+	initialWins := loginResp.Wins
+	initialLosses := loginResp.Losses
+
+	// 1. 开启第一局人机对局
+	start1 := wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyEasy,
+	})
+	if start1.Code != ErrOK {
+		t.Fatalf("first PvE start failed: %+v", start1)
+	}
+	mf1Env := wsReadEnv(t, conn)
+	var mf1 MatchFoundNotify
+	_ = json.Unmarshal(mf1Env.Payload, &mf1)
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	// 2. 不发 RESIGN_REQ，直接发第二次 MatchStartReq(MatchTypePvEAI) 触发直接重开
+	start2 := wsSendAndRead(t, conn, CmdMatchStartReq, 3, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyMaster,
+	})
+	if start2.Cmd != CmdMatchStartResp || start2.Code != ErrOK {
+		t.Fatalf("direct PvE restart failed: %+v", start2)
+	}
+	mf2Env := wsReadEnv(t, conn)
+	if mf2Env.Cmd != CmdMatchFoundNotify {
+		t.Fatalf("expected CmdMatchFoundNotify (no GameOverNotify), got cmd=%d", mf2Env.Cmd)
+	}
+	var mf2 MatchFoundNotify
+	_ = json.Unmarshal(mf2Env.Payload, &mf2)
+	if mf2.RoomID == mf1.RoomID {
+		t.Fatalf("expected new PvE room ID, got same %q", mf2.RoomID)
+	}
+	snap2Env := wsReadEnv(t, conn)
+	if snap2Env.Cmd != CmdRoomSnapshotNotify {
+		t.Fatalf("expected CmdRoomSnapshotNotify, got cmd=%d", snap2Env.Cmd)
+	}
+
+	// 3. 校验旧房间已解绑且旧 Bot 已清理，且玩家 ELO/胜负未变化
+	if srv.getRoomBinding(mf1.RoomID) != nil {
+		t.Fatalf("old PvE room %s should have been unbound", mf1.RoomID)
+	}
+	srv.botMu.Lock()
+	_, oldBotExists := srv.bots[mf1.RoomID]
+	srv.botMu.Unlock()
+	if oldBotExists {
+		t.Fatalf("old PvE bot for room %s should have been stopped", mf1.RoomID)
+	}
+
+	u, ok := srv.users.GetByUID(loginResp.UID)
+	if !ok {
+		t.Fatalf("user %d not found", loginResp.UID)
+	}
+	if u.ELO != initialELO || u.Wins != initialWins || u.Losses != initialLosses {
+		t.Fatalf("PvE direct restart should not alter score: got (elo=%d,w=%d,l=%d), want (%d,%d,%d)",
+			u.ELO, u.Wins, u.Losses, initialELO, initialWins, initialLosses)
+	}
+}
+
+func TestGatewayPvETieredRewardsAndHint(t *testing.T) {
+	mockAI := &mockAIBackend{}
+	_, _, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(mockAI),
+		WithBotThinkDelay(15*time.Millisecond, 25*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pve rewards/hint: %v", err)
+	}
+	defer conn.Close()
+
+	loginEnv := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "人机分级玩家"})
+	if loginEnv.Code != ErrOK {
+		t.Fatalf("login failed: %+v", loginEnv)
+	}
+
+	cases := []struct {
+		diff         rpc.AIDifficulty
+		wantLossPts  int64
+	}{
+		{diff: rpc.AIDifficultyEasy, wantLossPts: shop.RewardEasyLossPoints},
+		{diff: rpc.AIDifficultyMedium, wantLossPts: shop.RewardMediumLossPoints},
+		{diff: rpc.AIDifficultyMaster, wantLossPts: shop.RewardMasterLossPoints},
+	}
+
+	var seq uint64 = 10
+	for _, tc := range cases {
+		seq++
+		startEnv := wsSendAndRead(t, conn, CmdMatchStartReq, seq, MatchStartReq{
+			Mode:         rpc.GameModeJieqi,
+			MatchType:    MatchTypePvEAI,
+			AIDifficulty: tc.diff,
+		})
+		if startEnv.Code != ErrOK {
+			t.Fatalf("start PvE diff=%d failed: %+v", tc.diff, startEnv)
+		}
+		mfEnv := wsReadEnv(t, conn)
+		var mf MatchFoundNotify
+		_ = json.Unmarshal(mfEnv.Payload, &mf)
+		_ = wsReadEnv(t, conn) // initial snapshot
+
+		// Test CmdHintReq on player's turn (Red)
+		seq++
+		hintEnv := wsSendAndRead(t, conn, CmdHintReq, seq, HintReq{RoomID: mf.RoomID})
+		if hintEnv.Cmd != CmdHintResp || hintEnv.Code != ErrOK {
+			t.Fatalf("hint req (diff=%d) failed: %+v", tc.diff, hintEnv)
+		}
+		var hintResp HintResp
+		_ = json.Unmarshal(hintEnv.Payload, &hintResp)
+		if hintResp.RoomID != mf.RoomID || hintResp.MoveCount != 0 {
+			t.Fatalf("hint resp = %+v, want room_id=%q move_count=0", hintResp, mf.RoomID)
+		}
+
+		// Resign as Red -> loss points should match difficulty tier
+		seq++
+		overEnv := wsSendAndRead(t, conn, CmdResignReq, seq, ResignReq{RoomID: mf.RoomID})
+		if overEnv.Cmd != CmdGameOverNotify || overEnv.Code != ErrOK {
+			t.Fatalf("resign (diff=%d) failed: %+v", tc.diff, overEnv)
+		}
+		var over GameOverNotify
+		_ = json.Unmarshal(overEnv.Payload, &over)
+		if over.RedPointsReward != tc.wantLossPts {
+			t.Fatalf("diff=%d red loss reward = %d, want %d", tc.diff, over.RedPointsReward, tc.wantLossPts)
+		}
+	}
+}
+
+func TestGatewayDrawOfferAcceptAndDeclineAndPvEStats(t *testing.T) {
+	mockAI := &mockAIBackend{winrate: 0.78}
+	_, _, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(mockAI),
+		WithBotThinkDelay(15*time.Millisecond, 25*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial draw offer test: %v", err)
+	}
+	defer conn.Close()
+
+	loginEnv := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "求和测试棋手"})
+	if loginEnv.Code != ErrOK {
+		t.Fatalf("login failed: %+v", loginEnv)
+	}
+
+	// 1. 开启进阶人机对局，AI 胜率 0.78 -> 应婉拒和棋
+	start1 := wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyMedium,
+	})
+	if start1.Code != ErrOK {
+		t.Fatalf("start PvE 1 failed: %+v", start1)
+	}
+	mf1Env := wsReadEnv(t, conn)
+	var mf1 MatchFoundNotify
+	_ = json.Unmarshal(mf1Env.Payload, &mf1)
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	declineEnv := wsSendAndRead(t, conn, CmdDrawOfferReq, 3, DrawOfferReq{RoomID: mf1.RoomID})
+	if declineEnv.Cmd != CmdDrawOfferResp || declineEnv.Code != ErrOK {
+		t.Fatalf("decline draw resp failed: %+v", declineEnv)
+	}
+	var declineResp DrawOfferResp
+	_ = json.Unmarshal(declineEnv.Payload, &declineResp)
+	if declineResp.Accepted {
+		t.Fatalf("expected AI to decline draw when winrate=0.78, got accepted=true")
+	}
+
+	// 立即连点应触发冷却拒绝
+	coolEnv := wsSendAndRead(t, conn, CmdDrawOfferReq, 4, DrawOfferReq{RoomID: mf1.RoomID})
+	if coolEnv.Code != ErrInvalidParam {
+		t.Fatalf("expected cooldown error, got %+v", coolEnv)
+	}
+
+	// 2. 直接重开大师局，切换 AI 胜率至 0.45 -> AI 应同意和棋并发放大师和棋积分 (+40) 且记录大师和棋战绩
+	mockAI.mu.Lock()
+	mockAI.winrate = 0.45
+	mockAI.mu.Unlock()
+
+	start2 := wsSendAndRead(t, conn, CmdMatchStartReq, 5, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyMaster,
+	})
+	if start2.Code != ErrOK {
+		t.Fatalf("start PvE 2 failed: %+v", start2)
+	}
+	mf2Env := wsReadEnv(t, conn)
+	var mf2 MatchFoundNotify
+	_ = json.Unmarshal(mf2Env.Payload, &mf2)
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	acceptEnv := wsSendAndRead(t, conn, CmdDrawOfferReq, 6, DrawOfferReq{RoomID: mf2.RoomID})
+	if acceptEnv.Cmd != CmdDrawOfferResp || acceptEnv.Code != ErrOK {
+		t.Fatalf("accept draw resp failed: %+v", acceptEnv)
+	}
+	var acceptResp DrawOfferResp
+	_ = json.Unmarshal(acceptEnv.Payload, &acceptResp)
+	if !acceptResp.Accepted {
+		t.Fatalf("expected AI to accept draw when winrate=0.45, got accepted=false")
+	}
+
+	overEnv := wsReadEnv(t, conn)
+	if overEnv.Cmd != CmdGameOverNotify {
+		t.Fatalf("expected CmdGameOverNotify after accepted draw, got cmd=%d", overEnv.Cmd)
+	}
+	var over GameOverNotify
+	_ = json.Unmarshal(overEnv.Payload, &over)
+	if over.Winner != rpc.SideNone || over.Reason != rpc.GameOverDrawAgreed {
+		t.Fatalf("draw game over = (winner=%d, reason=%d), want (0, %d)", over.Winner, over.Reason, rpc.GameOverDrawAgreed)
+	}
+	if over.RedPointsReward != shop.RewardMasterDrawPoints {
+		t.Fatalf("master draw points reward = %d, want %d", over.RedPointsReward, shop.RewardMasterDrawPoints)
+	}
+	if over.RedPvEStats == nil || over.RedPvEStats.Master.Draws != 1 {
+		t.Fatalf("expected master pve_stats draws=1, got %+v", over.RedPvEStats)
+	}
+}
+
+func TestGatewayUpdateProfileAndAnalyze(t *testing.T) {
+	mockAI := &mockAIBackend{winrate: 0.61}
+	_, _, wsURL, cleanup := dialTestGateway(t, WithAIBackend(mockAI))
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial profile/analyze test: %v", err)
+	}
+	defer conn.Close()
+
+	loginEnv := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "初始昵称"})
+	if loginEnv.Code != ErrOK {
+		t.Fatalf("login failed: %+v", loginEnv)
+	}
+	var loginResp LoginResp
+	_ = json.Unmarshal(loginEnv.Payload, &loginResp)
+	if loginResp.RemainingRenames != lobby.MaxDailyRenames {
+		t.Fatalf("initial remaining_renames = %d, want %d", loginResp.RemainingRenames, lobby.MaxDailyRenames)
+	}
+
+	// 1. 仅更新头像（预设 + 自定义 DataURL），均不消耗改名次数
+	upd1Env := wsSendAndRead(t, conn, CmdUpdateProfileReq, 2, UpdateProfileReq{AvatarID: "gold_dragon"})
+	if upd1Env.Cmd != CmdUpdateProfileResp || upd1Env.Code != ErrOK {
+		t.Fatalf("avatar update failed: %+v", upd1Env)
+	}
+	var upd1 UpdateProfileResp
+	_ = json.Unmarshal(upd1Env.Payload, &upd1)
+	if upd1.AvatarID != "gold_dragon" || upd1.RemainingRenames != lobby.MaxDailyRenames {
+		t.Fatalf("avatar update resp = %+v", upd1)
+	}
+
+	customDataURL := "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="
+	upd1bEnv := wsSendAndRead(t, conn, CmdUpdateProfileReq, 21, UpdateProfileReq{AvatarID: customDataURL})
+	if upd1bEnv.Cmd != CmdUpdateProfileResp || upd1bEnv.Code != ErrOK {
+		t.Fatalf("custom data url avatar update failed: %+v", upd1bEnv)
+	}
+	var upd1b UpdateProfileResp
+	_ = json.Unmarshal(upd1bEnv.Payload, &upd1b)
+	if upd1b.AvatarID != customDataURL || upd1b.RemainingRenames != lobby.MaxDailyRenames {
+		t.Fatalf("custom avatar update resp = %+v", upd1b)
+	}
+
+	// 非法 SVG DataURL 必须被拒绝
+	badSvgEnv := wsSendAndRead(t, conn, CmdUpdateProfileReq, 22, UpdateProfileReq{AvatarID: "data:image/svg+xml;base64,PHN2Zy8+"})
+	if badSvgEnv.Cmd != CmdUpdateProfileResp || badSvgEnv.Code != ErrInvalidParam {
+		t.Fatalf("svg avatar update = %+v, want ErrInvalidParam", badSvgEnv)
+	}
+
+	// 2. 修改昵称，消耗 1 次改名额度
+	upd2Env := wsSendAndRead(t, conn, CmdUpdateProfileReq, 3, UpdateProfileReq{Nickname: "新棋手名"})
+	if upd2Env.Cmd != CmdUpdateProfileResp || upd2Env.Code != ErrOK {
+		t.Fatalf("nickname update failed: %+v", upd2Env)
+	}
+	var upd2 UpdateProfileResp
+	_ = json.Unmarshal(upd2Env.Payload, &upd2)
+	if upd2.Nickname != "新棋手名" || upd2.RemainingRenames != lobby.MaxDailyRenames-1 {
+		t.Fatalf("nickname update resp = %+v", upd2)
+	}
+
+	// 3. 复盘只读局面 AI 分析
+	analyzeEnv := wsSendAndRead(t, conn, CmdAnalyzeReq, 4, AnalyzeReq{
+		RequestID:   "step-0",
+		Mode:        rpc.GameModeJieqi,
+		CurrentTurn: rpc.SideRed,
+		Pieces: []rpc.VisiblePiece{
+			{PieceID: 1, Side: rpc.SideRed, Type: rpc.PieceGeneral, IsHidden: false, Row: 9, Col: 4},
+			{PieceID: 2, Side: rpc.SideBlack, Type: rpc.PieceGeneral, IsHidden: false, Row: 0, Col: 4},
+			{PieceID: 3, Side: rpc.SideRed, Type: rpc.PieceHidden, IsHidden: true, Row: 6, Col: 0},
+		},
+	})
+	if analyzeEnv.Cmd != CmdAnalyzeResp || analyzeEnv.Code != ErrOK {
+		t.Fatalf("analyze req failed: %+v", analyzeEnv)
+	}
+	var analyzeResp AnalyzeResp
+	_ = json.Unmarshal(analyzeEnv.Payload, &analyzeResp)
+	if analyzeResp.RequestID != "step-0" || analyzeResp.WinrateEstimate < 0.60 || analyzeResp.WinrateEstimate > 0.62 {
+		t.Fatalf("analyze resp = %+v, want request_id=step-0 winrate~0.61", analyzeResp)
+	}
+}
+
+func TestGatewayRecoverPvEAfterRestart(t *testing.T) {
+	mockAI := &mockAIBackend{winrate: 0.45}
+	srv, _, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(mockAI),
+		WithBotThinkDelay(15*time.Millisecond, 25*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial recover pve: %v", err)
+	}
+	defer conn.Close()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "重启恢复棋手"})
+
+	startEnv := wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyMaster,
+	})
+	if startEnv.Code != ErrOK {
+		t.Fatalf("start PvE failed: %+v", startEnv)
+	}
+	mfEnv := wsReadEnv(t, conn)
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(mfEnv.Payload, &mf)
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	// 模拟 gateway 重启：停止旧 Bot 并清空内存 rooms/uidRoom 映射（battle 后端房间仍存活）
+	srv.stopBotForRoom(mf.RoomID)
+	srv.unbindRoom(mf.RoomID)
+
+	// 玩家落子：应自动触发 ensureRoomRuntime 恢复 isPvE + aiDifficulty 并拉起 Bot 自动应答
+	mv1 := wsSendAndRead(t, conn, CmdMoveReq, 3, MoveReq{
+		RoomID: mf.RoomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	if mv1.Cmd != CmdMoveBroadcast || mv1.Code != ErrOK {
+		t.Fatalf("human move after restart failed: %+v", mv1)
+	}
+	aiMv := wsReadEnv(t, conn)
+	if aiMv.Cmd != CmdMoveBroadcast {
+		t.Fatalf("expected AI reply MoveBroadcast after restart recovery, got cmd=%d", aiMv.Cmd)
+	}
+
+	// 再次验证「和棋」请求可正常识别人机模式并成功同意和棋
+	drawEnv := wsSendAndRead(t, conn, CmdDrawOfferReq, 4, DrawOfferReq{RoomID: mf.RoomID})
+	if drawEnv.Cmd != CmdDrawOfferResp || drawEnv.Code != ErrOK {
+		t.Fatalf("draw offer after restart recovery failed: %+v", drawEnv)
+	}
+	var drawResp DrawOfferResp
+	_ = json.Unmarshal(drawEnv.Payload, &drawResp)
+	if !drawResp.Accepted {
+		t.Fatalf("expected AI to accept draw after recovery")
+	}
+	overEnv := wsReadEnv(t, conn)
+	if overEnv.Cmd != CmdGameOverNotify {
+		t.Fatalf("expected CmdGameOverNotify after accepted draw, got cmd=%d", overEnv.Cmd)
+	}
+}
+
+func TestGatewayPvEPreferredBlackSideBotMovesFirst(t *testing.T) {
+	mockAI := &mockAIBackend{
+		forcedMoves: []rpc.Move{
+			{From: rpc.Position{Row: 6, Col: 0}, To: rpc.Position{Row: 5, Col: 0}},
+		},
+	}
+	_, _, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(mockAI),
+		WithBotThinkDelay(15*time.Millisecond, 25*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pve black side: %v", err)
+	}
+	defer conn.Close()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "执黑后手玩家"})
+
+	startEnv := wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{
+		Mode:          rpc.GameModeJieqi,
+		MatchType:     MatchTypePvEAI,
+		AIDifficulty:  rpc.AIDifficultyMedium,
+		PreferredSide: rpc.SideBlack,
+	})
+	if startEnv.Code != ErrOK {
+		t.Fatalf("start PvE as Black failed: %+v", startEnv)
+	}
+	mfEnv := wsReadEnv(t, conn)
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(mfEnv.Payload, &mf)
+	if mf.YourSide != rpc.SideBlack {
+		t.Fatalf("YourSide = %d, want SideBlack (%d)", mf.YourSide, rpc.SideBlack)
+	}
+	snapEnv := wsReadEnv(t, conn)
+	var snap rpc.RoomSnapshot
+	_ = json.Unmarshal(snapEnv.Payload, &snap)
+	if snap.RedPlayer.UID >= 0 || snap.BlackPlayer.UID <= 0 {
+		t.Fatalf("expected bot as Red and human as Black, got red=%d black=%d", snap.RedPlayer.UID, snap.BlackPlayer.UID)
+	}
+
+	// Bot 执红应自动走第一步
+	firstMoveEnv := wsReadEnv(t, conn)
+	if firstMoveEnv.Cmd != CmdMoveBroadcast {
+		t.Fatalf("expected bot first MoveBroadcast, got cmd=%d", firstMoveEnv.Cmd)
+	}
+	var bc MoveBroadcast
+	_ = json.Unmarshal(firstMoveEnv.Payload, &bc)
+	if bc.ActorUID != snap.RedPlayer.UID {
+		t.Fatalf("first move actor = %d, want bot Red UID %d", bc.ActorUID, snap.RedPlayer.UID)
 	}
 }
