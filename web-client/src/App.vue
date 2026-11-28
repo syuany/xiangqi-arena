@@ -1,24 +1,46 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import {
+  AI_AVATAR_URL,
+  type PreloadProgress,
+  isAssetsPreloaded,
+  preloadAllGameAssets,
+} from './game/assetPreloader';
 import {
   BoardRenderer,
+  PIECE_SKINS,
+  type UndoMoveItem,
+  type UndoReviveItem,
   getPieceAssetUrl,
   getSkinPreviewImageUrl,
 } from './game/boardRenderer';
+import {
+  type ReplayFrame,
+  type SavedReplay,
+  type StepAnalysis,
+  deleteUserReplay,
+  formatMoveCoord,
+  getCustomAvatarUrl,
+  loadUserReplays,
+  saveUserReplay,
+  updateReplayStepAnalysis,
+} from './game/replayStorage';
 import { soundEngine } from './game/sound';
 import {
   AiDifficulty,
   type AiDifficultyValue,
+  type AnalyzeResp,
   type ChatBroadcast,
   ChatChannel,
-  type ChatChannelValue,
   CmdId,
   DEFAULT_BOARD_SKIN_ID,
   DEFAULT_INITIAL_POINTS,
   DEFAULT_PIECE_SKIN_ID,
+  type DrawOfferResp,
   ErrorCode,
   GameMode,
   type GameOverNotify,
+  type HintResp,
   type LeaderboardEntry,
   type LeaderboardResp,
   type LoginResp,
@@ -32,6 +54,7 @@ import {
   type PieceTypeValue,
   type PlayerView,
   type Position,
+  type PvEStats,
   type RoomSnapshot,
   RoomState,
   type ShopBuyResp,
@@ -43,6 +66,7 @@ import {
   type SkinEquipResp,
   type SkinItem,
   type SkinLoadout,
+  type UpdateProfileResp,
   type VisiblePiece,
   type WsEnvelope,
   gameOverReasonLabel,
@@ -51,11 +75,16 @@ import {
 import { type ConnectionStatus, WsClient } from './net/wsClient';
 
 type ThemeMode = 'dark' | 'light';
-type DrawerTab = 'account' | 'create' | 'join' | 'rank' | 'chat' | 'shop';
+type DrawerTab = 'create' | 'join' | 'rank' | 'chat' | 'shop' | 'replay';
+type AccountSubPanel = null | 'rename' | 'switch';
+type NavModeKey = 'xiangqi' | 'jieqi' | 'banqi';
+type AppView = 'home' | 'game';
 
 const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
 const STORAGE_THEME_KEY = 'xiangqi_theme';
+const STORAGE_AI_PIECE_SKIN_KEY = 'xiangqi_ai_piece_skin_id';
+const STORAGE_PVE_SIDE_KEY = 'xiangqi_pve_preferred_side';
 
 const CANVAS_LOGICAL_WIDTH = 630;
 const CANVAS_LOGICAL_HEIGHT = 700;
@@ -67,8 +96,19 @@ const CLOCK_TICK_MS = 1_000;
 const MAX_CHAT_HISTORY = 80;
 const LEADERBOARD_TOP_N = 20;
 const TOAST_DURATION_MS = 2_800;
+const VERSION_CHECK_INTERVAL_MS = 60_000;
+const CURRENT_APP_VERSION =
+  typeof __APP_BUILD_VERSION__ === 'string' ? __APP_BUILD_VERSION__ : '';
 const RANDOM_NICK_MIN = 1000;
 const RANDOM_NICK_SPAN = 9000;
+
+function emptyPvEStats(): PvEStats {
+  return {
+    easy: { wins: 0, losses: 0, draws: 0 },
+    medium: { wins: 0, losses: 0, draws: 0 },
+    master: { wins: 0, losses: 0, draws: 0 },
+  };
+}
 
 interface DifficultyOption {
   value: AiDifficultyValue;
@@ -94,12 +134,46 @@ const defaultWsUrl = (() => {
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 let renderer: BoardRenderer | null = null;
+let unmounted = false;
 
 const theme = ref<ThemeMode>('dark');
+const currentView = ref<AppView>('home');
 const sidebarVisible = ref(true);
 const activeDrawer = ref<DrawerTab | null>(null);
 const isFullscreen = ref(false);
 const isMuted = ref(soundEngine.isMuted());
+const isPreloadingAssets = ref(false);
+const showPreloadOverlay = ref(false);
+const preloadProgress = ref<PreloadProgress>({
+  loaded: 0,
+  total: 0,
+  percent: 0,
+  currentLabel: '正在准备棋盘与棋子资源…',
+});
+const PRELOAD_OVERLAY_DELAY_MS = 120;
+const ROOM_RESTORE_TIMEOUT_MS = 5_000;
+let preloadOverlayTimer: number | null = null;
+let pendingRoomRestoreId: string | null = null;
+let resolvePendingRoomRestore: (() => void) | null = null;
+let pendingRoomRestoreTimer: number | null = null;
+
+function clearPreloadOverlayTimer(): void {
+  if (preloadOverlayTimer !== null) {
+    window.clearTimeout(preloadOverlayTimer);
+    preloadOverlayTimer = null;
+  }
+}
+
+function settlePendingRoomRestore(): void {
+  if (pendingRoomRestoreTimer !== null) {
+    window.clearTimeout(pendingRoomRestoreTimer);
+    pendingRoomRestoreTimer = null;
+  }
+  pendingRoomRestoreId = null;
+  const resolve = resolvePendingRoomRestore;
+  resolvePendingRoomRestore = null;
+  resolve?.();
+}
 
 const connStatus = ref<ConnectionStatus>('disconnected');
 const connNotice = ref('');
@@ -107,14 +181,109 @@ const toastText = ref('');
 let toastTimer: number | null = null;
 
 const nicknameInput = ref('');
+const renameInput = ref('');
 const loggedIn = ref(false);
 const myUid = ref<number>(0);
 const myNickname = ref<string>('');
+const myAvatarId = ref<string>('');
+const remainingRenames = ref<number>(5);
+const isUpdatingProfile = ref(false);
+const accountWrapRef = ref<HTMLElement | null>(null);
+const avatarFileInputRef = ref<HTMLInputElement | null>(null);
+const accountPopoverOpen = ref(false);
+const accountSubPanel = ref<AccountSubPanel>(null);
+const isPickingAvatarFile = ref(false);
+let accountHoverCloseTimer: number | null = null;
+const MAX_AVATAR_UPLOAD_BYTES = 2 * 1024 * 1024;
+const MAX_AVATAR_DATA_URL_BYTES = 80 * 1024;
+const AVATAR_CROP_SIZE = 200;
+
+const myCustomAvatarUrl = computed<string | null>(() =>
+  getCustomAvatarUrl(myAvatarId.value),
+);
+const myAvatarInitial = computed<string>(() => {
+  const nick = myNickname.value.trim();
+  return nick ? nick.slice(0, 1) : '棋';
+});
+
+function clearAccountHoverTimer(): void {
+  if (accountHoverCloseTimer !== null) {
+    window.clearTimeout(accountHoverCloseTimer);
+    accountHoverCloseTimer = null;
+  }
+}
+
+function handleAccountMouseEnter(): void {
+  if (
+    typeof window !== 'undefined' &&
+    window.matchMedia('(hover: none)').matches
+  ) {
+    return;
+  }
+  clearAccountHoverTimer();
+  openNavMode.value = null;
+  accountPopoverOpen.value = true;
+}
+
+function handleAccountMouseLeave(): void {
+  if (
+    typeof window !== 'undefined' &&
+    window.matchMedia('(hover: none)').matches
+  ) {
+    return;
+  }
+  if (isPickingAvatarFile.value || accountSubPanel.value !== null) {
+    return;
+  }
+  const activeEl = document.activeElement;
+  if (
+    activeEl &&
+    accountWrapRef.value?.contains(activeEl) &&
+    (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
+  ) {
+    return;
+  }
+  clearAccountHoverTimer();
+  accountHoverCloseTimer = window.setTimeout(() => {
+    accountPopoverOpen.value = false;
+    accountSubPanel.value = null;
+    accountHoverCloseTimer = null;
+  }, 160);
+}
+
+function handleAccountAvatarClick(): void {
+  clearAccountHoverTimer();
+  accountPopoverOpen.value = !accountPopoverOpen.value;
+  if (!accountPopoverOpen.value) {
+    accountSubPanel.value = null;
+  } else {
+    openNavMode.value = null;
+  }
+}
+
+function openAccountPopover(panel: AccountSubPanel = null): void {
+  clearAccountHoverTimer();
+  openNavMode.value = null;
+  accountPopoverOpen.value = true;
+  accountSubPanel.value = panel;
+}
+
+function closeAccountPopover(): void {
+  clearAccountHoverTimer();
+  accountPopoverOpen.value = false;
+  accountSubPanel.value = null;
+}
+
+function toggleAccountSubPanel(panel: Exclude<AccountSubPanel, null>): void {
+  accountSubPanel.value = accountSubPanel.value === panel ? null : panel;
+}
 const myToken = ref<string>('');
 const myElo = ref<number>(DEFAULT_ELO);
 const myRankTitle = ref<string>('业余 3-3');
 const myWins = ref<number>(0);
 const myLosses = ref<number>(0);
+const myDraws = ref<number>(0);
+const myPvEStats = ref<PvEStats>(emptyPvEStats());
 const myPoints = ref<number>(DEFAULT_INITIAL_POINTS);
 const mySkins = ref<SkinLoadout>({
   board_skin_id: DEFAULT_BOARD_SKIN_ID,
@@ -122,7 +291,13 @@ const mySkins = ref<SkinLoadout>({
 });
 
 const selectedAiDifficulty = ref<AiDifficultyValue>(AiDifficulty.MEDIUM);
-const pendingNewPvE = ref(false);
+const preferredPvESide = ref<SideValue>(Side.RED);
+const pendingUndoRequest = ref(false);
+const openNavMode = ref<NavModeKey | null>(null);
+const modeNavRef = ref<HTMLElement | null>(null);
+const showAiSkinPicker = ref(false);
+const aiSkinPickerRef = ref<HTMLElement | null>(null);
+const aiPieceSkinId = ref<number>(0);
 const shopCategory = ref<SkinCategoryValue>(SkinCategory.UNSPECIFIED);
 const shopItems = ref<SkinItem[]>([]);
 const pendingOrderNos = ref<Record<number, string>>({});
@@ -144,14 +319,37 @@ const snapshot = ref<RoomSnapshot | null>(null);
 const lastMatchId = ref<string>('');
 const selectedPos = ref<Position | null>(null);
 const pendingOptimisticMove = ref<PendingOptimisticMove | null>(null);
+interface PendingHintContext {
+  roomId: string;
+  moveCount: number;
+}
+
 const lastMove = ref<Move | null>(null);
+const hintMove = ref<Move | null>(null);
+const isRequestingHint = ref(false);
+const pendingHintContext = ref<PendingHintContext | null>(null);
+const isOfferingDraw = ref(false);
+const updateAvailable = ref(false);
+const updateBannerDismissed = ref(false);
+let versionCheckTimer: number | null = null;
+
+// Replay state (auto-saved recent 10 games per user + AI step-by-step analysis)
+const savedReplays = ref<SavedReplay[]>([]);
+const activeGameFrames = ref<ReplayFrame[]>([]);
+const activeReplay = ref<SavedReplay | null>(null);
+const replayStepIndex = ref(0);
+const isAnalyzingStep = ref(false);
+const isBatchAnalyzing = ref(false);
+let batchAnalyzeCancelled = false;
+let pendingAnalyzeWaiter: {
+  requestId: string;
+  resolve: (res: StepAnalysis | null) => void;
+} | null = null;
 const isCheck = ref(false);
 const manualFlip = ref(false);
 const lastSettlement = ref<GameOverNotify | null>(null);
 
-const activeChatChannel = ref<ChatChannelValue>(ChatChannel.WORLD);
 const chatInput = ref('');
-const worldMessages = ref<ChatBroadcast[]>([]);
 const roomMessages = ref<ChatBroadcast[]>([]);
 
 const leaderboardEntries = ref<LeaderboardEntry[]>([]);
@@ -252,8 +450,47 @@ function handleFullscreenChange(): void {
 }
 
 function handleWindowKeyDown(ev: KeyboardEvent): void {
-  if (ev.key === 'Escape' && isFullscreen.value) {
-    exitFullscreen();
+  if (ev.key === 'Escape') {
+    if (accountPopoverOpen.value) {
+      closeAccountPopover();
+    }
+    if (openNavMode.value !== null) {
+      openNavMode.value = null;
+    }
+    if (showAiSkinPicker.value) {
+      showAiSkinPicker.value = false;
+    }
+    if (isFullscreen.value) {
+      exitFullscreen();
+    }
+  }
+}
+
+function handleDocumentPointerDown(ev: PointerEvent): void {
+  soundEngine.preload();
+  const target = ev.target as Node | null;
+  if (accountPopoverOpen.value) {
+    if (
+      !accountWrapRef.value ||
+      !target ||
+      !accountWrapRef.value.contains(target)
+    ) {
+      closeAccountPopover();
+    }
+  }
+  if (openNavMode.value !== null) {
+    if (!modeNavRef.value || !target || !modeNavRef.value.contains(target)) {
+      openNavMode.value = null;
+    }
+  }
+  if (showAiSkinPicker.value) {
+    if (
+      !aiSkinPickerRef.value ||
+      !target ||
+      !aiSkinPickerRef.value.contains(target)
+    ) {
+      showAiSkinPicker.value = false;
+    }
   }
 }
 
@@ -300,6 +537,18 @@ const canUndo = computed(
     snapshot.value.move_count > 0,
 );
 
+const canOfferDraw = computed(
+  () =>
+    snapshot.value !== null &&
+    snapshot.value.state === RoomState.PLAYING &&
+    isPvERoom.value &&
+    !isOfferingDraw.value,
+);
+
+const isInPlayingMatch = computed(
+  () => snapshot.value?.state === RoomState.PLAYING,
+);
+
 const isUnlimitedGame = computed(() => {
   if (!snapshot.value) return false;
   return (
@@ -331,6 +580,9 @@ interface SeatBarData {
   side: SideValue;
   sideLabel: string;
   nickname: string;
+  isBot: boolean;
+  customAvatarUrl: string | null;
+  avatarFallback: string;
   online: boolean;
   seated: boolean;
   isTurn: boolean;
@@ -342,14 +594,62 @@ interface SeatBarData {
 }
 
 function buildSeatBar(side: SideValue): SeatBarData {
-  const snap = snapshot.value;
   const isRed = side === Side.RED;
+  const replay = activeReplay.value;
+  if (replay) {
+    const isMe = side === replay.mySide;
+    const isBot = !isMe && replay.isPvE;
+    const nickname = isMe
+      ? myNickname.value.trim() || '我'
+      : replay.opponentName.trim() || (isBot ? '揭棋 AI' : '对手');
+    const customAvatarUrl = isMe ? myCustomAvatarUrl.value : null;
+    const avatarFallback = isMe
+      ? myAvatarInitial.value
+      : nickname.slice(0, 1) || '棋';
+    const capturedSide: SideValue = isRed ? Side.BLACK : Side.RED;
+    const capturedSkinId =
+      capturedSide === Side.RED ? redPieceSkinId.value : blackPieceSkinId.value;
+    return {
+      side,
+      sideLabel: isRed ? '红' : '黑',
+      nickname,
+      isBot,
+      customAvatarUrl,
+      avatarFallback,
+      online: true,
+      seated: true,
+      isTurn: replay.frames[replayStepIndex.value]?.turn === side,
+      stepLeftMs: 0,
+      totalLeftMs: 0,
+      capturedItems: [],
+      capturedSide,
+      capturedSkinId,
+    };
+  }
+
+  const snap = snapshot.value;
   const player: PlayerView | undefined = snap
     ? isRed
       ? snap.red_player
       : snap.black_player
     : undefined;
   const seated = Boolean(player && player.uid !== 0);
+  const isBot = Boolean(player && player.uid < 0);
+  const isMe = Boolean(
+    (seated && player?.uid === myUid.value) ||
+      (!seated && side === bottomSide.value && loggedIn.value),
+  );
+  const customAvatarUrl = !isBot && isMe ? myCustomAvatarUrl.value : null;
+  const nickname = seated
+    ? player?.nickname || (isRed ? '红方' : '黑方')
+    : side === bottomSide.value && loggedIn.value
+      ? myNickname.value
+      : '等待入座';
+  const avatarFallback = isMe
+    ? myAvatarInitial.value
+    : seated
+      ? (player?.nickname || '').trim().slice(0, 1) || '棋'
+      : '待';
   const rawCaptured = snap
     ? isRed
       ? snap.red_captured || []
@@ -371,11 +671,10 @@ function buildSeatBar(side: SideValue): SeatBarData {
   return {
     side,
     sideLabel: isRed ? '红' : '黑',
-    nickname: seated
-      ? player?.nickname || (isRed ? '红方' : '黑方')
-      : side === bottomSide.value && loggedIn.value
-        ? myNickname.value
-        : '等待入座',
+    nickname,
+    isBot,
+    customAvatarUrl,
+    avatarFallback,
     online: seated ? Boolean(player?.online) : false,
     seated,
     isTurn: Boolean(
@@ -392,39 +691,20 @@ function buildSeatBar(side: SideValue): SeatBarData {
 const topSeat = computed<SeatBarData>(() => buildSeatBar(topSide.value));
 const bottomSeat = computed<SeatBarData>(() => buildSeatBar(bottomSide.value));
 
-const visibleChatMessages = computed<ChatBroadcast[]>(() =>
-  activeChatChannel.value === ChatChannel.ROOM
-    ? roomMessages.value
-    : worldMessages.value,
-);
-
 const boardStatusText = computed(() => {
-  if (!snapshot.value) {
-    return loggedIn.value
-      ? '选择「匹配」或右侧「新对局」开始对弈'
-      : '请在右侧「账号」登录开始对局';
+  if (!snapshot.value || snapshot.value.state !== RoomState.FINISHED) {
+    return '';
   }
-  if (snapshot.value.state === RoomState.WAITING) {
-    return `房间 ${snapshot.value.room_id} · 等待对手加入`;
+  if (settlementSummary.value) {
+    return settlementSummary.value;
   }
-  if (snapshot.value.state === RoomState.FINISHED) {
-    if (settlementSummary.value) {
-      return settlementSummary.value;
-    }
-    const winText =
-      snapshot.value.winner === Side.RED
-        ? '红方胜'
-        : snapshot.value.winner === Side.BLACK
-          ? '黑方胜'
-          : '和棋';
-    return `${winText}（${gameOverReasonLabel(snapshot.value.game_over_reason)}）`;
-  }
-  const turnText =
-    snapshot.value.current_turn === Side.RED ? '红方行棋' : '黑方行棋';
-  const stepText = `第 ${snapshot.value.move_count} 步`;
-  return isCheck.value
-    ? `${turnText} · 将军 · ${stepText}`
-    : `${turnText} · ${stepText}`;
+  const winText =
+    snapshot.value.winner === Side.RED
+      ? '红方胜'
+      : snapshot.value.winner === Side.BLACK
+        ? '黑方胜'
+        : '和棋';
+  return `${winText}（${gameOverReasonLabel(snapshot.value.game_over_reason)}）`;
 });
 
 const visibleShopItems = computed<SkinItem[]>(() => {
@@ -433,6 +713,57 @@ const visibleShopItems = computed<SkinItem[]>(() => {
   }
   return shopItems.value.filter((item) => item.category === shopCategory.value);
 });
+
+const ownedPieceSkins = computed<SkinItem[]>(() => {
+  const owned = shopItems.value.filter(
+    (item) => item.category === SkinCategory.PIECE && item.owned,
+  );
+  if (owned.length > 0) {
+    return owned;
+  }
+  const fallbackMeta = PIECE_SKINS[DEFAULT_PIECE_SKIN_ID];
+  return [
+    {
+      skin_id: DEFAULT_PIECE_SKIN_ID,
+      name: fallbackMeta?.name ?? '传统檀木棋子',
+      category: SkinCategory.PIECE,
+      price_points: 0,
+      asset_key: fallbackMeta?.assetKey ?? 'piece_classic_wood',
+      owned: true,
+      equipped: true,
+    },
+  ];
+});
+
+const effectiveAiPieceSkinId = computed<number>(() => {
+  const chosen = aiPieceSkinId.value;
+  if (
+    chosen > 0 &&
+    ownedPieceSkins.value.some((item) => item.skin_id === chosen)
+  ) {
+    return chosen;
+  }
+  return mySkins.value.piece_skin_id || DEFAULT_PIECE_SKIN_ID;
+});
+
+function selectAiPieceSkin(skinId: number, skinName: string): void {
+  aiPieceSkinId.value = skinId;
+  try {
+    localStorage.setItem(STORAGE_AI_PIECE_SKIN_KEY, String(skinId));
+  } catch {
+    // Ignore storage quota errors.
+  }
+  showAiSkinPicker.value = false;
+  redrawBoard();
+  showToast(`AI 棋子已切换为「${skinName}」`);
+}
+
+function toggleAiSkinPicker(): void {
+  showAiSkinPicker.value = !showAiSkinPicker.value;
+  if (showAiSkinPicker.value && loggedIn.value && shopItems.value.length === 0) {
+    requestShopList();
+  }
+}
 
 const activeBoardSkinId = computed<number>(() => {
   if (snapshot.value) {
@@ -453,6 +784,9 @@ const activeBoardSkinId = computed<number>(() => {
 });
 
 const redPieceSkinId = computed<number>(() => {
+  if (snapshot.value && snapshot.value.red_player.uid < 0) {
+    return effectiveAiPieceSkinId.value;
+  }
   if (snapshot.value?.red_player.skins?.piece_skin_id) {
     return snapshot.value.red_player.skins.piece_skin_id;
   }
@@ -460,6 +794,9 @@ const redPieceSkinId = computed<number>(() => {
 });
 
 const blackPieceSkinId = computed<number>(() => {
+  if (snapshot.value && snapshot.value.black_player.uid < 0) {
+    return effectiveAiPieceSkinId.value;
+  }
   if (snapshot.value?.black_player.skins?.piece_skin_id) {
     return snapshot.value.black_player.skins.piece_skin_id;
   }
@@ -489,7 +826,7 @@ const settlementSummary = computed(() => {
         ? over.black_points_reward ?? 0
         : 0;
   const rewardPart = myReward > 0 ? ` · 积分 +${myReward}` : '';
-  return `${winText}（${reasonText}） · ELO ${formatSignedDelta(myDelta)}${rewardPart}`;
+  return `${winText}（${reasonText}） · 棋力 ${formatSignedDelta(myDelta)}${rewardPart}`;
 });
 
 const showConnectionBanner = computed(
@@ -552,8 +889,54 @@ const displayPieces = computed<VisiblePiece[]>(() => {
   return next;
 });
 
+const currentReplayFrame = computed<ReplayFrame | null>(() => {
+  if (!activeReplay.value) return null;
+  const idx = Math.max(
+    0,
+    Math.min(replayStepIndex.value, activeReplay.value.frames.length - 1),
+  );
+  return activeReplay.value.frames[idx] ?? null;
+});
+
+const currentReplayNextMove = computed<Move | null>(() => {
+  if (!activeReplay.value) return null;
+  return activeReplay.value.frames[replayStepIndex.value + 1]?.move ?? null;
+});
+
+const currentReplayAnalysis = computed<StepAnalysis | null>(() => {
+  if (!activeReplay.value) return null;
+  return activeReplay.value.analysis?.[replayStepIndex.value] ?? null;
+});
+
 function redrawBoard(): void {
   if (!renderer) return;
+  if (activeReplay.value && currentReplayFrame.value) {
+    const frame = currentReplayFrame.value;
+    const replayPerspective =
+      activeReplay.value.mySide === Side.BLACK
+        ? manualFlip.value
+          ? Side.RED
+          : Side.BLACK
+        : manualFlip.value
+          ? Side.BLACK
+          : Side.RED;
+    renderer.render({
+      pieces: frame.pieces,
+      selected: null,
+      lastMove: frame.move,
+      hintMove: currentReplayAnalysis.value
+        ? {
+            from: currentReplayAnalysis.value.from,
+            to: currentReplayAnalysis.value.to,
+          }
+        : null,
+      perspective: replayPerspective,
+      boardSkinId: activeBoardSkinId.value,
+      redPieceSkinId: redPieceSkinId.value,
+      blackPieceSkinId: blackPieceSkinId.value,
+    });
+    return;
+  }
   if (!snapshot.value) {
     renderer.drawEmptyBoard(perspective.value, activeBoardSkinId.value);
     return;
@@ -562,9 +945,8 @@ function redrawBoard(): void {
     pieces: displayPieces.value,
     selected: selectedPos.value,
     lastMove: lastMove.value,
+    hintMove: hintMove.value,
     perspective: perspective.value,
-    isCheck: isCheck.value,
-    checkedSide: snapshot.value.current_turn,
     boardSkinId: activeBoardSkinId.value,
     redPieceSkinId: redPieceSkinId.value,
     blackPieceSkinId: blackPieceSkinId.value,
@@ -636,12 +1018,38 @@ function handleEnvelope(env: WsEnvelope): void {
     }
     if (env.cmd === CmdId.MATCH_START_RESP) {
       isMatching.value = false;
-      pendingNewPvE.value = false;
       pendingOptimisticMove.value = null;
       stopMatchTimer();
     }
     if (env.cmd === CmdId.SHOP_BUY_REQ || env.cmd === CmdId.SHOP_BUY_RESP) {
       pendingOrderNos.value = {};
+    }
+    if (env.cmd === CmdId.HINT_REQ || env.cmd === CmdId.HINT_RESP) {
+      isRequestingHint.value = false;
+      pendingHintContext.value = null;
+    }
+    if (env.cmd === CmdId.DRAW_OFFER_REQ || env.cmd === CmdId.DRAW_OFFER_RESP) {
+      isOfferingDraw.value = false;
+    }
+    if (env.cmd === CmdId.UNDO_REQ || env.cmd === CmdId.ROOM_SNAPSHOT_NOTIFY) {
+      pendingUndoRequest.value = false;
+    }
+    if (
+      env.cmd === CmdId.ROOM_SNAPSHOT_REQ ||
+      env.cmd === CmdId.ROOM_SNAPSHOT_NOTIFY
+    ) {
+      settlePendingRoomRestore();
+    }
+    if (env.cmd === CmdId.UPDATE_PROFILE_REQ || env.cmd === CmdId.UPDATE_PROFILE_RESP) {
+      isUpdatingProfile.value = false;
+    }
+    if (env.cmd === CmdId.ANALYZE_REQ || env.cmd === CmdId.ANALYZE_RESP) {
+      isAnalyzingStep.value = false;
+      if (pendingAnalyzeWaiter) {
+        const waiter = pendingAnalyzeWaiter;
+        pendingAnalyzeWaiter = null;
+        waiter.resolve(null);
+      }
     }
     if (
       (env.cmd === CmdId.MOVE_BROADCAST || env.cmd === CmdId.MOVE_REQ) &&
@@ -667,11 +1075,23 @@ function handleEnvelope(env: WsEnvelope): void {
       const data = env.payload as LoginResp;
       myUid.value = data.uid;
       myNickname.value = data.nickname;
+      myAvatarId.value = data.avatar_id || '';
+      remainingRenames.value = data.remaining_renames ?? 5;
+      renameInput.value = data.nickname;
+      savedReplays.value = loadUserReplays(data.uid);
       myToken.value = data.token;
       myElo.value = data.elo;
       myRankTitle.value = data.rank_title;
       myWins.value = data.wins;
       myLosses.value = data.losses;
+      myDraws.value = data.draws ?? 0;
+      myPvEStats.value = data.pve_stats
+        ? {
+            easy: { ...data.pve_stats.easy },
+            medium: { ...data.pve_stats.medium },
+            master: { ...data.pve_stats.master },
+          }
+        : emptyPvEStats();
       myPoints.value = data.points ?? DEFAULT_INITIAL_POINTS;
       if (data.skins) {
         mySkins.value = { ...data.skins };
@@ -685,8 +1105,23 @@ function handleEnvelope(env: WsEnvelope): void {
       redrawBoard();
       if (data.room_id) {
         joinRoomIdInput.value = data.room_id;
-        wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, { room_id: data.room_id });
+        void restoreActiveRoomOnLogin(data.room_id);
       }
+      break;
+    }
+
+    case CmdId.UPDATE_PROFILE_RESP: {
+      const resp = env.payload as UpdateProfileResp;
+      isUpdatingProfile.value = false;
+      const nickChanged = resp.nickname !== myNickname.value;
+      myNickname.value = resp.nickname;
+      renameInput.value = resp.nickname;
+      nicknameInput.value = resp.nickname;
+      myAvatarId.value = resp.avatar_id || '';
+      remainingRenames.value = resp.remaining_renames;
+      sessionStorage.setItem(STORAGE_NICKNAME_KEY, resp.nickname);
+      requestLeaderboard();
+      showToast(nickChanged ? '昵称已更新' : '头像已更新');
       break;
     }
 
@@ -715,9 +1150,14 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.MATCH_FOUND_NOTIFY: {
       const found = env.payload as MatchFoundNotify;
+      currentView.value = 'game';
       isMatching.value = false;
-      pendingNewPvE.value = false;
       pendingOptimisticMove.value = null;
+      pendingUndoRequest.value = false;
+      hintMove.value = null;
+      isRequestingHint.value = false;
+      pendingHintContext.value = null;
+      isOfferingDraw.value = false;
       stopMatchTimer();
       lastMove.value = null;
       isCheck.value = false;
@@ -734,10 +1174,6 @@ function handleEnvelope(env: WsEnvelope): void {
       const msg = env.payload as ChatBroadcast;
       if (msg.channel === ChatChannel.ROOM) {
         roomMessages.value = [...roomMessages.value, msg].slice(
-          -MAX_CHAT_HISTORY,
-        );
-      } else {
-        worldMessages.value = [...worldMessages.value, msg].slice(
           -MAX_CHAT_HISTORY,
         );
       }
@@ -762,36 +1198,178 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.ROOM_SNAPSHOT_NOTIFY: {
       const snap = env.payload as RoomSnapshot;
+      const isRestoringThisRoom =
+        pendingRoomRestoreId !== null && pendingRoomRestoreId === snap.room_id;
+      const deferGameView = isRestoringThisRoom || isPreloadingAssets.value;
+      if (!deferGameView) {
+        currentView.value = 'game';
+      }
+      const prevPieces = snapshot.value?.pieces ?? [];
       const prevMoveCount = snapshot.value?.move_count ?? 0;
       const isNewRoom =
-        !snapshot.value || snapshot.value.room_id !== snap.room_id;
-      const isUndoReset = !isNewRoom && snap.move_count < prevMoveCount;
+        !snapshot.value ||
+        snapshot.value.room_id !== snap.room_id ||
+        (Boolean(snap.match_id) &&
+          Boolean(snapshot.value.match_id) &&
+          snapshot.value.match_id !== snap.match_id);
+      const isUndoReset =
+        !isNewRoom &&
+        pendingUndoRequest.value &&
+        snap.move_count < prevMoveCount;
+      pendingUndoRequest.value = false;
       snapshot.value = snap;
       pendingOptimisticMove.value = null;
+      hintMove.value = null;
+      isRequestingHint.value = false;
+      pendingHintContext.value = null;
       if (snap.match_id) {
         lastMatchId.value = snap.match_id;
       }
       selectedPos.value = null;
       syncClocksFromSnapshot(snap);
-      if (isNewRoom || isUndoReset) {
+      if (isNewRoom) {
+        exitReplay();
+        activeGameFrames.value = [
+          {
+            moveNumber: snap.move_count,
+            turn: snap.current_turn,
+            move: null,
+            pieces: snap.pieces.map((p) => ({ ...p })),
+          },
+        ];
         renderer?.cancelAnimations();
         lastMove.value = null;
         isCheck.value = false;
-      }
-      if (isNewRoom) {
         roomMessages.value = [];
         lastSettlement.value = null;
         if (activeDrawer.value === 'create' || activeDrawer.value === 'join') {
           activeDrawer.value = null;
         }
       } else if (isUndoReset) {
+        if (activeGameFrames.value.length > snap.move_count + 1) {
+          activeGameFrames.value = activeGameFrames.value.slice(
+            0,
+            snap.move_count + 1,
+          );
+        }
+        lastMove.value = null;
+        isCheck.value = false;
+        const prevById = new Map<number, VisiblePiece>();
+        for (const p of prevPieces) {
+          prevById.set(p.piece_id, p);
+        }
+        const undoMoves: UndoMoveItem[] = [];
+        const undoRevived: UndoReviveItem[] = [];
+        for (const after of snap.pieces) {
+          const before = prevById.get(after.piece_id);
+          if (!before) {
+            undoRevived.push({ piece: { ...after } });
+            continue;
+          }
+          if (
+            before.row !== after.row ||
+            before.col !== after.col ||
+            before.is_hidden !== after.is_hidden
+          ) {
+            undoMoves.push({
+              from: { row: before.row, col: before.col },
+              to: { row: after.row, col: after.col },
+              side: after.side,
+              beforeType: before.type,
+              beforeIsHidden: before.is_hidden,
+              afterType: after.type,
+              afterIsHidden: after.is_hidden,
+              rehide: !before.is_hidden && after.is_hidden,
+            });
+          }
+        }
+        // Stagger opponent (AI) returning first, then player's piece
+        undoMoves.sort((a, b) => {
+          const aOwn = a.side === mySide.value ? 1 : 0;
+          const bOwn = b.side === mySide.value ? 1 : 0;
+          return aOwn - bOwn;
+        });
+        undoMoves.forEach((m, idx) => {
+          m.delayMs = idx * 65;
+        });
+        undoRevived.forEach((r, idx) => {
+          r.delayMs = idx * 45;
+        });
+        if (undoMoves.length > 0 || undoRevived.length > 0) {
+          renderer?.animateUndo({ moves: undoMoves, revived: undoRevived });
+        } else {
+          renderer?.cancelAnimations();
+        }
         soundEngine.playSelect();
         showToast('已悔棋');
       }
       if (snap.state !== RoomState.PLAYING) {
         isCheck.value = false;
       }
-      redrawBoard();
+      if (isRestoringThisRoom) {
+        settlePendingRoomRestore();
+      }
+      if (!deferGameView) {
+        redrawBoard();
+      }
+      break;
+    }
+
+    case CmdId.HINT_RESP: {
+      const resp = env.payload as HintResp;
+      const pending = pendingHintContext.value;
+      const snap = snapshot.value;
+      const matchesCurrentTurn =
+        pending !== null &&
+        snap !== null &&
+        snap.room_id === resp.room_id &&
+        pending.roomId === resp.room_id &&
+        pending.moveCount === snap.move_count &&
+        (resp.move_count === undefined || resp.move_count === snap.move_count) &&
+        snap.state === RoomState.PLAYING &&
+        isMyTurn.value;
+
+      if (matchesCurrentTurn) {
+        isRequestingHint.value = false;
+        pendingHintContext.value = null;
+        hintMove.value = {
+          from: { ...resp.from },
+          to: { ...resp.to },
+        };
+        soundEngine.playSelect();
+        redrawBoard();
+      } else if (!pending) {
+        isRequestingHint.value = false;
+      }
+      break;
+    }
+
+    case CmdId.DRAW_OFFER_RESP: {
+      const resp = env.payload as DrawOfferResp;
+      isOfferingDraw.value = false;
+      if (resp.accepted) {
+        showToast(resp.message || 'AI 同意和棋');
+      } else {
+        showToast(resp.message || 'AI 评估当前占优，婉拒了你的和棋请求');
+      }
+      break;
+    }
+
+    case CmdId.ANALYZE_RESP: {
+      const resp = env.payload as AnalyzeResp;
+      const analysis: StepAnalysis = {
+        from: { ...resp.from },
+        to: { ...resp.to },
+        winrateEstimate: resp.winrate_estimate,
+      };
+      if (
+        pendingAnalyzeWaiter &&
+        (!resp.request_id || resp.request_id === pendingAnalyzeWaiter.requestId)
+      ) {
+        const waiter = pendingAnalyzeWaiter;
+        pendingAnalyzeWaiter = null;
+        waiter.resolve(analysis);
+      }
       break;
     }
 
@@ -800,6 +1378,11 @@ function handleEnvelope(env: WsEnvelope): void {
       const movedPiece = bc.snapshot.pieces.find(
         (p) => p.row === bc.move.to.row && p.col === bc.move.to.col,
       );
+      const prevCapturedPiece = bc.captured
+        ? snapshot.value?.pieces.find(
+            (p) => p.row === bc.move.to.row && p.col === bc.move.to.col,
+          ) ?? null
+        : null;
       const opt = pendingOptimisticMove.value;
       const matchedOptimistic =
         opt !== null &&
@@ -819,6 +1402,8 @@ function handleEnvelope(env: WsEnvelope): void {
             finalType: movedPiece.type,
             revealed: bc.revealed,
             finalIsHidden: movedPiece.is_hidden,
+            captured: bc.captured,
+            capturedPiece: prevCapturedPiece,
           });
         } else {
           renderer.animateMove({
@@ -828,22 +1413,41 @@ function handleEnvelope(env: WsEnvelope): void {
             finalType: movedPiece.type,
             revealed: bc.revealed,
             finalIsHidden: movedPiece.is_hidden,
+            captured: bc.captured,
+            capturedPiece: prevCapturedPiece,
           });
         }
       }
 
       snapshot.value = bc.snapshot;
+      activeGameFrames.value = [
+        ...activeGameFrames.value,
+        {
+          moveNumber: bc.snapshot.move_count,
+          turn: bc.snapshot.current_turn,
+          move: { from: { ...bc.move.from }, to: { ...bc.move.to } },
+          pieces: bc.snapshot.pieces.map((p) => ({ ...p })),
+          revealed: bc.revealed,
+          captured: bc.captured,
+          actorSide: movedPiece?.side,
+        },
+      ];
       if (bc.snapshot.match_id) {
         lastMatchId.value = bc.snapshot.match_id;
       }
       lastMove.value = bc.move;
       selectedPos.value = null;
+      hintMove.value = null;
+      isRequestingHint.value = false;
+      pendingHintContext.value = null;
       isCheck.value = bc.is_check;
       syncClocksFromSnapshot(bc.snapshot);
       redrawBoard();
 
       if (bc.captured) {
         soundEngine.playCapture();
+      } else if (bc.revealed) {
+        soundEngine.playFlip();
       } else {
         soundEngine.playMove();
       }
@@ -856,6 +1460,10 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.GAME_OVER_NOTIFY: {
       const over = env.payload as GameOverNotify;
       pendingOptimisticMove.value = null;
+      hintMove.value = null;
+      isRequestingHint.value = false;
+      pendingHintContext.value = null;
+      isOfferingDraw.value = false;
       isCheck.value = false;
       lastSettlement.value = over;
       if (over.match_id) {
@@ -877,8 +1485,16 @@ function handleEnvelope(env: WsEnvelope): void {
         if (over.red_points !== undefined && over.red_points > 0) {
           myPoints.value = over.red_points;
         }
+        if (over.red_pve_stats) {
+          myPvEStats.value = {
+            easy: { ...over.red_pve_stats.easy },
+            medium: { ...over.red_pve_stats.medium },
+            master: { ...over.red_pve_stats.master },
+          };
+        }
         if (over.winner === Side.RED) myWins.value += 1;
         else if (over.winner === Side.BLACK) myLosses.value += 1;
+        else myDraws.value += 1;
       } else if (myUid.value === over.black_uid) {
         if (over.black_elo !== undefined) {
           myElo.value = over.black_elo;
@@ -886,16 +1502,67 @@ function handleEnvelope(env: WsEnvelope): void {
         if (over.black_points !== undefined && over.black_points > 0) {
           myPoints.value = over.black_points;
         }
+        if (over.black_pve_stats) {
+          myPvEStats.value = {
+            easy: { ...over.black_pve_stats.easy },
+            medium: { ...over.black_pve_stats.medium },
+            master: { ...over.black_pve_stats.master },
+          };
+        }
         if (over.winner === Side.BLACK) myWins.value += 1;
         else if (over.winner === Side.RED) myLosses.value += 1;
+        else myDraws.value += 1;
+      }
+      if (over.winner !== Side.NONE) {
+        const isMyWin =
+          (myUid.value === over.red_uid && over.winner === Side.RED) ||
+          (myUid.value === over.black_uid && over.winner === Side.BLACK);
+        const isMyLoss =
+          (myUid.value === over.red_uid && over.winner === Side.BLACK) ||
+          (myUid.value === over.black_uid && over.winner === Side.RED);
+        if (isMyWin) {
+          soundEngine.playWin();
+        } else if (isMyLoss) {
+          soundEngine.playLose();
+        }
       }
       requestLeaderboard();
       requestShopList();
-      redrawBoard();
-      if (pendingNewPvE.value) {
-        pendingNewPvE.value = false;
-        handleStartPvE();
+      if (myUid.value > 0 && snapshot.value && activeGameFrames.value.length > 0) {
+        const snap = snapshot.value;
+        const myGameSide: SideValue =
+          snap.red_player.uid === myUid.value
+            ? Side.RED
+            : snap.black_player.uid === myUid.value
+              ? Side.BLACK
+              : Side.RED;
+        const oppName =
+          myGameSide === Side.RED
+            ? snap.black_player.nickname || '对手'
+            : snap.red_player.nickname || '对手';
+        const saved: SavedReplay = {
+          id: over.match_id || `${over.room_id}-${Date.now()}`,
+          uid: myUid.value,
+          opponentName: oppName,
+          isPvE: isPvERoom.value,
+          aiDifficulty: isPvERoom.value ? selectedAiDifficulty.value : undefined,
+          mySide: myGameSide,
+          winner: over.winner,
+          reason: over.reason,
+          totalMoves: snap.move_count,
+          finishedAtMs: Date.now(),
+          frames: activeGameFrames.value.map((f) => ({
+            ...f,
+            move: f.move
+              ? { from: { ...f.move.from }, to: { ...f.move.to } }
+              : null,
+            pieces: f.pieces.map((p) => ({ ...p })),
+          })),
+          analysis: {},
+        };
+        savedReplays.value = saveUserReplay(saved);
       }
+      redrawBoard();
       break;
     }
 
@@ -940,8 +1607,11 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.KICK_OUT_NOTIFY: {
       loggedIn.value = false;
       isMatching.value = false;
-      pendingNewPvE.value = false;
       pendingOptimisticMove.value = null;
+      hintMove.value = null;
+      isRequestingHint.value = false;
+      pendingHintContext.value = null;
+      isOfferingDraw.value = false;
       stopMatchTimer();
       connNotice.value = env.message || '账号已在其他设备登录';
       break;
@@ -955,8 +1625,11 @@ const wsClient = new WsClient({
     connNotice.value = status === 'connected' ? '' : detail || '';
     if (status === 'disconnected') {
       isMatching.value = false;
-      pendingNewPvE.value = false;
       pendingOptimisticMove.value = null;
+      hintMove.value = null;
+      isRequestingHint.value = false;
+      pendingHintContext.value = null;
+      isOfferingDraw.value = false;
       stopMatchTimer();
       return;
     }
@@ -978,6 +1651,7 @@ function handleLogin(): void {
   myNickname.value = nick;
   myToken.value = '';
   sessionStorage.removeItem(STORAGE_JWT_KEY);
+  accountSubPanel.value = null;
   if (!wsClient.isOpen()) {
     wsClient.connect(defaultWsUrl);
     return;
@@ -985,18 +1659,156 @@ function handleLogin(): void {
   wsClient.send(CmdId.LOGIN_REQ, { nickname: nick });
 }
 
+function handleLogout(): void {
+  loggedIn.value = false;
+  myUid.value = 0;
+  myToken.value = '';
+  myAvatarId.value = '';
+  myWins.value = 0;
+  myLosses.value = 0;
+  myDraws.value = 0;
+  myPvEStats.value = emptyPvEStats();
+  isMatching.value = false;
+  stopMatchTimer();
+  snapshot.value = null;
+  lastSettlement.value = null;
+  roomMessages.value = [];
+  accountSubPanel.value = null;
+  sessionStorage.removeItem(STORAGE_JWT_KEY);
+  sessionStorage.removeItem(STORAGE_NICKNAME_KEY);
+  wsClient.disconnect();
+  showToast('已退出登录');
+}
+
 function ensureLoggedIn(): boolean {
   if (loggedIn.value) return true;
   if (isFullscreen.value) {
     exitFullscreen();
   }
-  activeDrawer.value = 'account';
+  openAccountPopover(null);
   showToast('请先登录账号');
   return false;
 }
 
-function handleStartMatch(): void {
+function goHome(): void {
+  openNavMode.value = null;
+  if (isFullscreen.value) {
+    exitFullscreen();
+  }
+  currentView.value = 'home';
+}
+
+function enterGameLobby(): void {
+  openNavMode.value = null;
+  currentView.value = 'game';
+  void nextTick(() => {
+    redrawBoard();
+  });
+}
+
+let activePreloadOps = 0;
+
+async function ensureAssetsPreloaded(extraWait?: Promise<void>): Promise<void> {
+  if (isAssetsPreloaded() && !extraWait) {
+    return;
+  }
+  activePreloadOps += 1;
+  isPreloadingAssets.value = true;
+  if (!showPreloadOverlay.value && preloadOverlayTimer === null) {
+    preloadOverlayTimer = window.setTimeout(() => {
+      preloadOverlayTimer = null;
+      if (activePreloadOps > 0 && !unmounted) {
+        showPreloadOverlay.value = true;
+      }
+    }, PRELOAD_OVERLAY_DELAY_MS);
+  }
+  try {
+    const assetTask = isAssetsPreloaded()
+      ? Promise.resolve()
+      : preloadAllGameAssets(
+          (progress) => {
+            preloadProgress.value = progress;
+          },
+          {
+            boardSkinId: activeBoardSkinId.value,
+            pieceSkinIds: [redPieceSkinId.value, blackPieceSkinId.value],
+          },
+        );
+    await Promise.all([assetTask, extraWait ?? Promise.resolve()]);
+    if (activePreloadOps === 1) {
+      clearPreloadOverlayTimer();
+      if (showPreloadOverlay.value && !unmounted) {
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 140);
+        });
+      }
+    }
+  } finally {
+    activePreloadOps = Math.max(0, activePreloadOps - 1);
+    if (activePreloadOps === 0) {
+      clearPreloadOverlayTimer();
+      isPreloadingAssets.value = false;
+      showPreloadOverlay.value = false;
+    }
+  }
+}
+
+async function restoreActiveRoomOnLogin(roomId: string): Promise<void> {
+  settlePendingRoomRestore();
+  pendingRoomRestoreId = roomId;
+  const snapshotReady = new Promise<void>((resolve) => {
+    resolvePendingRoomRestore = resolve;
+    pendingRoomRestoreTimer = window.setTimeout(() => {
+      settlePendingRoomRestore();
+    }, ROOM_RESTORE_TIMEOUT_MS);
+  });
+  wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, { room_id: roomId });
+  await ensureAssetsPreloaded(snapshotReady);
+  if (unmounted) return;
+  enterGameLobby();
+}
+
+async function enterGameLobbyWithPreload(): Promise<void> {
+  openNavMode.value = null;
+  await ensureAssetsPreloaded();
+  if (unmounted) return;
+  enterGameLobby();
+}
+
+async function handlePvEEntryWithPreload(): Promise<void> {
+  openNavMode.value = null;
+  if (isPreloadingAssets.value) return;
+  if (isMatching.value) {
+    showToast('请先取消当前匹配');
+    return;
+  }
+  if (hasActiveRoom.value && !isPvERoom.value) {
+    showToast('排位对局进行中，请先结束当前对局');
+    return;
+  }
+  await ensureAssetsPreloaded();
+  if (unmounted) return;
+  enterGameLobby();
   if (!ensureLoggedIn()) return;
+  handleStartPvE();
+}
+
+function toggleNavMode(mode: NavModeKey): void {
+  openNavMode.value = openNavMode.value === mode ? null : mode;
+}
+
+function handleComingSoon(modeLabel: string, subLabel: string): void {
+  openNavMode.value = null;
+  showToast(`${modeLabel}·${subLabel} 敬请期待`);
+}
+
+async function handleStartMatch(): Promise<void> {
+  openNavMode.value = null;
+  if (!ensureLoggedIn()) return;
+  if (isMatching.value || hasActiveRoom.value) return;
+  await ensureAssetsPreloaded();
+  if (unmounted) return;
+  enterGameLobby();
   if (isMatching.value || hasActiveRoom.value) return;
   wsClient.send(CmdId.MATCH_START_REQ, {
     mode: GameMode.JIEQI,
@@ -1005,49 +1817,106 @@ function handleStartMatch(): void {
 }
 
 function handleStartPvE(): void {
+  openNavMode.value = null;
   if (!ensureLoggedIn()) return;
-  if (isMatching.value || hasActiveRoom.value) return;
+  if (isMatching.value) return;
+  if (hasActiveRoom.value && !isPvERoom.value) return;
+  pendingUndoRequest.value = false;
   lastMove.value = null;
+  hintMove.value = null;
+  isRequestingHint.value = false;
+  pendingHintContext.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
+  selectedPos.value = null;
+  pendingOptimisticMove.value = null;
   wsClient.send(CmdId.MATCH_START_REQ, {
     mode: GameMode.JIEQI,
     match_type: MatchType.PVE_AI,
     ai_difficulty: selectedAiDifficulty.value,
+    preferred_side: preferredPvESide.value,
   });
 }
 
+function handleTogglePreferredSide(): void {
+  const nextSide: SideValue =
+    preferredPvESide.value === Side.RED ? Side.BLACK : Side.RED;
+  preferredPvESide.value = nextSide;
+  manualFlip.value = false;
+  try {
+    localStorage.setItem(STORAGE_PVE_SIDE_KEY, String(nextSide));
+  } catch {
+    // Ignore storage quota errors.
+  }
+  const label = nextSide === Side.RED ? '执红先手' : '执黑后手';
+  if (isPvERoom.value && hasActiveRoom.value && !isMatching.value) {
+    showToast(`已切换为${label}，正在重新开局`);
+    void handlePvEEntryWithPreload();
+  } else {
+    showToast(`已切换为${label}`);
+  }
+}
+
 function handleNewPvEGame(): void {
-  if (!ensureLoggedIn()) return;
-  if (isMatching.value) {
-    showToast('请先取消当前匹配');
-    return;
-  }
-  if (!hasActiveRoom.value) {
-    handleStartPvE();
-    return;
-  }
-  if (isPvERoom.value && snapshot.value) {
-    pendingNewPvE.value = true;
-    wsClient.send(CmdId.RESIGN_REQ, { room_id: snapshot.value.room_id });
-    return;
-  }
-  showToast('排位对局进行中，请先结束当前对局');
+  void handlePvEEntryWithPreload();
 }
 
 function handleUndo(): void {
   if (!snapshot.value || !canUndo.value) return;
+  hintMove.value = null;
+  isRequestingHint.value = false;
+  pendingHintContext.value = null;
+  pendingUndoRequest.value = true;
   wsClient.send(CmdId.UNDO_REQ, { room_id: snapshot.value.room_id });
 }
 
+function handleOfferDraw(): void {
+  if (!snapshot.value || !canOfferDraw.value) return;
+  isOfferingDraw.value = true;
+  wsClient.send(CmdId.DRAW_OFFER_REQ, { room_id: snapshot.value.room_id });
+}
+
+async function checkAppVersion(): Promise<void> {
+  if (!CURRENT_APP_VERSION) return;
+  try {
+    const resp = await fetch(`/version.json?t=${Date.now()}`, {
+      cache: 'no-store',
+    });
+    if (!resp.ok) return;
+    const data = (await resp.json()) as { version?: string };
+    if (data.version && data.version !== CURRENT_APP_VERSION) {
+      updateAvailable.value = true;
+    }
+  } catch {
+    // Ignore transient network failures during background version check.
+  }
+}
+
+function handleVisibilityChange(): void {
+  if (document.visibilityState === 'visible') {
+    void checkAppVersion();
+  }
+}
+
+function reloadForUpdate(): void {
+  window.location.reload();
+}
+
 function handleCancelMatch(): void {
+  openNavMode.value = null;
   if (!loggedIn.value || !isMatching.value) return;
   wsClient.send(CmdId.MATCH_CANCEL_REQ, {});
 }
 
-function handleCreateRoom(): void {
+async function handleCreateRoom(): Promise<void> {
   if (!ensureLoggedIn()) return;
+  await ensureAssetsPreloaded();
+  if (unmounted) return;
+  enterGameLobby();
   lastMove.value = null;
+  hintMove.value = null;
+  isRequestingHint.value = false;
+  pendingHintContext.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
   wsClient.send(CmdId.ROOM_CREATE_REQ, {
@@ -1056,14 +1925,20 @@ function handleCreateRoom(): void {
   });
 }
 
-function handleJoinRoom(): void {
+async function handleJoinRoom(): Promise<void> {
   if (!ensureLoggedIn()) return;
   const rid = joinRoomIdInput.value.trim();
   if (!rid) {
     showToast('请输入房间号');
     return;
   }
+  await ensureAssetsPreloaded();
+  if (unmounted) return;
+  enterGameLobby();
   lastMove.value = null;
+  hintMove.value = null;
+  isRequestingHint.value = false;
+  pendingHintContext.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
   wsClient.send(CmdId.ROOM_JOIN_REQ, { room_id: rid });
@@ -1071,7 +1946,6 @@ function handleJoinRoom(): void {
 
 function handleResign(): void {
   if (!snapshot.value || snapshot.value.state !== RoomState.PLAYING) return;
-  pendingNewPvE.value = false;
   wsClient.send(CmdId.RESIGN_REQ, { room_id: snapshot.value.room_id });
 }
 
@@ -1079,22 +1953,355 @@ function handleSendChat(): void {
   if (!ensureLoggedIn()) return;
   const content = chatInput.value.trim();
   if (!content) return;
-  if (activeChatChannel.value === ChatChannel.ROOM && !hasActiveRoom.value) {
-    showToast('当前不在活跃房间中');
+  if (!hasActiveRoom.value || !snapshot.value) {
+    showToast('进入对局房间后即可与对手聊天');
     return;
   }
   wsClient.send(CmdId.CHAT_SEND_REQ, {
-    channel: activeChatChannel.value,
-    room_id:
-      activeChatChannel.value === ChatChannel.ROOM
-        ? snapshot.value?.room_id
-        : undefined,
+    channel: ChatChannel.ROOM,
+    room_id: snapshot.value.room_id,
     content,
   });
   chatInput.value = '';
 }
 
+function isBotChatSender(msg: ChatBroadcast): boolean {
+  return (
+    msg.sender_uid < 0 || (isPvERoom.value && msg.sender_uid !== myUid.value)
+  );
+}
+
+function chatAvatarInitial(msg: ChatBroadcast): string {
+  const nick = (msg.sender_nickname || '').trim();
+  return nick ? nick.slice(0, 1) : '棋';
+}
+
+function triggerAvatarUpload(): void {
+  if (!loggedIn.value || isUpdatingProfile.value) return;
+  isPickingAvatarFile.value = true;
+  clearAccountHoverTimer();
+  window.addEventListener(
+    'focus',
+    () => {
+      window.setTimeout(() => {
+        isPickingAvatarFile.value = false;
+      }, 300);
+    },
+    { once: true },
+  );
+  avatarFileInputRef.value?.click();
+}
+
+function encodeCroppedAvatar(canvas: HTMLCanvasElement): string | null {
+  const qualities = [0.82, 0.68, 0.55];
+  for (const q of qualities) {
+    let url = canvas.toDataURL('image/webp', q);
+    if (!url.startsWith('data:image/webp;base64,')) {
+      url = canvas.toDataURL('image/jpeg', q);
+    }
+    if (url.length <= MAX_AVATAR_DATA_URL_BYTES) {
+      return url;
+    }
+  }
+  const fallbackJpeg = canvas.toDataURL('image/jpeg', 0.45);
+  return fallbackJpeg.length <= MAX_AVATAR_DATA_URL_BYTES ? fallbackJpeg : null;
+}
+
+function handleAvatarFileChange(ev: Event): void {
+  isPickingAvatarFile.value = false;
+  const input = ev.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (input) {
+    input.value = '';
+  }
+  if (!file || !loggedIn.value || isUpdatingProfile.value) return;
+
+  const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+  if (!allowedTypes.has(file.type)) {
+    showToast('仅支持 PNG、JPG、WebP 格式图片');
+    return;
+  }
+  if (file.size > MAX_AVATAR_UPLOAD_BYTES) {
+    showToast('头像图片大小不能超过 2MB');
+    return;
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    URL.revokeObjectURL(objectUrl);
+    try {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (w <= 0 || h <= 0) {
+        showToast('图片尺寸无效，请重新选择');
+        return;
+      }
+      const side = Math.min(w, h);
+      const sx = Math.floor((w - side) / 2);
+      const sy = Math.floor((h - side) / 2);
+      const canvas = document.createElement('canvas');
+      canvas.width = AVATAR_CROP_SIZE;
+      canvas.height = AVATAR_CROP_SIZE;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        showToast('浏览器不支持图片裁剪');
+        return;
+      }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        img,
+        sx,
+        sy,
+        side,
+        side,
+        0,
+        0,
+        AVATAR_CROP_SIZE,
+        AVATAR_CROP_SIZE,
+      );
+      const dataUrl = encodeCroppedAvatar(canvas);
+      if (!dataUrl) {
+        showToast('压缩后图片仍然过大，请换一张图片');
+        return;
+      }
+      isUpdatingProfile.value = true;
+      wsClient.send(CmdId.UPDATE_PROFILE_REQ, { avatar_id: dataUrl });
+    } catch {
+      showToast('处理头像图片失败，请重试');
+    }
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(objectUrl);
+    showToast('无法读取所选图片，请重新选择');
+  };
+  img.src = objectUrl;
+}
+
+function handleRename(): void {
+  if (!loggedIn.value || isUpdatingProfile.value) return;
+  const nextNick = renameInput.value.trim();
+  if (nextNick.length < 2 || nextNick.length > 16) {
+    showToast('昵称长度需在 2~16 个字符之间');
+    return;
+  }
+  if (nextNick === myNickname.value) {
+    showToast('昵称未发生变化');
+    return;
+  }
+  if (remainingRenames.value <= 0) {
+    showToast('今日改名次数已用完（每日限 5 次）');
+    return;
+  }
+  isUpdatingProfile.value = true;
+  wsClient.send(CmdId.UPDATE_PROFILE_REQ, { nickname: nextNick });
+}
+
+async function enterReplay(replay: SavedReplay): Promise<void> {
+  if (isInPlayingMatch.value) {
+    showToast('对局进行中，请先结束当前对局再复盘');
+    return;
+  }
+  await ensureAssetsPreloaded();
+  if (unmounted) return;
+  stopBatchAnalysis();
+  activeReplay.value = {
+    ...replay,
+    analysis: { ...(replay.analysis || {}) },
+  };
+  replayStepIndex.value = 0;
+  enterGameLobby();
+  renderer?.cancelAnimations();
+  redrawBoard();
+}
+
+function exitReplay(): void {
+  if (!activeReplay.value) return;
+  stopBatchAnalysis();
+  activeReplay.value = null;
+  replayStepIndex.value = 0;
+  redrawBoard();
+}
+
+function setReplayStep(step: number): void {
+  if (!activeReplay.value) return;
+  const maxStep = Math.max(0, activeReplay.value.frames.length - 1);
+  replayStepIndex.value = Math.max(0, Math.min(step, maxStep));
+  redrawBoard();
+}
+
+function handleDeleteReplay(replayId: string): void {
+  if (myUid.value <= 0) return;
+  if (activeReplay.value?.id === replayId) {
+    exitReplay();
+  }
+  savedReplays.value = deleteUserReplay(myUid.value, replayId);
+  showToast('已删除该条复盘记录');
+}
+
+function requestStepAnalysis(
+  replay: SavedReplay,
+  stepIdx: number,
+): Promise<StepAnalysis | null> {
+  const frame = replay.frames[stepIdx];
+  if (!frame || !wsClient.isOpen() || !loggedIn.value) {
+    return Promise.resolve(null);
+  }
+  const requestId = `ana-${replay.id}-${stepIdx}-${Date.now()}`;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StepAnalysis | null): void => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      if (pendingAnalyzeWaiter?.requestId === requestId) {
+        pendingAnalyzeWaiter = null;
+      }
+      isAnalyzingStep.value = false;
+      resolve(res);
+    };
+    const timer = window.setTimeout(() => finish(null), 6_000);
+    pendingAnalyzeWaiter = { requestId, resolve: finish };
+    isAnalyzingStep.value = true;
+    wsClient.send(CmdId.ANALYZE_REQ, {
+      request_id: requestId,
+      mode: GameMode.JIEQI,
+      current_turn: frame.turn,
+      pieces: frame.pieces,
+    });
+  });
+}
+
+async function analyzeCurrentReplayStep(): Promise<void> {
+  if (!activeReplay.value || isAnalyzingStep.value || isBatchAnalyzing.value) {
+    return;
+  }
+  if (!ensureLoggedIn()) return;
+  const replay = activeReplay.value;
+  const stepIdx = replayStepIndex.value;
+  if (stepIdx >= replay.frames.length - 1) {
+    showToast('当前已是终局局面，请选择之前的步数分析');
+    return;
+  }
+  const res = await requestStepAnalysis(replay, stepIdx);
+  if (unmounted || !activeReplay.value || activeReplay.value.id !== replay.id) {
+    return;
+  }
+  if (!res) {
+    showToast('局面分析超时或失败，请重试');
+    return;
+  }
+  activeReplay.value = {
+    ...activeReplay.value,
+    analysis: {
+      ...(activeReplay.value.analysis || {}),
+      [stepIdx]: res,
+    },
+  };
+  savedReplays.value = updateReplayStepAnalysis(
+    myUid.value,
+    replay.id,
+    stepIdx,
+    res,
+  );
+  redrawBoard();
+}
+
+async function analyzeWholeReplay(): Promise<void> {
+  if (!activeReplay.value || isBatchAnalyzing.value) return;
+  if (!ensureLoggedIn()) return;
+  const replay = activeReplay.value;
+  const totalStepsToAnalyze = Math.max(0, replay.frames.length - 1);
+  if (totalStepsToAnalyze === 0) {
+    showToast('暂无可分析的走法');
+    return;
+  }
+  isBatchAnalyzing.value = true;
+  batchAnalyzeCancelled = false;
+  try {
+    for (let idx = 0; idx < totalStepsToAnalyze; idx++) {
+      if (
+        batchAnalyzeCancelled ||
+        unmounted ||
+        !activeReplay.value ||
+        activeReplay.value.id !== replay.id
+      ) {
+        break;
+      }
+      if (activeReplay.value.analysis?.[idx]) {
+        continue;
+      }
+      replayStepIndex.value = idx;
+      redrawBoard();
+      const res = await requestStepAnalysis(activeReplay.value, idx);
+      if (
+        batchAnalyzeCancelled ||
+        unmounted ||
+        !activeReplay.value ||
+        activeReplay.value.id !== replay.id
+      ) {
+        break;
+      }
+      if (res) {
+        activeReplay.value = {
+          ...activeReplay.value,
+          analysis: {
+            ...(activeReplay.value.analysis || {}),
+            [idx]: res,
+          },
+        };
+        savedReplays.value = updateReplayStepAnalysis(
+          myUid.value,
+          replay.id,
+          idx,
+          res,
+        );
+        redrawBoard();
+      }
+    }
+    if (!batchAnalyzeCancelled && !unmounted) {
+      showToast('整局 AI 逐手分析完成');
+    }
+  } finally {
+    isBatchAnalyzing.value = false;
+  }
+}
+
+function stopBatchAnalysis(): void {
+  batchAnalyzeCancelled = true;
+  isBatchAnalyzing.value = false;
+  isAnalyzingStep.value = false;
+  if (pendingAnalyzeWaiter) {
+    const waiter = pendingAnalyzeWaiter;
+    pendingAnalyzeWaiter = null;
+    waiter.resolve(null);
+  }
+}
+
+function replayResultLabel(r: SavedReplay): string {
+  if (r.winner === Side.NONE) return '和棋';
+  return r.winner === r.mySide ? '胜' : '负';
+}
+
+function replayDifficultyLabel(diff?: AiDifficultyValue): string {
+  if (diff === AiDifficulty.EASY) return '入门';
+  if (diff === AiDifficulty.MASTER) return '大师';
+  if (diff === AiDifficulty.MEDIUM) return '进阶';
+  return '排位';
+}
+
+function formatReplayDate(tsMs: number): string {
+  const d = new Date(tsMs);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
 function handleBoardClick(ev: MouseEvent): void {
+  if (activeReplay.value) return;
   if (!renderer || !snapshot.value) return;
   if (snapshot.value.state !== RoomState.PLAYING) return;
   if (pendingOptimisticMove.value) return;
@@ -1116,7 +2323,8 @@ function handleBoardClick(ev: MouseEvent): void {
       selectedPos.value.row === pos.row &&
       selectedPos.value.col === pos.col
     ) {
-      selectedPos.value = null;
+      soundEngine.playSelect();
+      renderer.retriggerSelectAnimation(pos);
       redrawBoard();
       return;
     }
@@ -1137,7 +2345,12 @@ function handleBoardClick(ev: MouseEvent): void {
       redrawBoard();
       return;
     }
+    const isCapture = Boolean(
+      clickedPiece && clickedPiece.side !== mySide.value,
+    );
     selectedPos.value = null;
+    hintMove.value = null;
+    isRequestingHint.value = false;
     pendingOptimisticMove.value = {
       from,
       to,
@@ -1149,6 +2362,8 @@ function handleBoardClick(ev: MouseEvent): void {
       side: movingPiece.side,
       type: movingPiece.type,
       isHidden: movingPiece.is_hidden,
+      captured: isCapture,
+      capturedPiece: isCapture && clickedPiece ? { ...clickedPiece } : null,
     });
     redrawBoard();
     wsClient.send(CmdId.MOVE_REQ, {
@@ -1193,9 +2408,10 @@ watch(perspective, () => {
   redrawBoard();
 });
 
-watch(hasActiveRoom, (active) => {
-  if (!active && activeChatChannel.value === ChatChannel.ROOM) {
-    activeChatChannel.value = ChatChannel.WORLD;
+watch(isInPlayingMatch, (playing, wasPlaying) => {
+  if (wasPlaying && !playing && updateAvailable.value) {
+    // Match just ended: re-surface the update banner as ready to apply.
+    updateBannerDismissed.value = false;
   }
 });
 
@@ -1206,8 +2422,16 @@ onMounted(() => {
     if (saved === 'light' || saved === 'dark') {
       initialTheme = saved;
     }
+    const savedAiSkin = Number(localStorage.getItem(STORAGE_AI_PIECE_SKIN_KEY));
+    if (Number.isInteger(savedAiSkin) && savedAiSkin > 0) {
+      aiPieceSkinId.value = savedAiSkin;
+    }
+    const savedSide = Number(localStorage.getItem(STORAGE_PVE_SIDE_KEY));
+    if (savedSide === Side.RED || savedSide === Side.BLACK) {
+      preferredPvESide.value = savedSide;
+    }
   } catch {
-    // Fallback to dark theme.
+    // Fallback to defaults.
   }
   applyTheme(initialTheme);
 
@@ -1233,7 +2457,13 @@ onMounted(() => {
   }
 
   document.addEventListener('fullscreenchange', handleFullscreenChange);
+  document.addEventListener('pointerdown', handleDocumentPointerDown);
+  document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('keydown', handleWindowKeyDown);
+
+  versionCheckTimer = window.setInterval(() => {
+    void checkAppVersion();
+  }, VERSION_CHECK_INTERVAL_MS);
 
   clockTimer = window.setInterval(() => {
     if (
@@ -1260,14 +2490,24 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
+  clearAccountHoverTimer();
+  clearPreloadOverlayTimer();
+  settlePendingRoomRestore();
+  stopBatchAnalysis();
   if (clockTimer !== null) {
     window.clearInterval(clockTimer);
   }
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
   }
+  if (versionCheckTimer !== null) {
+    window.clearInterval(versionCheckTimer);
+  }
   stopMatchTimer();
   document.removeEventListener('fullscreenchange', handleFullscreenChange);
+  document.removeEventListener('pointerdown', handleDocumentPointerDown);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
   window.removeEventListener('keydown', handleWindowKeyDown);
   renderer?.destroy();
   renderer = null;
@@ -1281,27 +2521,148 @@ onBeforeUnmount(() => {
     :class="{ 'is-fullscreen': isFullscreen }"
     :data-theme="theme"
   >
-    <!-- Ultra-minimal top navigation bar -->
-    <header v-if="!isFullscreen" class="nav-bar">
+    <!-- Top navigation bar with 3 game modes & Match/PvE submenus -->
+    <header v-if="!isFullscreen" class="nav-bar" @mouseleave="openNavMode = null">
       <div class="nav-left">
-        <span class="brand">Xiangqi Arena</span>
+        <button
+          class="brand brand-btn"
+          type="button"
+          title="返回首页"
+          @click="goHome"
+        >
+          Xiangqi Arena
+        </button>
 
-        <div class="nav-actions">
-          <button
-            v-if="!isMatching"
-            class="nav-btn"
-            :disabled="hasActiveRoom"
-            @click="handleStartMatch"
+        <nav ref="modeNavRef" class="mode-nav" aria-label="玩法导航">
+          <!-- 象棋（敬请期待） -->
+          <div
+            class="nav-mode-item"
+            :class="{ open: openNavMode === 'xiangqi' }"
+            @mouseenter="openNavMode = 'xiangqi'"
           >
-            匹配
-          </button>
-          <button v-else class="nav-btn active" @click="handleCancelMatch">
-            取消匹配 {{ matchElapsedSec }}s
-          </button>
-        </div>
+            <button
+              class="nav-btn mode-trigger"
+              type="button"
+              @click="toggleNavMode('xiangqi')"
+            >
+              <span>象棋</span>
+              <span class="nav-caret" aria-hidden="true">▾</span>
+            </button>
+            <div class="nav-dropdown" role="menu">
+              <button
+                class="nav-sub-item soon"
+                type="button"
+                role="menuitem"
+                @click="handleComingSoon('象棋', '匹配')"
+              >
+                <span>匹配</span>
+                <span class="soon-badge">敬请期待</span>
+              </button>
+              <button
+                class="nav-sub-item soon"
+                type="button"
+                role="menuitem"
+                @click="handleComingSoon('象棋', '人机')"
+              >
+                <span>人机</span>
+                <span class="soon-badge">敬请期待</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 揭棋（当前主玩法） -->
+          <div
+            class="nav-mode-item"
+            :class="{ open: openNavMode === 'jieqi' }"
+            @mouseenter="openNavMode = 'jieqi'"
+          >
+            <button
+              class="nav-btn mode-trigger active"
+              type="button"
+              @click="toggleNavMode('jieqi')"
+            >
+              <span>揭棋</span>
+              <span class="nav-caret" aria-hidden="true">▾</span>
+            </button>
+            <div class="nav-dropdown" role="menu">
+              <button
+                v-if="!isMatching"
+                class="nav-sub-item"
+                type="button"
+                role="menuitem"
+                :disabled="hasActiveRoom"
+                @click="handleStartMatch"
+              >
+                <span>匹配</span>
+              </button>
+              <button
+                v-else
+                class="nav-sub-item active"
+                type="button"
+                role="menuitem"
+                @click="handleCancelMatch"
+              >
+                <span>取消匹配 {{ matchElapsedSec }}s</span>
+              </button>
+              <button
+                class="nav-sub-item"
+                type="button"
+                role="menuitem"
+                :disabled="isMatching || isPreloadingAssets"
+                @click="handlePvEEntryWithPreload"
+              >
+                <span>人机</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 翻翻棋（敬请期待） -->
+          <div
+            class="nav-mode-item"
+            :class="{ open: openNavMode === 'banqi' }"
+            @mouseenter="openNavMode = 'banqi'"
+          >
+            <button
+              class="nav-btn mode-trigger"
+              type="button"
+              @click="toggleNavMode('banqi')"
+            >
+              <span>翻翻棋</span>
+              <span class="nav-caret" aria-hidden="true">▾</span>
+            </button>
+            <div class="nav-dropdown" role="menu">
+              <button
+                class="nav-sub-item soon"
+                type="button"
+                role="menuitem"
+                @click="handleComingSoon('翻翻棋', '匹配')"
+              >
+                <span>匹配</span>
+                <span class="soon-badge">敬请期待</span>
+              </button>
+              <button
+                class="nav-sub-item soon"
+                type="button"
+                role="menuitem"
+                @click="handleComingSoon('翻翻棋', '人机')"
+              >
+                <span>人机</span>
+                <span class="soon-badge">敬请期待</span>
+              </button>
+            </div>
+          </div>
+        </nav>
       </div>
 
       <div class="nav-right">
+        <button
+          v-if="isMatching"
+          class="nav-btn active"
+          type="button"
+          @click="handleCancelMatch"
+        >
+          取消匹配 {{ matchElapsedSec }}s
+        </button>
         <span v-if="isMatching" class="nav-hint">
           预计 {{ matchEstimatedSec }}s
         </span>
@@ -1357,8 +2718,365 @@ onBeforeUnmount(() => {
             <line x1="15" y1="4" x2="15" y2="20" />
           </svg>
         </button>
+
+        <!-- Top-right circular user avatar + Bilibili-style hover-zoom popover card -->
+        <div
+          ref="accountWrapRef"
+          class="nav-account-wrap"
+          :class="{ open: accountPopoverOpen }"
+          @mouseenter="handleAccountMouseEnter"
+          @mouseleave="handleAccountMouseLeave"
+        >
+          <button
+            class="nav-avatar-btn"
+            type="button"
+            :class="{
+              open: accountPopoverOpen,
+              'is-guest': !loggedIn,
+              'has-img': Boolean(loggedIn && myCustomAvatarUrl),
+            }"
+            :title="loggedIn ? myNickname : '登录账号'"
+            :aria-label="loggedIn ? `个人账号：${myNickname}` : '登录账号'"
+            :aria-expanded="accountPopoverOpen"
+            @click="handleAccountAvatarClick"
+          >
+            <img
+              v-if="loggedIn && myCustomAvatarUrl"
+              :src="myCustomAvatarUrl"
+              :alt="myNickname"
+              class="nav-avatar-img"
+            />
+            <span v-else-if="loggedIn" class="nav-avatar-glyph">
+              {{ myAvatarInitial }}
+            </span>
+            <span v-else class="nav-avatar-guest">登录</span>
+          </button>
+
+          <input
+            ref="avatarFileInputRef"
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            class="sr-only-input"
+            @change="handleAvatarFileChange"
+          />
+
+          <Transition name="account-pop">
+            <div
+              v-if="accountPopoverOpen"
+              class="account-popover"
+              role="dialog"
+              aria-label="个人账号卡片"
+            >
+              <template v-if="loggedIn">
+                <div class="account-header">
+                  <div class="account-nickname">{{ myNickname }}</div>
+                  <div class="account-rank-badge">{{ myRankTitle }}</div>
+                  <div class="account-meta-line">
+                    <span>棋力：<strong>{{ myElo }}</strong></span>
+                    <span class="meta-sep">·</span>
+                    <span>积分：<strong>{{ myPoints }}</strong></span>
+                  </div>
+                </div>
+
+                <div class="account-stat-row">
+                  <div class="account-stat-col">
+                    <div class="account-stat-num">{{ myWins }}</div>
+                    <div class="account-stat-label">胜</div>
+                  </div>
+                  <div class="account-stat-col">
+                    <div class="account-stat-num">{{ myLosses }}</div>
+                    <div class="account-stat-label">负</div>
+                  </div>
+                  <div class="account-stat-col">
+                    <div class="account-stat-num">{{ myDraws }}</div>
+                    <div class="account-stat-label">和</div>
+                  </div>
+                </div>
+
+                <div class="account-pve-banner">
+                  <div class="account-pve-col">
+                    <span class="account-pve-tier">入门</span>
+                    <span class="account-pve-nums">
+                      {{ myPvEStats.easy.wins }}胜 {{ myPvEStats.easy.losses }}负 {{ myPvEStats.easy.draws }}和
+                    </span>
+                  </div>
+                  <div class="account-pve-col">
+                    <span class="account-pve-tier">进阶</span>
+                    <span class="account-pve-nums">
+                      {{ myPvEStats.medium.wins }}胜 {{ myPvEStats.medium.losses }}负 {{ myPvEStats.medium.draws }}和
+                    </span>
+                  </div>
+                  <div class="account-pve-col">
+                    <span class="account-pve-tier">大师</span>
+                    <span class="account-pve-nums">
+                      {{ myPvEStats.master.wins }}胜 {{ myPvEStats.master.losses }}负 {{ myPvEStats.master.draws }}和
+                    </span>
+                  </div>
+                </div>
+
+                <div class="account-menu">
+                  <button
+                    class="account-menu-row"
+                    type="button"
+                    :disabled="isUpdatingProfile"
+                    @click="triggerAvatarUpload"
+                  >
+                    <span class="account-menu-left">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <rect x="3" y="3" width="18" height="18" rx="3" />
+                        <circle cx="8.5" cy="8.5" r="1.5" />
+                        <path d="M21 15l-5-5L5 21" />
+                      </svg>
+                      <span>修改头像</span>
+                    </span>
+                    <span class="account-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+
+                  <button
+                    class="account-menu-row"
+                    type="button"
+                    :class="{ expanded: accountSubPanel === 'rename' }"
+                    @click="toggleAccountSubPanel('rename')"
+                  >
+                    <span class="account-menu-left">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M12 20h9" />
+                        <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                      </svg>
+                      <span>修改昵称</span>
+                    </span>
+                    <span class="account-menu-right">
+                      <span class="account-menu-hint">剩余 {{ remainingRenames }}/5</span>
+                      <span class="account-menu-chevron" aria-hidden="true">›</span>
+                    </span>
+                  </button>
+
+                  <div
+                    v-if="accountSubPanel === 'rename'"
+                    class="account-sub-panel"
+                  >
+                    <div class="rename-row">
+                      <input
+                        v-model="renameInput"
+                        class="field-input"
+                        maxlength="16"
+                        placeholder="2~16 个字符"
+                        :disabled="isUpdatingProfile || remainingRenames <= 0"
+                        @keyup.enter="handleRename"
+                      />
+                      <button
+                        class="ghost-btn"
+                        type="button"
+                        :disabled="isUpdatingProfile || remainingRenames <= 0"
+                        @click="handleRename"
+                      >
+                        保存
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    class="account-menu-row"
+                    type="button"
+                    @click="toggleTheme"
+                  >
+                    <span class="account-menu-left">
+                      <svg
+                        v-if="theme === 'dark'"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                      </svg>
+                      <svg
+                        v-else
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <circle cx="12" cy="12" r="4" />
+                        <path
+                          d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
+                        />
+                      </svg>
+                      <span>主题：{{ theme === 'dark' ? '深色' : '浅色' }}</span>
+                    </span>
+                    <span class="account-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+
+                  <div class="account-menu-divider" />
+
+                  <button
+                    class="account-menu-row"
+                    type="button"
+                    :class="{ expanded: accountSubPanel === 'switch' }"
+                    @click="toggleAccountSubPanel('switch')"
+                  >
+                    <span class="account-menu-left">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                        <polyline points="16 17 21 12 16 7" />
+                        <line x1="21" y1="12" x2="9" y2="12" />
+                      </svg>
+                      <span>退出登录 / 切换账号</span>
+                    </span>
+                    <span class="account-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+
+                  <div
+                    v-if="accountSubPanel === 'switch'"
+                    class="account-sub-panel"
+                  >
+                    <div class="rename-row">
+                      <input
+                        v-model="nicknameInput"
+                        class="field-input"
+                        placeholder="输入昵称切换账号"
+                        @keyup.enter="handleLogin"
+                      />
+                      <button
+                        class="solid-btn compact"
+                        type="button"
+                        @click="handleLogin"
+                      >
+                        切换
+                      </button>
+                    </div>
+                    <div class="account-switch-footer">
+                      <span class="dev-hint">测试账号 dev 自带 999,999 积分</span>
+                      <button
+                        class="account-logout-link"
+                        type="button"
+                        @click="handleLogout"
+                      >
+                        退出登录
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="account-header">
+                  <div class="account-nickname">游客棋友</div>
+                  <div class="account-guest-sub">登录后同步段位、战绩与自定义头像</div>
+                </div>
+                <div class="account-guest-form">
+                  <input
+                    v-model="nicknameInput"
+                    class="field-input"
+                    placeholder="输入昵称登录"
+                    @keyup.enter="handleLogin"
+                  />
+                  <button class="solid-btn" type="button" @click="handleLogin">
+                    立即登录
+                  </button>
+                  <p class="dev-hint">测试账号 dev 自带 999,999 积分</p>
+                </div>
+                <div class="account-menu-divider" />
+                <div class="account-menu">
+                  <button
+                    class="account-menu-row"
+                    type="button"
+                    @click="toggleTheme"
+                  >
+                    <span class="account-menu-left">
+                      <svg
+                        v-if="theme === 'dark'"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                      </svg>
+                      <svg
+                        v-else
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <circle cx="12" cy="12" r="4" />
+                        <path
+                          d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
+                        />
+                      </svg>
+                      <span>主题：{{ theme === 'dark' ? '深色' : '浅色' }}</span>
+                    </span>
+                    <span class="account-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+                </div>
+              </template>
+            </div>
+          </Transition>
+        </div>
       </div>
     </header>
+
+    <!-- Smooth non-intrusive version update banner -->
+    <div
+      v-if="updateAvailable && !updateBannerDismissed && !isFullscreen"
+      class="update-bar"
+      :class="{ ready: !isInPlayingMatch }"
+      role="status"
+      aria-live="polite"
+    >
+      <span v-if="isInPlayingMatch">发现新版本，本局结束后可刷新更新</span>
+      <span v-else-if="snapshot && snapshot.state === RoomState.FINISHED">
+        新版本已就绪，点击立即更新
+      </span>
+      <span v-else>发现新版本，点击刷新以体验最新内容</span>
+      <div class="update-bar-actions">
+        <button
+          v-if="!isInPlayingMatch"
+          class="update-action primary"
+          type="button"
+          @click="reloadForUpdate"
+        >
+          立即更新
+        </button>
+        <button
+          class="update-action"
+          type="button"
+          @click="updateBannerDismissed = true"
+        >
+          稍后
+        </button>
+      </div>
+    </div>
 
     <!-- Gentle banner only when actually disconnected or kicked -->
     <div v-if="showConnectionBanner && !isFullscreen" class="notice-bar">
@@ -1366,7 +3084,7 @@ onBeforeUnmount(() => {
       <button
         v-if="connStatus === 'kicked'"
         class="notice-action"
-        @click="activeDrawer = 'account'"
+        @click="openAccountPopover('switch')"
       >
         重新登录
       </button>
@@ -1374,20 +3092,126 @@ onBeforeUnmount(() => {
 
     <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
 
+    <!-- Minimalist luxury project home page -->
+    <section
+      v-if="currentView === 'home' && !isFullscreen"
+      class="home-stage"
+      @click.self="activeDrawer = null; openNavMode = null"
+    >
+      <div class="home-inner">
+        <div class="home-hero">
+          <div class="home-eyebrow">
+            <span class="eyebrow-dot" />
+            <span>东方智弈 · 现代竞技</span>
+          </div>
+          <h1 class="home-title">
+            楚汉揭棋
+            <span class="home-title-sub">Xiangqi Arena</span>
+          </h1>
+          <p class="home-tagline">
+            迷雾暗子交锋，落子无悔。融合传统象棋谋略与不完全信息博弈的现代在线对弈平台，兼顾 AI 深度推演、排位竞技与国风视觉美学。
+          </p>
+          <div class="home-actions">
+            <button
+              class="home-cta-primary"
+              type="button"
+              :disabled="isPreloadingAssets"
+              @click="handlePvEEntryWithPreload"
+            >
+              <span>开始人机对弈</span>
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="5" y1="12" x2="19" y2="12" />
+                <polyline points="12 5 19 12 12 19" />
+              </svg>
+            </button>
+            <button
+              class="home-cta-secondary"
+              type="button"
+              :disabled="isPreloadingAssets"
+              @click="enterGameLobbyWithPreload"
+            >
+              进入对战大厅
+            </button>
+          </div>
+        </div>
+
+        <div class="home-features">
+          <article class="feature-card">
+            <div class="feature-index">01</div>
+            <h2 class="feature-title">迷雾博弈 · 揭棋规则</h2>
+            <p class="feature-desc">
+              暗子开局随机布阵，首步揭明身份，将信息推理、局势判断与传统象棋残局功底融为一体。
+            </p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-index">02</div>
+            <h2 class="feature-title">多档 AI · 实时对弈</h2>
+            <p class="feature-desc">
+              内置入门、进阶、大师三档揭棋引擎，支持即时重开与悔棋复盘，随时随地切磋精进。
+            </p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-index">03</div>
+            <h2 class="feature-title">国风棋盘 · 臻品皮肤</h2>
+            <p class="feature-desc">
+              精选红木、墨玉鎏金、水墨武当等多款棋盘与棋子皮肤，通过实战积分即可解锁换装。
+            </p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-index">04</div>
+            <h2 class="feature-title">极速响应 · 质感手感</h2>
+            <p class="feature-desc">
+              乐观零延迟落子、立体浮空压吃与翻棋动效，兼备棋力排位匹配与好友建房约战体验。
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
     <!-- Centered main play stage: enlarged board + close-by right action toolbar -->
-    <main class="stage-wrap" @click.self="activeDrawer = null">
+    <main
+      v-show="currentView === 'game' || isFullscreen"
+      class="stage-wrap"
+      @click.self="activeDrawer = null; openNavMode = null"
+    >
       <div class="stage-play-area">
         <div class="board-column">
-          <!-- Subtle status line above board (no room tag) -->
-          <div class="status-line" :class="{ check: isCheck }">
-            <span>{{ boardStatusText }}</span>
+          <!-- Post-game settlement summary line only -->
+          <div class="status-line">
+            <span v-if="boardStatusText">{{ boardStatusText }}</span>
           </div>
 
           <!-- Top player bar + compact mini captured pieces (ref/3.jpg) -->
           <div class="player-bar" :class="{ active: topSeat.isTurn }">
             <div class="player-left">
-              <div class="avatar-circle" :data-side="topSeat.side">
-                {{ topSeat.sideLabel }}
+              <div
+                class="avatar-circle"
+                :class="{
+                  'has-img': topSeat.isBot || Boolean(topSeat.customAvatarUrl),
+                }"
+                :data-side="topSeat.side"
+              >
+                <img
+                  v-if="topSeat.isBot"
+                  :src="AI_AVATAR_URL"
+                  :alt="topSeat.nickname"
+                  class="avatar-img"
+                />
+                <img
+                  v-else-if="topSeat.customAvatarUrl"
+                  :src="topSeat.customAvatarUrl"
+                  :alt="topSeat.nickname"
+                  class="avatar-img"
+                />
+                <template v-else>{{ topSeat.avatarFallback }}</template>
               </div>
               <div class="player-info">
                 <div class="player-name-row">
@@ -1448,8 +3272,27 @@ onBeforeUnmount(() => {
           <!-- Bottom player bar + compact mini captured pieces (ref/3.jpg) -->
           <div class="player-bar" :class="{ active: bottomSeat.isTurn }">
             <div class="player-left">
-              <div class="avatar-circle" :data-side="bottomSeat.side">
-                {{ bottomSeat.sideLabel }}
+              <div
+                class="avatar-circle"
+                :class="{
+                  'has-img':
+                    bottomSeat.isBot || Boolean(bottomSeat.customAvatarUrl),
+                }"
+                :data-side="bottomSeat.side"
+              >
+                <img
+                  v-if="bottomSeat.isBot"
+                  :src="AI_AVATAR_URL"
+                  :alt="bottomSeat.nickname"
+                  class="avatar-img"
+                />
+                <img
+                  v-else-if="bottomSeat.customAvatarUrl"
+                  :src="bottomSeat.customAvatarUrl"
+                  :alt="bottomSeat.nickname"
+                  class="avatar-img"
+                />
+                <template v-else>{{ bottomSeat.avatarFallback }}</template>
               </div>
               <div class="player-info">
                 <div class="player-name-row">
@@ -1494,6 +3337,122 @@ onBeforeUnmount(() => {
                 {{ formatMs(bottomSeat.stepLeftMs) }} ·
                 {{ formatMs(bottomSeat.totalLeftMs) }}
               </span>
+            </div>
+          </div>
+
+          <!-- Compact replay playback bar when reviewing a saved match -->
+          <div v-if="activeReplay" class="replay-bar">
+            <div class="replay-bar-top">
+              <span class="replay-bar-title">
+                复盘 · vs {{ activeReplay.opponentName }}（{{
+                  replayResultLabel(activeReplay)
+                }}）
+              </span>
+              <span class="replay-step-badge">
+                第 {{ replayStepIndex }} / {{ Math.max(0, activeReplay.frames.length - 1) }} 步
+              </span>
+              <button
+                class="ghost-btn compact-exit"
+                type="button"
+                @click="exitReplay"
+              >
+                退出复盘
+              </button>
+            </div>
+            <div class="replay-bar-controls">
+              <button
+                class="ghost-btn"
+                type="button"
+                :disabled="replayStepIndex <= 0"
+                @click="setReplayStep(0)"
+              >
+                首步
+              </button>
+              <button
+                class="ghost-btn"
+                type="button"
+                :disabled="replayStepIndex <= 0"
+                @click="setReplayStep(replayStepIndex - 1)"
+              >
+                上一步
+              </button>
+              <input
+                type="range"
+                class="replay-slider"
+                :min="0"
+                :max="Math.max(0, activeReplay.frames.length - 1)"
+                :value="replayStepIndex"
+                @input="
+                  setReplayStep(
+                    Number(($event.target as HTMLInputElement).value),
+                  )
+                "
+              />
+              <button
+                class="ghost-btn"
+                type="button"
+                :disabled="replayStepIndex >= activeReplay.frames.length - 1"
+                @click="setReplayStep(replayStepIndex + 1)"
+              >
+                下一步
+              </button>
+              <button
+                class="ghost-btn"
+                type="button"
+                :disabled="replayStepIndex >= activeReplay.frames.length - 1"
+                @click="setReplayStep(activeReplay.frames.length - 1)"
+              >
+                末步
+              </button>
+            </div>
+            <div class="replay-bar-analysis">
+              <div class="replay-analysis-info">
+                <template v-if="currentReplayAnalysis">
+                  <span>
+                    AI 最优：<strong>{{ formatMoveCoord(currentReplayAnalysis) }}</strong>
+                  </span>
+                  <span>
+                    实际：<strong>{{ formatMoveCoord(currentReplayNextMove) }}</strong>
+                  </span>
+                  <span>
+                    胜率：<strong>{{ Math.round(currentReplayAnalysis.winrateEstimate * 100) }}%</strong>
+                  </span>
+                </template>
+                <span v-else class="muted-text">
+                  点击右侧按钮由 AI 评估当前局面最优解（金色箭头标示）
+                </span>
+              </div>
+              <div class="replay-analysis-btns">
+                <button
+                  class="ghost-btn"
+                  type="button"
+                  :disabled="
+                    isAnalyzingStep ||
+                    isBatchAnalyzing ||
+                    replayStepIndex >= activeReplay.frames.length - 1
+                  "
+                  @click="analyzeCurrentReplayStep"
+                >
+                  {{ isAnalyzingStep ? '分析中…' : '分析当前步' }}
+                </button>
+                <button
+                  v-if="!isBatchAnalyzing"
+                  class="solid-btn compact"
+                  type="button"
+                  :disabled="isAnalyzingStep"
+                  @click="analyzeWholeReplay"
+                >
+                  逐手分析整局
+                </button>
+                <button
+                  v-else
+                  class="ghost-btn"
+                  type="button"
+                  @click="stopBatchAnalysis"
+                >
+                  停止分析
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1554,6 +3513,119 @@ onBeforeUnmount(() => {
               <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
             </svg>
             <span>悔棋</span>
+          </button>
+
+          <button
+            class="tool-btn"
+            :class="{ active: preferredPvESide === Side.BLACK }"
+            :disabled="isMatching || isPreloadingAssets"
+            :title="
+              preferredPvESide === Side.RED
+                ? '切换先后手（当前：执红先手）'
+                : '切换先后手（当前：执黑后手）'
+            "
+            @click="handleTogglePreferredSide"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M7 16V4m0 0L3 8m4-4l4 4" />
+              <path d="M17 8v12m0 0l4-4m-4 4l-4-4" />
+            </svg>
+            <span>{{ preferredPvESide === Side.RED ? '执红' : '执黑' }}</span>
+          </button>
+
+          <div ref="aiSkinPickerRef" class="ai-skin-wrap">
+            <button
+              class="tool-btn"
+              :class="{ active: showAiSkinPicker }"
+              title="切换 AI 棋子皮肤（已拥有）"
+              @click="toggleAiSkinPicker"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <circle cx="13.5" cy="6.5" r="0.8" fill="currentColor" />
+                <circle cx="17.5" cy="10.5" r="0.8" fill="currentColor" />
+                <circle cx="8.5" cy="7.5" r="0.8" fill="currentColor" />
+                <circle cx="6.5" cy="12.5" r="0.8" fill="currentColor" />
+                <path
+                  d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c1 0 1.8-.8 1.8-1.8 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-1 .8-1.8 1.8-1.8h2.1c3 0 5.3-2.4 5.3-5.3C22 5.9 17.5 2 12 2z"
+                />
+              </svg>
+              <span>皮肤</span>
+            </button>
+
+            <div v-if="showAiSkinPicker" class="ai-skin-popover" role="dialog" aria-label="选择 AI 棋子皮肤">
+              <div class="ai-skin-header">
+                <span>AI 棋子皮肤</span>
+                <button
+                  class="ai-skin-close"
+                  type="button"
+                  aria-label="关闭"
+                  @click="showAiSkinPicker = false"
+                >
+                  ×
+                </button>
+              </div>
+              <div class="ai-skin-list">
+                <button
+                  v-for="item in ownedPieceSkins"
+                  :key="item.skin_id"
+                  type="button"
+                  class="ai-skin-option"
+                  :class="{ active: effectiveAiPieceSkinId === item.skin_id }"
+                  @click="selectAiPieceSkin(item.skin_id, item.name)"
+                >
+                  <img
+                    :src="getSkinPreviewImageUrl(item.skin_id)"
+                    :alt="item.name"
+                    class="ai-skin-thumb"
+                  />
+                  <span class="ai-skin-name">{{ item.name }}</span>
+                  <span
+                    v-if="effectiveAiPieceSkinId === item.skin_id"
+                    class="ai-skin-check"
+                    aria-hidden="true"
+                  >
+                    ✓
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <button
+            class="tool-btn"
+            :class="{ active: isOfferingDraw }"
+            :disabled="!canOfferDraw"
+            title="向 AI 请求和棋"
+            @click="handleOfferDraw"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 3v18" />
+              <path d="M5 7h14" />
+              <path d="M5 7l-2.5 5.5a3 3 0 0 0 5 0L5 7z" />
+              <path d="M19 7l-2.5 5.5a3 3 0 0 0 5 0L19 7z" />
+            </svg>
+            <span>{{ isOfferingDraw ? '评估中' : '和棋' }}</span>
           </button>
 
           <button
@@ -1701,25 +3773,6 @@ onBeforeUnmount(() => {
     >
       <button
         class="rail-item"
-        :class="{ active: activeDrawer === 'account' }"
-        @click="toggleDrawer('account')"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <circle cx="12" cy="8" r="4" />
-          <path d="M4 20c1.5-3.8 4.8-5.5 8-5.5s6.5 1.7 8 5.5" />
-        </svg>
-        <span>账号</span>
-      </button>
-
-      <button
-        class="rail-item"
         :class="{ active: activeDrawer === 'create' }"
         @click="toggleDrawer('create')"
       >
@@ -1800,6 +3853,26 @@ onBeforeUnmount(() => {
 
       <button
         class="rail-item"
+        :class="{ active: activeDrawer === 'replay' || Boolean(activeReplay) }"
+        @click="toggleDrawer('replay')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+          <path d="M3 3v5h5" />
+          <polyline points="12 7 12 12 15.5 14" />
+        </svg>
+        <span>复盘</span>
+      </button>
+
+      <button
+        class="rail-item"
         :class="{ active: activeDrawer === 'shop' }"
         @click="toggleDrawer('shop')"
       >
@@ -1824,16 +3897,16 @@ onBeforeUnmount(() => {
       <div class="drawer-header">
         <span class="drawer-title">
           {{
-            activeDrawer === 'account'
-              ? '账号'
-              : activeDrawer === 'create'
-                ? '创建房间'
-                : activeDrawer === 'join'
-                  ? '加入房间'
-                  : activeDrawer === 'rank'
-                    ? 'ELO 排行'
-                    : activeDrawer === 'chat'
-                      ? '聊天'
+            activeDrawer === 'create'
+              ? '创建房间'
+              : activeDrawer === 'join'
+                ? '加入房间'
+                : activeDrawer === 'rank'
+                  ? '棋力排行'
+                  : activeDrawer === 'chat'
+                    ? '聊天'
+                    : activeDrawer === 'replay'
+                      ? '复盘分析（近 10 局）'
                       : '积分商城'
           }}
         </span>
@@ -1846,46 +3919,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- Account drawer -->
-      <div v-if="activeDrawer === 'account'" class="drawer-body">
-        <div v-if="loggedIn" class="profile-summary">
-          <div class="profile-row">
-            <span class="label">昵称</span>
-            <strong>{{ myNickname }}</strong>
-          </div>
-          <div class="profile-row">
-            <span class="label">段位</span>
-            <span>{{ myRankTitle }}</span>
-          </div>
-          <div class="profile-row">
-            <span class="label">ELO</span>
-            <strong>{{ myElo }}</strong>
-          </div>
-          <div class="profile-row">
-            <span class="label">战绩</span>
-            <span>{{ myWins }} 胜 {{ myLosses }} 负</span>
-          </div>
-          <div class="profile-row">
-            <span class="label">积分</span>
-            <strong>{{ myPoints }}</strong>
-          </div>
-        </div>
-        <div class="form-stack">
-          <input
-            v-model="nicknameInput"
-            class="field-input"
-            placeholder="输入昵称"
-            @keyup.enter="handleLogin"
-          />
-          <button class="solid-btn" @click="handleLogin">
-            {{ loggedIn ? '切换账号' : '登录' }}
-          </button>
-          <p class="dev-hint">测试账号 dev 自带 999,999 积分</p>
-        </div>
-      </div>
-
       <!-- Create room drawer -->
-      <div v-else-if="activeDrawer === 'create'" class="drawer-body">
+      <div v-if="activeDrawer === 'create'" class="drawer-body">
         <p class="drawer-desc">
           创建手动对局房间（执红先手），将房间号发给好友即可对弈。
         </p>
@@ -1945,13 +3980,12 @@ onBeforeUnmount(() => {
             <tr>
               <th>#</th>
               <th>棋手</th>
-              <th>ELO</th>
-              <th>胜/负</th>
+              <th>棋力</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="!leaderboardEntries.length">
-              <td colspan="4" class="empty-cell">暂无数据</td>
+              <td colspan="3" class="empty-cell">暂无数据</td>
             </tr>
             <tr
               v-for="entry in leaderboardEntries"
@@ -1961,43 +3995,48 @@ onBeforeUnmount(() => {
               <td>{{ entry.rank }}</td>
               <td>{{ entry.nickname }}</td>
               <td><strong>{{ entry.elo }}</strong></td>
-              <td>{{ entry.wins }}/{{ entry.losses }}</td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <!-- Chat drawer -->
+      <!-- Chat drawer (room-only bubble chat) -->
       <div v-else-if="activeDrawer === 'chat'" class="drawer-body chat-body">
-        <div class="segmented">
-          <button
-            class="seg-btn"
-            :class="{ active: activeChatChannel === ChatChannel.WORLD }"
-            @click="activeChatChannel = ChatChannel.WORLD"
-          >
-            世界
-          </button>
-          <button
-            class="seg-btn"
-            :class="{ active: activeChatChannel === ChatChannel.ROOM }"
-            :disabled="!hasActiveRoom"
-            @click="activeChatChannel = ChatChannel.ROOM"
-          >
-            房间
-          </button>
+        <div v-if="!hasActiveRoom" class="chat-empty-state">
+          进入对局房间后即可与对手聊天
         </div>
-
-        <ul class="chat-feed">
-          <li v-if="!visibleChatMessages.length" class="empty-cell">
-            暂无消息
+        <ul v-else class="chat-feed">
+          <li v-if="!roomMessages.length" class="empty-cell">
+            暂无房间消息，打个招呼吧
           </li>
           <li
-            v-for="(msg, idx) in visibleChatMessages"
+            v-for="(msg, idx) in roomMessages"
             :key="`${msg.sent_at_ms}-${idx}`"
+            class="chat-msg-row"
+            :class="{ 'is-self': msg.sender_uid === myUid }"
           >
-            <span class="chat-meta">{{ formatTimeMs(msg.sent_at_ms) }}</span>
-            <strong>{{ msg.sender_nickname }}：</strong>
-            <span>{{ msg.content }}</span>
+            <div class="chat-avatar">
+              <img
+                v-if="isBotChatSender(msg)"
+                :src="AI_AVATAR_URL"
+                :alt="msg.sender_nickname"
+                class="chat-avatar-img"
+              />
+              <img
+                v-else-if="msg.sender_uid === myUid && myCustomAvatarUrl"
+                :src="myCustomAvatarUrl"
+                :alt="msg.sender_nickname"
+                class="chat-avatar-img"
+              />
+              <span v-else>{{ chatAvatarInitial(msg) }}</span>
+            </div>
+            <div class="chat-bubble-col">
+              <div class="chat-sender-meta">
+                <span class="chat-sender-name">{{ msg.sender_nickname }}</span>
+                <span class="chat-meta">{{ formatTimeMs(msg.sent_at_ms) }}</span>
+              </div>
+              <div class="chat-bubble">{{ msg.content }}</div>
+            </div>
           </li>
         </ul>
 
@@ -2005,17 +4044,65 @@ onBeforeUnmount(() => {
           <input
             v-model="chatInput"
             class="field-input"
-            :disabled="!loggedIn"
-            placeholder="输入消息..."
+            :disabled="!loggedIn || !hasActiveRoom"
+            :placeholder="hasActiveRoom ? '输入消息...' : '进入房间后可发送消息'"
             @keyup.enter="handleSendChat"
           />
           <button
             class="solid-btn compact send-btn"
-            :disabled="!loggedIn"
+            :disabled="!loggedIn || !hasActiveRoom"
             @click="handleSendChat"
           >
             发送
           </button>
+        </div>
+      </div>
+
+      <!-- Replay analysis drawer -->
+      <div v-else-if="activeDrawer === 'replay'" class="drawer-body">
+        <p class="drawer-desc">
+          系统自动保存您最近 10 局对局记录，点击任意对局即可在棋盘回放并调用 AI 逐手分析最优解。
+        </p>
+        <div v-if="!savedReplays.length" class="empty-cell">
+          暂无已保存的对局，完成一局后将自动归档
+        </div>
+        <div v-else class="replay-list">
+          <div
+            v-for="item in savedReplays"
+            :key="item.id"
+            class="replay-card"
+            :class="{ active: activeReplay?.id === item.id }"
+          >
+            <div class="replay-card-main" @click="enterReplay(item)">
+              <div class="replay-card-top">
+                <span
+                  class="replay-result-tag"
+                  :class="{
+                    win: item.winner === item.mySide,
+                    loss: item.winner !== Side.NONE && item.winner !== item.mySide,
+                  }"
+                >
+                  {{ replayResultLabel(item) }}
+                </span>
+                <strong class="replay-opp">vs {{ item.opponentName }}</strong>
+                <span class="replay-tier">
+                  {{ item.isPvE ? replayDifficultyLabel(item.aiDifficulty) : '排位' }}
+                </span>
+              </div>
+              <div class="replay-card-meta">
+                <span>共 {{ item.totalMoves }} 步</span>
+                <span>{{ formatReplayDate(item.finishedAtMs) }}</span>
+              </div>
+            </div>
+            <button
+              class="replay-del-btn"
+              type="button"
+              title="删除该条记录"
+              @click.stop="handleDeleteReplay(item.id)"
+            >
+              ×
+            </button>
+          </div>
         </div>
       </div>
 
@@ -2093,6 +4180,27 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </aside>
+
+    <!-- Full-screen ultra-minimalist frosted-glass asset preloader overlay -->
+    <Transition name="preload-fade">
+      <div
+        v-if="showPreloadOverlay"
+        class="preload-overlay"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="preload-minimal">
+          <div class="preload-label">加载中...</div>
+          <div class="preload-track">
+            <div
+              class="preload-fill"
+              :style="{ width: `${preloadProgress.percent}%` }"
+            />
+          </div>
+          <div class="preload-percent">{{ preloadProgress.percent }}%</div>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -2117,12 +4225,18 @@ onBeforeUnmount(() => {
   --check-accent: #c9584f;
 
   min-height: 100vh;
+  overflow-x: hidden;
   background: var(--bg-page);
   color: var(--text-primary);
   font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   display: flex;
   flex-direction: column;
   transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.app-root button,
+.app-root canvas {
+  touch-action: manipulation;
 }
 
 .app-root[data-theme='light'] {
@@ -2158,7 +4272,7 @@ onBeforeUnmount(() => {
   backdrop-filter: blur(10px);
   position: sticky;
   top: 0;
-  z-index: 20;
+  z-index: 48;
 }
 
 .nav-left {
@@ -2176,10 +4290,118 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.nav-actions {
+.brand-btn {
+  border: none;
+  background: transparent;
+  padding: 4px 6px;
+  margin-left: -6px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.brand-btn:hover {
+  background: var(--bg-hover);
+}
+
+.mode-nav {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.nav-mode-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.mode-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nav-caret {
+  font-size: 10px;
+  opacity: 0.7;
+  line-height: 1;
+}
+
+.nav-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 132px;
+  padding: 5px;
+  border-radius: 8px;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(12px);
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 40;
+}
+
+.nav-mode-item.open .nav-dropdown {
+  display: flex;
+}
+
+.nav-dropdown::before {
+  content: '';
+  position: absolute;
+  top: -8px;
+  left: 0;
+  right: 0;
+  height: 8px;
+}
+
+.nav-sub-item {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: left;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.nav-sub-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.nav-sub-item.active {
+  background: var(--bg-active);
+  font-weight: 500;
+}
+
+.nav-sub-item.soon {
+  color: var(--text-secondary);
+}
+
+.nav-sub-item:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.soon-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
 }
 
 .nav-btn {
@@ -2251,6 +4473,438 @@ onBeforeUnmount(() => {
   color: var(--icon-hover);
 }
 
+/* Top-right circular user avatar + Bilibili-style hover-zoom popover */
+.nav-account-wrap {
+  --popover-w: 296px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  margin-left: 4px;
+  z-index: 60;
+}
+
+/* Invisible hover bridge on unclipped parent between navbar avatar and popover card */
+.nav-account-wrap.open::after {
+  content: '';
+  position: absolute;
+  top: 32px;
+  right: 0;
+  width: var(--popover-w);
+  height: 22px;
+  z-index: 59;
+}
+
+.nav-avatar-btn {
+  position: relative;
+  z-index: 62;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: pointer;
+  transform-origin: center center;
+  transition:
+    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.28s ease,
+    border-color 0.2s ease;
+}
+
+.nav-avatar-btn.has-img {
+  border-color: rgba(214, 177, 112, 0.55);
+}
+
+.nav-avatar-btn.is-guest {
+  background: var(--bg-hover);
+  border-style: dashed;
+}
+
+.nav-avatar-btn:hover:not(.open) {
+  border-color: rgba(214, 177, 112, 0.8);
+}
+
+/* Smoothly zooms ~1.85x and glides down to sit half-overlapping the top center of the card */
+.nav-avatar-btn.open {
+  transform: translate(calc((var(--popover-w) - 34px) / -2), 34px) scale(1.85);
+  border-color: rgba(214, 177, 112, 0.72);
+  box-shadow:
+    0 0 0 2.5px var(--bg-surface),
+    0 8px 22px rgba(0, 0, 0, 0.38);
+}
+
+.nav-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.nav-avatar-glyph {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  user-select: none;
+}
+
+.nav-avatar-guest {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.account-popover {
+  position: absolute;
+  top: 50px;
+  right: 0;
+  width: var(--popover-w);
+  max-height: calc(100vh - 76px);
+  overflow-y: auto;
+  padding: 44px 16px 14px 16px;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow:
+    0 18px 46px rgba(0, 0, 0, 0.42),
+    0 2px 10px rgba(0, 0, 0, 0.22);
+  z-index: 60;
+}
+
+.app-root[data-theme='light'] .account-popover {
+  box-shadow:
+    0 16px 40px rgba(15, 23, 42, 0.14),
+    0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
+.account-pop-enter-active,
+.account-pop-leave-active {
+  transition:
+    opacity 0.2s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.account-pop-enter-from,
+.account-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.97);
+}
+
+.sr-only-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.account-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+}
+
+.account-nickname {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.25;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 9px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: #fff3e0;
+  background: linear-gradient(135deg, #b83b2c 0%, #8e241c 100%);
+  box-shadow: 0 2px 8px rgba(166, 52, 44, 0.28);
+}
+
+.account-meta-line {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.account-meta-line strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.account-meta-line .meta-sep {
+  opacity: 0.45;
+}
+
+.account-stat-row {
+  margin-top: 14px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  text-align: center;
+  gap: 6px;
+}
+
+.account-stat-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.account-stat-num {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.account-stat-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.account-pve-banner {
+  margin-top: 14px;
+  padding: 10px 10px;
+  border-radius: 9px;
+  background: linear-gradient(
+    135deg,
+    rgba(196, 152, 82, 0.14) 0%,
+    rgba(142, 36, 28, 0.12) 100%
+  );
+  border: 1px solid rgba(200, 159, 92, 0.24);
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  text-align: center;
+}
+
+.app-root[data-theme='light'] .account-pve-banner {
+  background: linear-gradient(
+    135deg,
+    rgba(196, 152, 82, 0.14) 0%,
+    rgba(166, 52, 44, 0.08) 100%
+  );
+  border-color: rgba(180, 134, 62, 0.26);
+}
+
+.account-pve-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.account-pve-tier {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.account-pve-nums {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.account-menu {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-menu-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.account-menu-row:hover,
+.account-menu-row.expanded {
+  background: var(--bg-hover);
+}
+
+.account-menu-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.account-menu-left svg {
+  width: 16px;
+  height: 16px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.account-menu-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.account-menu-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.account-menu-chevron {
+  font-size: 16px;
+  line-height: 1;
+  color: var(--text-muted);
+  transition: transform 0.16s ease;
+}
+
+.account-menu-row.expanded .account-menu-chevron {
+  transform: rotate(90deg);
+}
+
+.account-menu-divider {
+  height: 1px;
+  margin: 6px 4px;
+  background: var(--border-subtle);
+}
+
+.account-sub-panel {
+  margin: 2px 0 6px 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.account-switch-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.account-logout-link {
+  border: none;
+  background: transparent;
+  color: #d96b63;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.account-logout-link:hover {
+  text-decoration: underline;
+}
+
+.account-guest-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.account-guest-form {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Smooth version update banner */
+.update-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.update-bar.ready {
+  color: var(--text-primary);
+  border-bottom-color: rgba(200, 159, 92, 0.42);
+  background: linear-gradient(
+    90deg,
+    rgba(200, 159, 92, 0.1) 0%,
+    var(--bg-surface) 50%,
+    rgba(200, 159, 92, 0.1) 100%
+  );
+}
+
+.update-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.update-action {
+  padding: 2px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.update-action:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.update-action.primary {
+  border-color: transparent;
+  background: var(--solid-bg);
+  color: var(--solid-text);
+  font-weight: 500;
+}
+
 /* Gentle disconnect/kicked notice & ephemeral toast */
 .notice-bar {
   display: flex;
@@ -2293,6 +4947,277 @@ onBeforeUnmount(() => {
   top: 14px;
 }
 
+/* Minimalist luxury project home page */
+.home-stage {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 42px 84px 56px 28px;
+  position: relative;
+  overflow-x: hidden;
+}
+
+.home-stage::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(640px 360px at 50% 18%, rgba(196, 154, 88, 0.09), transparent 72%),
+    radial-gradient(520px 320px at 78% 82%, rgba(178, 72, 62, 0.06), transparent 74%);
+  pointer-events: none;
+}
+
+.home-inner {
+  position: relative;
+  z-index: 1;
+  width: min(860px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 44px;
+}
+
+.home-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 18px;
+}
+
+.home-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--text-secondary);
+}
+
+.eyebrow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c89f5c;
+  box-shadow: 0 0 8px rgba(200, 159, 92, 0.65);
+}
+
+.home-title {
+  margin: 0;
+  font-size: clamp(36px, 5.2vw, 52px);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.12;
+  color: var(--text-primary);
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.home-title-sub {
+  font-size: clamp(14px, 1.8vw, 18px);
+  font-weight: 400;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.home-tagline {
+  margin: 0;
+  max-width: 600px;
+  font-size: 15px;
+  line-height: 1.75;
+  color: var(--text-secondary);
+}
+
+.home-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.home-cta-primary {
+  height: 44px;
+  padding: 0 22px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--solid-bg);
+  color: var(--solid-text);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: transform 0.16s ease, opacity 0.16s ease, box-shadow 0.16s ease;
+}
+
+.home-cta-primary svg {
+  width: 16px;
+  height: 16px;
+}
+
+.home-cta-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.22);
+}
+
+.home-cta-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.home-cta-secondary {
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.home-cta-secondary:hover {
+  background: var(--bg-hover);
+}
+
+.home-features {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.feature-card {
+  padding: 20px 22px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.feature-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-2px);
+}
+
+.feature-index {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  color: #c89f5c;
+  font-variant-numeric: tabular-nums;
+}
+
+.app-root[data-theme='light'] .feature-index {
+  color: #9a7230;
+}
+
+.feature-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: 0.02em;
+}
+
+.feature-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+/* Full-screen ultra-minimalist frosted-glass asset preloader overlay */
+.preload-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(12, 13, 16, 0.54);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.app-root[data-theme='light'] .preload-overlay {
+  background: rgba(245, 244, 240, 0.66);
+}
+
+.preload-minimal {
+  width: min(260px, 78vw);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.preload-label {
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  color: var(--text-primary);
+  text-align: center;
+  opacity: 0.9;
+}
+
+.preload-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.app-root[data-theme='light'] .preload-track {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.preload-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #b88b4a 0%, #e2c58a 100%);
+  transition: width 0.16s ease-out;
+}
+
+.app-root[data-theme='light'] .preload-fill {
+  background: linear-gradient(90deg, #9a7230 0%, #c69a50 100%);
+}
+
+.preload-percent {
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.88;
+}
+
+.preload-fade-enter-active,
+.preload-fade-leave-active {
+  transition: opacity 0.24s ease;
+}
+
+.preload-fade-enter-from,
+.preload-fade-leave-to {
+  opacity: 0;
+}
+
 /* Centered main play stage */
 .stage-wrap {
   flex: 1;
@@ -2328,11 +5253,6 @@ onBeforeUnmount(() => {
   min-height: 18px;
 }
 
-.status-line.check {
-  color: var(--check-accent);
-  font-weight: 500;
-}
-
 /* Compact top & bottom player bars with mini captured piece strip (ref/3.jpg) */
 .player-bar {
   display: flex;
@@ -2362,6 +5282,7 @@ onBeforeUnmount(() => {
   width: 32px;
   height: 32px;
   border-radius: 50%;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2373,8 +5294,24 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
 }
 
+.avatar-circle.has-img {
+  padding: 0;
+  background: transparent;
+}
+
+.avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
 .avatar-circle[data-side='1'] {
-  color: #c2554a;
+  border-color: rgba(194, 85, 74, 0.72);
+}
+
+.avatar-circle[data-side='2'] {
+  border-color: var(--border-strong);
 }
 
 .player-info {
@@ -2570,6 +5507,115 @@ onBeforeUnmount(() => {
 .tool-btn:disabled {
   opacity: 0.32;
   cursor: not-allowed;
+}
+
+.ai-skin-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.ai-skin-wrap .tool-btn {
+  width: 100%;
+}
+
+.ai-skin-popover {
+  position: absolute;
+  right: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 210px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.36);
+  backdrop-filter: blur(14px);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-skin-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 0 2px;
+}
+
+.ai-skin-close {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ai-skin-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ai-skin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.ai-skin-option {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.ai-skin-option:hover {
+  background: var(--bg-hover);
+}
+
+.ai-skin-option.active {
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+}
+
+.ai-skin-thumb {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.ai-skin-name {
+  flex: 1;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-skin-check {
+  font-size: 12px;
+  color: #c89f5c;
+  font-weight: 700;
 }
 
 /* Fullscreen focus mode: board + compact bars scale proportionally to fill viewport */
@@ -2771,6 +5817,252 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 
+.pve-stats-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+
+.pve-stats-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  margin-bottom: 1px;
+}
+
+.pve-stats-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pve-tier-label {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.pve-tier-nums {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.profile-edit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rename-row .field-input {
+  flex: 1;
+  height: 30px;
+  font-size: 12px;
+}
+
+/* Replay playback control bar below board */
+.replay-bar {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.replay-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.replay-bar-title {
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.replay-step-badge {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.compact-exit {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.replay-bar-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.replay-slider {
+  flex: 1;
+  min-width: 60px;
+  accent-color: #c89f5c;
+  cursor: pointer;
+}
+
+.replay-bar-analysis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+
+.replay-analysis-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--text-secondary);
+}
+
+.replay-analysis-info strong {
+  color: #d6b170;
+}
+
+.app-root[data-theme='light'] .replay-analysis-info strong {
+  color: #9a7230;
+}
+
+.replay-analysis-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Saved replays list inside drawer */
+.replay-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.replay-card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.replay-card:hover,
+.replay-card.active {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.replay-card-main {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.replay-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.replay-result-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-active);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.replay-result-tag.win {
+  background: rgba(108, 154, 118, 0.22);
+  color: #7ec48c;
+}
+
+.replay-result-tag.loss {
+  background: rgba(201, 88, 79, 0.2);
+  color: #e07a72;
+}
+
+.replay-opp {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.replay-tier {
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.replay-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.replay-del-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.replay-del-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
 .form-stack {
   display: flex;
   flex-direction: column;
@@ -2906,23 +6198,118 @@ onBeforeUnmount(() => {
   height: 100%;
 }
 
+.chat-empty-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
 .chat-feed {
   flex: 1;
   list-style: none;
   margin: 0;
-  padding: 8px 10px;
+  padding: 12px 10px;
   overflow-y: auto;
   border-radius: 8px;
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chat-msg-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.chat-msg-row.is-self {
+  flex-direction: row-reverse;
+}
+
+.chat-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
   font-size: 12px;
-  line-height: 1.6;
+  font-weight: 600;
+}
+
+.chat-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.chat-bubble-col {
+  max-width: calc(100% - 42px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.chat-msg-row.is-self .chat-bubble-col {
+  align-items: flex-end;
+}
+
+.chat-sender-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chat-msg-row.is-self .chat-sender-meta {
+  flex-direction: row-reverse;
+}
+
+.chat-sender-name {
+  color: var(--text-secondary);
+  font-weight: 500;
 }
 
 .chat-meta {
   color: var(--text-muted);
-  font-size: 11px;
-  margin-right: 5px;
+  font-size: 10px;
+}
+
+.chat-bubble {
+  padding: 7px 11px;
+  border-radius: 10px;
+  border-top-left-radius: 3px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.chat-msg-row.is-self .chat-bubble {
+  border-top-left-radius: 10px;
+  border-top-right-radius: 3px;
+  background: var(--bg-active);
+  border-color: var(--border-strong);
 }
 
 .chat-compose {
@@ -3001,41 +6388,185 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 780px) {
-  .stage-wrap {
-    padding: 10px 60px 16px 10px;
+  .nav-bar {
+    height: 46px;
+    padding: 0 10px;
+    gap: 6px;
   }
-  .stage-play-area {
-    flex-direction: column;
+  .nav-left {
+    gap: 8px;
+  }
+  .brand {
+    font-size: 13px;
+  }
+  .mode-nav {
+    gap: 3px;
+  }
+  .nav-btn {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .nav-dropdown {
+    max-width: calc(100vw - 24px);
+  }
+  .nav-account-wrap {
+    --popover-w: min(296px, calc(100vw - 20px));
+  }
+  .account-popover {
+    top: 48px;
+  }
+  .update-bar {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding: 6px 10px;
+    text-align: center;
+  }
+  .home-stage {
+    padding: 24px 16px 84px 16px;
+    align-items: flex-start;
+  }
+  .home-inner {
+    gap: 28px;
+  }
+  .home-features {
+    grid-template-columns: 1fr;
     gap: 10px;
   }
+  .stage-wrap {
+    padding: 8px 8px 74px 8px;
+    align-items: flex-start;
+  }
+  .stage-play-area {
+    width: 100%;
+    flex-direction: column;
+    gap: 8px;
+  }
   .board-column {
-    width: min(560px, calc(100vw - 74px));
+    width: min(560px, calc(100vw - 16px));
+    gap: 6px;
+  }
+  .player-bar {
+    padding: 5px 8px;
+    gap: 8px;
+  }
+  .captured-mini {
+    width: 24px;
+    height: 24px;
+  }
+  .captured-strip {
+    min-height: 24px;
+    gap: 2px;
   }
   .board-toolbar {
-    width: auto;
-    max-width: 100%;
+    width: 100%;
+    max-width: min(560px, calc(100vw - 16px));
+    box-sizing: border-box;
     flex-direction: row;
     flex-wrap: wrap;
     justify-content: center;
-    padding: 6px 8px;
+    padding: 6px 6px;
+    gap: 4px;
   }
   .difficulty-group {
     flex-direction: row;
     align-items: center;
+    gap: 3px;
   }
   .toolbar-divider {
     width: 1px;
-    height: 24px;
+    height: 22px;
     margin: 0 2px;
   }
   .tool-btn {
-    padding: 4px 6px;
+    min-width: 44px;
+    padding: 5px 6px;
+    font-size: 10.5px;
   }
+  .ai-skin-popover {
+    right: auto;
+    left: 50%;
+    top: auto;
+    bottom: calc(100% + 8px);
+    transform: translateX(-50%);
+    width: min(220px, calc(100vw - 24px));
+  }
+  .replay-bar-controls {
+    flex-wrap: wrap;
+  }
+  /* Mobile bottom dock for right sidebar */
   .vector-sidebar {
-    right: 6px;
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    transform: none;
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
+    background: var(--bg-nav);
+    border-top: 1px solid var(--border-subtle);
+    backdrop-filter: blur(12px);
+    z-index: 35;
+  }
+  .rail-item {
+    flex: 1;
+    width: auto;
+    padding: 5px 2px;
+    font-size: 10px;
+    gap: 2px;
+  }
+  .rail-item svg {
+    width: 18px;
+    height: 18px;
   }
   .side-drawer {
-    right: 60px;
+    top: 52px;
+    left: 50%;
+    right: auto;
+    bottom: 62px;
+    transform: translateX(-50%);
+    width: min(94vw, 380px);
+    z-index: 40;
+  }
+}
+
+@media (max-width: 480px) {
+  .brand {
+    font-size: 12px;
+    letter-spacing: 0.01em;
+  }
+  .nav-btn {
+    padding: 0 6px;
+    font-size: 11.5px;
+  }
+  .nav-hint {
+    display: none;
+  }
+  .home-actions {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .home-cta-primary,
+  .home-cta-secondary {
+    justify-content: center;
+    width: 100%;
+  }
+  .feature-card {
+    padding: 15px 16px;
+  }
+  .clock-area {
+    font-size: 11px;
+  }
+}
+
+@media (max-height: 700px) and (min-width: 781px) {
+  .board-column {
+    width: min(630px, calc((100vh - 180px) * 0.9), calc(100vw - 170px));
   }
 }
 </style>

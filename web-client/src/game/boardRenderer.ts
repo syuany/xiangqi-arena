@@ -18,23 +18,41 @@ const BASE_PAD_RATIO_X = 48 / 540;
 const BASE_PAD_RATIO_Y = 48 / 600;
 const HIT_RADIUS_RATIO = 0.48;
 const PIECE_DRAW_RATIO = 0.94;
-const LAST_MOVE_ORIGIN_RATIO = 0.24;
-const LAST_MOVE_DEST_RATIO = 0.46;
-const CHECK_RING_RATIO = 0.48;
+const LAST_MOVE_ORIGIN_RATIO = 0.22;
+const LAST_MOVE_ORIGIN_DOT_RATIO = 0.082;
+const LAST_MOVE_DEST_RATIO = 0.395;
 const MAX_DPR = 2.5;
 const SKINS_BASE_PATH = '/assets/skins';
+const ASSET_CONTENT_VERSION =
+  typeof __ASSET_CONTENT_VERSION__ === 'string' && __ASSET_CONTENT_VERSION__
+    ? __ASSET_CONTENT_VERSION__
+    : 'dev';
 
-const SELECT_LIFT_DURATION_MS = 110;
-const SELECT_LIFT_MAX_PX = 6;
-const SELECT_SCALE_BOOST = 0.07;
+/** Appends the content-hash version query parameter to a fixed-path static asset URL. */
+export function withAssetVersion(url: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}v=${encodeURIComponent(ASSET_CONTENT_VERSION)}`;
+}
 
-const MOVE_FLIGHT_DURATION_MS = 110;
-const ROLLBACK_FLIGHT_DURATION_MS = 95;
-const MOVE_FLIGHT_ARC_PX = 12;
-const MOVE_FLIGHT_SCALE_BOOST = 0.07;
-const REVEAL_FLIP_DURATION_MS = 150;
-const REVEAL_FLIP_LIFT_PX = 4;
-const MIN_FLIP_SCALE_X = 0.04;
+const SELECT_LIFT_DURATION_MS = 125;
+const SELECT_LIFT_MAX_PX = 7;
+const SELECT_SCALE_BOOST = 0.075;
+const SELECT_TILT_RAD = -0.075;
+
+const MOVE_FLIGHT_DURATION_MS = 205;
+const CAPTURE_FLIGHT_DURATION_MS = 260;
+const ROLLBACK_FLIGHT_DURATION_MS = 110;
+const MOVE_FLIGHT_ARC_PX = 16;
+const MOVE_FLIGHT_SCALE_BOOST = 0.08;
+const CAPTURE_FLIGHT_ARC_PX = 28;
+const CAPTURE_FLIGHT_SCALE_BOOST = 0.14;
+const CAPTURE_TILT_RAD = 0.14;
+const REVEAL_FLIP_DURATION_MS = 290;
+const REVEAL_FLIP_LIFT_PX = 9;
+const MIN_FLIP_SCALE_Y = 0.04;
+const UNDO_FLIGHT_DURATION_MS = 220;
+const UNDO_FLIGHT_ARC_PX = 14;
+const UNDO_REVIVE_DURATION_MS = 220;
 
 const ALL_PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
   PieceType.HIDDEN,
@@ -76,13 +94,6 @@ export const BOARD_SKINS: Readonly<Record<number, BoardSkinMeta>> = {
     assetKey: 'board_classic_wood',
     fallbackBg: '#d6b586',
     fallbackLine: '#705032',
-  },
-  2: {
-    id: 2,
-    name: '青花瓷韵棋盘',
-    assetKey: 'board_blue_porcelain',
-    fallbackBg: '#e3ecf5',
-    fallbackLine: '#2a4e86',
   },
   3: {
     id: 3,
@@ -152,22 +163,6 @@ export const PIECE_SKINS: Readonly<Record<number, PieceSkinMeta>> = {
     fallbackRed: '#921e14',
     fallbackBlack: '#1c1916',
   },
-  102: {
-    id: 102,
-    name: '翡翠玉石棋子',
-    assetKey: 'piece_emerald_jade',
-    fallbackFace: '#c6e8d6',
-    fallbackRed: '#9e1a2c',
-    fallbackBlack: '#124230',
-  },
-  103: {
-    id: 103,
-    name: '玄铁战甲棋子',
-    assetKey: 'piece_obsidian_iron',
-    fallbackFace: '#343942',
-    fallbackRed: '#e46658',
-    fallbackBlack: '#e0e4ea',
-  },
   104: {
     id: 104,
     name: '宋韵通宝棋子',
@@ -230,13 +225,13 @@ export function resolvePieceSkin(skinId?: number): PieceSkinMeta {
   return PIECE_SKINS[DEFAULT_PIECE_SKIN_ID];
 }
 
-/** Returns the static PNG URL for the specified board skin ID. */
+/** Returns the versioned static PNG URL for the specified board skin ID. */
 export function getBoardAssetUrl(skinId?: number): string {
   const meta = resolveBoardSkin(skinId);
-  return `${SKINS_BASE_PATH}/boards/${meta.assetKey}/board.png`;
+  return withAssetVersion(`${SKINS_BASE_PATH}/boards/${meta.assetKey}/board.png`);
 }
 
-/** Returns the static PNG URL for a single piece (face-up or hidden back). */
+/** Returns the versioned static PNG URL for a single piece (face-up or hidden back). */
 export function getPieceAssetUrl(
   skinId: number | undefined,
   side: SideValue,
@@ -249,7 +244,9 @@ export function getPieceAssetUrl(
     isHidden || type === PieceType.HIDDEN
       ? 'hidden'
       : PIECE_FILE_STEMS[type] ?? 'hidden';
-  return `${SKINS_BASE_PATH}/pieces/${meta.assetKey}/${sidePrefix}_${stem}.png`;
+  return withAssetVersion(
+    `${SKINS_BASE_PATH}/pieces/${meta.assetKey}/${sidePrefix}_${stem}.png`,
+  );
 }
 
 /** Returns the static preview thumbnail URL for any shop skin ID. */
@@ -268,12 +265,37 @@ export interface RenderOptions {
   pieces: VisiblePiece[];
   selected?: Position | null;
   lastMove?: Move | null;
+  hintMove?: Move | null;
   perspective?: SideValue;
-  isCheck?: boolean;
-  checkedSide?: SideValue;
   boardSkinId?: number;
+  pieceSkinId?: number;
   redPieceSkinId?: number;
   blackPieceSkinId?: number;
+}
+
+/** Single piece returning to its previous square during an undo animation. */
+export interface UndoMoveItem {
+  from: Position;
+  to: Position;
+  side: SideValue;
+  beforeType: PieceTypeValue;
+  beforeIsHidden: boolean;
+  afterType: PieceTypeValue;
+  afterIsHidden: boolean;
+  rehide: boolean;
+  delayMs?: number;
+}
+
+/** Captured piece fading back onto the board during an undo animation. */
+export interface UndoReviveItem {
+  piece: VisiblePiece;
+  delayMs?: number;
+}
+
+/** Parameters describing a reverse-flight undo animation (supports 1-step & 2-step). */
+export interface UndoAnimationParams {
+  moves: UndoMoveItem[];
+  revived: UndoReviveItem[];
 }
 
 /** Parameters describing a move flight (and optional hidden reveal flip). */
@@ -284,6 +306,8 @@ export interface MoveAnimationParams {
   finalType: PieceTypeValue;
   revealed: boolean;
   finalIsHidden: boolean;
+  captured?: boolean;
+  capturedPiece?: VisiblePiece | null;
 }
 
 /** Parameters describing an immediate local optimistic move or rollback. */
@@ -293,6 +317,8 @@ export interface OptimisticMoveParams {
   side: SideValue;
   type: PieceTypeValue;
   isHidden: boolean;
+  captured?: boolean;
+  capturedPiece?: VisiblePiece | null;
 }
 
 interface CachedImage {
@@ -316,11 +342,21 @@ interface ActiveMoveAnim {
   finalType: PieceTypeValue;
   revealed: boolean;
   finalIsHidden: boolean;
+  captured: boolean;
+  capturedPiece: VisiblePiece | null;
   startTime: number;
   flightDurationMs: number;
   startLiftPx: number;
+  startTiltRad: number;
   startOverrideFrac?: number;
   originToPos?: Position;
+}
+
+interface ActiveUndoAnim {
+  startTime: number;
+  totalDurationMs: number;
+  moves: UndoMoveItem[];
+  revived: UndoReviveItem[];
 }
 
 function posKey(pos: Position): string {
@@ -340,12 +376,6 @@ function clamp01(value: number): number {
 function easeOutCubic(t: number): number {
   const inv = 1 - clamp01(t);
   return 1 - inv * inv * inv;
-}
-
-function easeOutQuart(t: number): number {
-  const inv = 1 - clamp01(t);
-  const inv2 = inv * inv;
-  return 1 - inv2 * inv2;
 }
 
 function easeInOutQuad(t: number): number {
@@ -383,6 +413,7 @@ export class BoardRenderer {
   private selectedLift: LiftAnim | null = null;
   private readonly fallingLifts = new Map<string, LiftAnim>();
   private activeMoveAnim: ActiveMoveAnim | null = null;
+  private activeUndoAnim: ActiveUndoAnim | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -441,10 +472,11 @@ export class BoardRenderer {
     }
   }
 
-  /** Starts a smooth flight (and optional 3D flip) animation for a move. */
+  /** Starts a smooth flight (and optional 3D vertical flip) animation for a move. */
   animateMove(params: MoveAnimationParams): void {
     const now = performance.now();
-    const startLiftPx = this.consumeLiftPx(params.from, now);
+    const { liftPx, tiltRad } = this.consumeLiftState(params.from, now);
+    const isCapture = Boolean(params.captured);
 
     this.activeMoveAnim = {
       from: { ...params.from },
@@ -453,9 +485,14 @@ export class BoardRenderer {
       finalType: params.finalType,
       revealed: params.revealed,
       finalIsHidden: params.finalIsHidden,
+      captured: isCapture,
+      capturedPiece: params.capturedPiece ? { ...params.capturedPiece } : null,
       startTime: now,
-      flightDurationMs: MOVE_FLIGHT_DURATION_MS,
-      startLiftPx,
+      flightDurationMs: isCapture
+        ? CAPTURE_FLIGHT_DURATION_MS
+        : MOVE_FLIGHT_DURATION_MS,
+      startLiftPx: liftPx,
+      startTiltRad: tiltRad,
     };
     this.ensureAnimLoop();
   }
@@ -466,7 +503,8 @@ export class BoardRenderer {
    */
   startOptimisticMove(params: OptimisticMoveParams): void {
     const now = performance.now();
-    const startLiftPx = this.consumeLiftPx(params.from, now);
+    const { liftPx, tiltRad } = this.consumeLiftState(params.from, now);
+    const isCapture = Boolean(params.captured);
 
     this.activeMoveAnim = {
       from: { ...params.from },
@@ -475,9 +513,14 @@ export class BoardRenderer {
       finalType: params.type,
       revealed: false,
       finalIsHidden: params.isHidden,
+      captured: isCapture,
+      capturedPiece: params.capturedPiece ? { ...params.capturedPiece } : null,
       startTime: now,
-      flightDurationMs: MOVE_FLIGHT_DURATION_MS,
-      startLiftPx,
+      flightDurationMs: isCapture
+        ? CAPTURE_FLIGHT_DURATION_MS
+        : MOVE_FLIGHT_DURATION_MS,
+      startLiftPx: liftPx,
+      startTiltRad: tiltRad,
     };
     this.ensureAnimLoop();
   }
@@ -497,6 +540,12 @@ export class BoardRenderer {
         anim.finalType = params.finalType;
         anim.revealed = params.revealed;
         anim.finalIsHidden = params.finalIsHidden;
+        if (params.captured) {
+          anim.captured = true;
+          if (!anim.capturedPiece && params.capturedPiece) {
+            anim.capturedPiece = { ...params.capturedPiece };
+          }
+        }
         this.ensureAnimLoop();
         return;
       }
@@ -511,9 +560,12 @@ export class BoardRenderer {
         finalType: params.finalType,
         revealed: true,
         finalIsHidden: params.finalIsHidden,
+        captured: false,
+        capturedPiece: null,
         startTime: now,
         flightDurationMs: 0,
         startLiftPx: 0,
+        startTiltRad: 0,
       };
       this.ensureAnimLoop();
     } else {
@@ -538,10 +590,11 @@ export class BoardRenderer {
       samePos(anim.to, params.to)
     ) {
       const elapsed = Math.max(0, now - anim.startTime);
-      const p = easeOutQuart(elapsed / anim.flightDurationMs);
+      const p = easeOutCubic(clamp01(elapsed / (anim.flightDurationMs * 0.86)));
+      const arcMax = anim.captured ? CAPTURE_FLIGHT_ARC_PX : MOVE_FLIGHT_ARC_PX;
       startOverrideFrac = clamp01(p);
       startLiftPx =
-        anim.startLiftPx * (1 - p) + Math.sin(p * Math.PI) * MOVE_FLIGHT_ARC_PX;
+        anim.startLiftPx * (1 - p) + Math.sin(p * Math.PI) * arcMax;
     }
 
     this.activeMoveAnim = {
@@ -551,36 +604,108 @@ export class BoardRenderer {
       finalType: params.type,
       revealed: false,
       finalIsHidden: params.isHidden,
+      captured: false,
+      capturedPiece: null,
       startTime: now,
       flightDurationMs: ROLLBACK_FLIGHT_DURATION_MS,
       startLiftPx,
+      startTiltRad: 0,
       startOverrideFrac,
       originToPos: { ...params.to },
     };
     this.ensureAnimLoop();
   }
 
-  private consumeLiftPx(from: Position, now: number): number {
+  private consumeLiftState(
+    from: Position,
+    now: number,
+  ): { liftPx: number; tiltRad: number } {
     const fromKey = posKey(from);
     if (this.selectedLift && this.selectedLift.key === fromKey) {
-      const px = evalLiftProgress(this.selectedLift, now) * SELECT_LIFT_MAX_PX;
+      const prog = evalLiftProgress(this.selectedLift, now);
       this.selectedLift = null;
       this.lastSelectedKey = null;
-      return px;
+      return {
+        liftPx: prog * SELECT_LIFT_MAX_PX,
+        tiltRad: prog * SELECT_TILT_RAD,
+      };
     }
     if (this.fallingLifts.has(fromKey)) {
       const falling = this.fallingLifts.get(fromKey);
       this.fallingLifts.delete(fromKey);
       if (falling) {
-        return evalLiftProgress(falling, now) * SELECT_LIFT_MAX_PX;
+        const prog = evalLiftProgress(falling, now);
+        return {
+          liftPx: prog * SELECT_LIFT_MAX_PX,
+          tiltRad: prog * SELECT_TILT_RAD,
+        };
       }
     }
-    return 0;
+    return { liftPx: 0, tiltRad: 0 };
   }
 
-  /** Cancels any in-flight move or lift animations (e.g., on undo or new room). */
+  /** Starts a smooth reverse-flight (and optional re-hide/revive) undo animation. */
+  animateUndo(params: UndoAnimationParams): void {
+    this.activeMoveAnim = null;
+    this.selectedLift = null;
+    this.lastSelectedKey = null;
+    this.fallingLifts.clear();
+
+    if (params.moves.length === 0 && params.revived.length === 0) {
+      this.activeUndoAnim = null;
+      return;
+    }
+
+    const now = performance.now();
+    let maxEndMs = 0;
+    const moves = params.moves.map((m) => {
+      const delay = m.delayMs ?? 0;
+      maxEndMs = Math.max(maxEndMs, delay + UNDO_FLIGHT_DURATION_MS);
+      return {
+        ...m,
+        from: { ...m.from },
+        to: { ...m.to },
+        delayMs: delay,
+      };
+    });
+    const revived = params.revived.map((r) => {
+      const delay = r.delayMs ?? 0;
+      maxEndMs = Math.max(maxEndMs, delay + UNDO_REVIVE_DURATION_MS);
+      return {
+        piece: { ...r.piece },
+        delayMs: delay,
+      };
+    });
+
+    this.activeUndoAnim = {
+      startTime: now,
+      totalDurationMs: Math.max(UNDO_FLIGHT_DURATION_MS, maxEndMs),
+      moves,
+      revived,
+    };
+    this.ensureAnimLoop();
+  }
+
+  /** Retriggers the lift + tilt selection animation on an already-selected piece. */
+  retriggerSelectAnimation(pos: Position): void {
+    const now = performance.now();
+    const key = posKey(pos);
+    this.fallingLifts.delete(key);
+    this.lastSelectedKey = key;
+    this.selectedLift = {
+      key,
+      pos: { ...pos },
+      startTime: now,
+      fromProgress: 0,
+      toProgress: 1,
+    };
+    this.ensureAnimLoop();
+  }
+
+  /** Cancels any in-flight move, undo, or lift animations (e.g., on new room). */
   cancelAnimations(): void {
     this.activeMoveAnim = null;
+    this.activeUndoAnim = null;
     this.selectedLift = null;
     this.lastSelectedKey = null;
     this.fallingLifts.clear();
@@ -694,6 +819,15 @@ export class BoardRenderer {
   }
 
   private hasActiveAnimations(now: number): boolean {
+    if (this.lastRenderOpts?.hintMove) {
+      return true;
+    }
+    if (this.activeUndoAnim !== null) {
+      if (now - this.activeUndoAnim.startTime < this.activeUndoAnim.totalDurationMs) {
+        return true;
+      }
+      this.activeUndoAnim = null;
+    }
     if (this.activeMoveAnim !== null) {
       const totalMs =
         this.activeMoveAnim.flightDurationMs +
@@ -768,7 +902,11 @@ export class BoardRenderer {
   /** Draws the complete static-asset board, subtle markers, and animated pieces. */
   render(opts: RenderOptions): void {
     this.lastRenderOpts = opts;
-    this.preloadSkin(opts.boardSkinId, opts.redPieceSkinId, opts.blackPieceSkinId);
+    this.preloadSkin(
+      opts.boardSkinId,
+      opts.redPieceSkinId ?? opts.pieceSkinId,
+      opts.blackPieceSkinId ?? opts.pieceSkinId,
+    );
 
     const now = performance.now();
     this.syncSelectionAnimation(opts.selected ?? null, now);
@@ -779,6 +917,15 @@ export class BoardRenderer {
     } else {
       this.stopAnimLoop();
     }
+  }
+
+  private resolveSidePieceSkinId(
+    side: SideValue,
+    opts: RenderOptions,
+  ): number | undefined {
+    return side === Side.RED
+      ? (opts.redPieceSkinId ?? opts.pieceSkinId)
+      : (opts.blackPieceSkinId ?? opts.pieceSkinId);
   }
 
   private syncSelectionAnimation(selected: Position | null, now: number): void {
@@ -844,6 +991,13 @@ export class BoardRenderer {
       this.drawLastMoveMarker(opts.lastMove, perspective);
     }
 
+    // Check if an active undo animation is still running.
+    let undoAnim = this.activeUndoAnim;
+    if (undoAnim && now - undoAnim.startTime >= undoAnim.totalDurationMs) {
+      this.activeUndoAnim = null;
+      undoAnim = null;
+    }
+
     // Check if an active move animation is still running.
     let anim = this.activeMoveAnim;
     if (anim) {
@@ -855,6 +1009,15 @@ export class BoardRenderer {
       }
     }
     const animatedDestKey = anim ? posKey(anim.to) : null;
+    const undoHiddenKeys = new Set<string>();
+    if (undoAnim) {
+      for (const m of undoAnim.moves) {
+        undoHiddenKeys.add(posKey(m.to));
+      }
+      for (const r of undoAnim.revived) {
+        undoHiddenKeys.add(posKey(r.piece));
+      }
+    }
 
     // 3. Static PNG pieces (deferring the currently selected or flying piece to draw on top)
     const cellSize = Math.min(this.stepX, this.stepY);
@@ -873,9 +1036,11 @@ export class BoardRenderer {
       if (animatedDestKey && key === animatedDestKey) {
         continue;
       }
+      if (undoHiddenKeys.has(key)) {
+        continue;
+      }
 
-      const pieceSkinId =
-        piece.side === Side.RED ? opts.redPieceSkinId : opts.blackPieceSkinId;
+      const pieceSkinId = this.resolveSidePieceSkinId(piece.side, opts);
       const { x, y } = this.toDisplayCoords(
         { row: piece.row, col: piece.col },
         perspective,
@@ -896,6 +1061,7 @@ export class BoardRenderer {
       const liftProg = falling ? evalLiftProgress(falling, now) : 0;
       const liftPx = liftProg * SELECT_LIFT_MAX_PX;
       const scale = 1 + liftProg * SELECT_SCALE_BOOST;
+      const rotationRad = liftProg * SELECT_TILT_RAD;
 
       this.drawPieceSprite({
         x,
@@ -908,17 +1074,18 @@ export class BoardRenderer {
         liftPx,
         scale,
         scaleX: 1,
+        scaleY: 1,
+        rotationRad,
         shadowStrength: liftProg,
       });
-
-      this.drawCheckRingIfNeeded(piece, x, y - liftPx, cellSize, opts);
     }
 
-    // 4. Draw lifted selected piece on top with clean lift, subtle scale, and soft shadow
+    // 4. Draw lifted selected piece on top with clean lift, subtle tilt, scale, and soft shadow
     if (liftedSelectedPiece) {
       const { piece, x, y, liftProgress, skinId } = liftedSelectedPiece;
       const liftPx = liftProgress * SELECT_LIFT_MAX_PX;
       const scale = 1 + liftProgress * SELECT_SCALE_BOOST;
+      const rotationRad = liftProgress * SELECT_TILT_RAD;
 
       this.drawPieceSprite({
         x,
@@ -931,23 +1098,187 @@ export class BoardRenderer {
         liftPx,
         scale,
         scaleX: 1,
+        scaleY: 1,
+        rotationRad,
         shadowStrength: liftProgress,
       });
-
-      this.drawCheckRingIfNeeded(piece, x, y - liftPx, cellSize, opts);
     }
 
-    // 5. Draw active flying / flipping piece above everything else
+    // 5. Draw active undo reverse-flight & revive animations
+    if (undoAnim) {
+      this.drawActiveUndoAnim(undoAnim, opts, perspective, drawSize, now);
+    }
+
+    // 6. Draw active flying / capturing / flipping piece above everything else
     if (anim) {
-      this.drawActiveMoveAnim(anim, opts, perspective, cellSize, drawSize, now);
+      this.drawActiveMoveAnim(anim, opts, perspective, drawSize, now);
     }
+
+    // 7. Draw AI hint indicator above board & pieces
+    if (opts.hintMove) {
+      this.drawHintOverlay(opts.hintMove, perspective, cellSize, now);
+    }
+  }
+
+  private drawActiveUndoAnim(
+    undo: ActiveUndoAnim,
+    opts: RenderOptions,
+    perspective: SideValue,
+    drawSize: number,
+    now: number,
+  ): void {
+    const elapsed = Math.max(0, now - undo.startTime);
+
+    // Draw revived captured pieces fading & scaling back onto the board first
+    for (const item of undo.revived) {
+      const delay = item.delayMs ?? 0;
+      const localT = clamp01((elapsed - delay) / UNDO_REVIVE_DURATION_MS);
+      const eased = easeOutCubic(localT);
+      const pt = this.toDisplayCoords(
+        { row: item.piece.row, col: item.piece.col },
+        perspective,
+      );
+      this.drawPieceSprite({
+        x: pt.x,
+        y: pt.y,
+        drawSize,
+        side: item.piece.side,
+        type: item.piece.type,
+        isHidden: item.piece.is_hidden,
+        skinId: this.resolveSidePieceSkinId(item.piece.side, opts),
+        liftPx: (1 - eased) * 4,
+        scale: 0.78 + 0.22 * eased,
+        scaleX: 1,
+        scaleY: 1,
+        rotationRad: 0,
+        shadowStrength: (1 - eased) * 0.2,
+        alpha: eased,
+      });
+    }
+
+    // Draw returning pieces flying backwards along a smooth arc
+    for (const mv of undo.moves) {
+      const delay = mv.delayMs ?? 0;
+      const rawT = clamp01((elapsed - delay) / UNDO_FLIGHT_DURATION_MS);
+      const fromPt = this.toDisplayCoords(mv.from, perspective);
+      const toPt = this.toDisplayCoords(mv.to, perspective);
+      const p = easeOutCubic(rawT);
+      const x = fromPt.x + (toPt.x - fromPt.x) * p;
+      const y = fromPt.y + (toPt.y - fromPt.y) * p;
+      const arcLift = Math.sin(rawT * Math.PI) * UNDO_FLIGHT_ARC_PX;
+      const normLift = clamp01(arcLift / UNDO_FLIGHT_ARC_PX);
+
+      let drawType = mv.afterType;
+      let drawHidden = mv.afterIsHidden;
+      let scaleY = 1;
+      if (mv.rehide) {
+        const flipT = clamp01((rawT - 0.18) / 0.64);
+        scaleY = Math.max(MIN_FLIP_SCALE_Y, Math.abs(Math.cos(flipT * Math.PI)));
+        if (flipT < 0.5) {
+          drawType = mv.beforeType;
+          drawHidden = mv.beforeIsHidden;
+        } else {
+          drawType = PieceType.HIDDEN;
+          drawHidden = true;
+        }
+      }
+
+      this.drawPieceSprite({
+        x,
+        y,
+        drawSize,
+        side: mv.side,
+        type: drawType,
+        isHidden: drawHidden,
+        skinId: this.resolveSidePieceSkinId(mv.side, opts),
+        liftPx: arcLift,
+        scale: 1 + normLift * 0.06,
+        scaleX: 1,
+        scaleY,
+        rotationRad: 0,
+        shadowStrength: normLift * 0.8,
+      });
+    }
+  }
+
+  private drawHintOverlay(
+    move: Move,
+    perspective: SideValue,
+    cellSize: number,
+    now: number,
+  ): void {
+    const ctx = this.ctx;
+    const fromPt = this.toDisplayCoords(move.from, perspective);
+    const toPt = this.toDisplayCoords(move.to, perspective);
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.006);
+
+    ctx.save();
+
+    // Origin golden ring
+    ctx.strokeStyle = `rgba(236, 196, 112, ${(0.72 + pulse * 0.22).toFixed(3)})`;
+    ctx.lineWidth = 2.4;
+    ctx.shadowColor = 'rgba(236, 196, 112, 0.55)';
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.arc(fromPt.x, fromPt.y, cellSize * 0.44, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Dashed connector line + arrowhead from origin to destination
+    const dx = toPt.x - fromPt.x;
+    const dy = toPt.y - fromPt.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > cellSize * 0.4) {
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const startX = fromPt.x + ux * (cellSize * 0.36);
+      const startY = fromPt.y + uy * (cellSize * 0.36);
+      const endX = toPt.x - ux * (cellSize * 0.34);
+      const endY = toPt.y - uy * (cellSize * 0.34);
+
+      ctx.strokeStyle = 'rgba(244, 208, 128, 0.88)';
+      ctx.lineWidth = 2.8;
+      ctx.setLineDash([6, 5]);
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.lineTo(endX, endY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Arrowhead
+      const headLen = Math.max(9, cellSize * 0.2);
+      const angle = Math.atan2(dy, dx);
+      ctx.fillStyle = 'rgba(244, 208, 128, 0.95)';
+      ctx.beginPath();
+      ctx.moveTo(toPt.x - ux * (cellSize * 0.22), toPt.y - uy * (cellSize * 0.22));
+      ctx.lineTo(
+        endX - headLen * Math.cos(angle - Math.PI / 6),
+        endY - headLen * Math.sin(angle - Math.PI / 6),
+      );
+      ctx.lineTo(
+        endX - headLen * Math.cos(angle + Math.PI / 6),
+        endY - headLen * Math.sin(angle + Math.PI / 6),
+      );
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Pulsing target golden halo
+    const targetRadius = cellSize * (0.43 + pulse * 0.05);
+    ctx.strokeStyle = `rgba(248, 214, 134, ${(0.8 + pulse * 0.2).toFixed(3)})`;
+    ctx.lineWidth = 2.6;
+    ctx.shadowColor = 'rgba(248, 214, 134, 0.72)';
+    ctx.shadowBlur = 10 + pulse * 6;
+    ctx.beginPath();
+    ctx.arc(toPt.x, toPt.y, targetRadius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.restore();
   }
 
   private drawActiveMoveAnim(
     anim: ActiveMoveAnim,
     opts: RenderOptions,
     perspective: SideValue,
-    cellSize: number,
     drawSize: number,
     now: number,
   ): void {
@@ -962,17 +1293,134 @@ export class BoardRenderer {
         y: toPt.y + (origDestPt.y - toPt.y) * frac,
       };
     }
-    const skinId =
-      anim.side === Side.RED ? opts.redPieceSkinId : opts.blackPieceSkinId;
+    const skinId = this.resolveSidePieceSkinId(anim.side, opts);
 
     if (anim.flightDurationMs > 0 && elapsed < anim.flightDurationMs) {
-      const p = easeOutQuart(elapsed / anim.flightDurationMs);
-      const x = fromPt.x + (toPt.x - fromPt.x) * p;
-      const y = fromPt.y + (toPt.y - fromPt.y) * p;
-      const arcLift =
-        anim.startLiftPx * (1 - p) + Math.sin(p * Math.PI) * MOVE_FLIGHT_ARC_PX;
-      const normalizedLift = clamp01(arcLift / MOVE_FLIGHT_ARC_PX);
-      const scale = 1 + normalizedLift * MOVE_FLIGHT_SCALE_BOOST;
+      const rawT = clamp01(elapsed / anim.flightDurationMs);
+
+      // For capture moves, keep the captured piece visible at `to` until the
+      // attacking piece slams down onto it (fade out cleanly during 0.72..0.84).
+      if (anim.captured && anim.capturedPiece && rawT < 0.84) {
+        const cap = anim.capturedPiece;
+        const capSkinId = this.resolveSidePieceSkinId(cap.side, opts);
+        const fadeT = rawT < 0.72 ? 0 : clamp01((rawT - 0.72) / 0.12);
+        this.drawPieceSprite({
+          x: toPt.x,
+          y: toPt.y,
+          drawSize,
+          side: cap.side,
+          type: cap.type,
+          isHidden: cap.is_hidden,
+          skinId: capSkinId,
+          liftPx: 0,
+          scale: 1 - fadeT * 0.12,
+          scaleX: 1,
+          scaleY: 1,
+          rotationRad: 0,
+          shadowStrength: 0,
+          alpha: 1 - fadeT,
+        });
+      }
+
+      if (anim.captured) {
+        // Distinct capture slam: higher arc, slight forward tilt, forceful drop & impact settle
+        const landPhase = 0.86;
+        let x: number;
+        let y: number;
+        let arcLift: number;
+        let scale: number;
+        let rotationRad: number;
+        let shadowStrength: number;
+
+        if (rawT < landPhase) {
+          const ft = rawT / landPhase;
+          const horizT = easeInOutQuad(ft);
+          x = fromPt.x + (toPt.x - fromPt.x) * horizT;
+          y = fromPt.y + (toPt.y - fromPt.y) * horizT;
+
+          // Asymmetric gravity arc: rises smoothly to apex around ft=0.45, then slams down
+          const arcShape =
+            ft < 0.45
+              ? Math.sin((ft / 0.45) * (Math.PI / 2))
+              : Math.cos(((ft - 0.45) / 0.55) * (Math.PI / 2));
+          const weightedArc = Math.pow(Math.max(0, arcShape), 0.9);
+          arcLift =
+            anim.startLiftPx * (1 - ft) + weightedArc * CAPTURE_FLIGHT_ARC_PX;
+          const normLift = clamp01(arcLift / CAPTURE_FLIGHT_ARC_PX);
+          scale = 1 + normLift * CAPTURE_FLIGHT_SCALE_BOOST;
+
+          const dx = toPt.x - fromPt.x;
+          const tiltDir = Math.abs(dx) > 4 ? (dx > 0 ? 1 : -1) : -1;
+          rotationRad =
+            anim.startTiltRad * (1 - ft) +
+            Math.sin(ft * Math.PI) * CAPTURE_TILT_RAD * tiltDir;
+          shadowStrength = normLift;
+        } else {
+          // Firm landing press-down impact settle
+          const st = (rawT - landPhase) / (1 - landPhase);
+          x = toPt.x;
+          y = toPt.y;
+          arcLift = 0;
+          scale = 1 - Math.sin(st * Math.PI) * 0.055;
+          rotationRad = 0;
+          shadowStrength = (1 - st) * 0.25;
+        }
+
+        this.drawPieceSprite({
+          x,
+          y,
+          drawSize,
+          side: anim.side,
+          type: anim.revealed ? PieceType.HIDDEN : anim.finalType,
+          isHidden: anim.revealed || anim.finalIsHidden,
+          skinId,
+          liftPx: arcLift,
+          scale,
+          scaleX: 1,
+          scaleY: 1,
+          rotationRad,
+          shadowStrength,
+        });
+        return;
+      }
+
+      // Normal move flight: smooth glide + clear drop-down landing feel
+      const landPhase = 0.86;
+      let x: number;
+      let y: number;
+      let arcLift: number;
+      let scale: number;
+      let rotationRad: number;
+      let shadowStrength: number;
+
+      if (rawT < landPhase) {
+        const ft = rawT / landPhase;
+        const p = easeOutCubic(ft);
+        x = fromPt.x + (toPt.x - fromPt.x) * p;
+        y = fromPt.y + (toPt.y - fromPt.y) * p;
+
+        // Peak slightly earlier (ft ~ 0.38) then accelerate downward for tactile landing
+        const arcShape =
+          ft < 0.38
+            ? Math.sin((ft / 0.38) * (Math.PI / 2))
+            : Math.cos(((ft - 0.38) / 0.62) * (Math.PI / 2));
+        arcLift =
+          anim.startLiftPx * (1 - ft) +
+          Math.max(0, arcShape) * MOVE_FLIGHT_ARC_PX;
+        const normalizedLift = clamp01(arcLift / MOVE_FLIGHT_ARC_PX);
+        scale = 1 + normalizedLift * MOVE_FLIGHT_SCALE_BOOST;
+        rotationRad = anim.startTiltRad * (1 - ft);
+        shadowStrength = normalizedLift;
+      } else {
+        // Brief tactile press-down compression on touchdown
+        const st = (rawT - landPhase) / (1 - landPhase);
+        x = toPt.x;
+        y = toPt.y;
+        arcLift = 0;
+        scale = 1 - Math.sin(st * Math.PI) * 0.03;
+        rotationRad = 0;
+        shadowStrength = (1 - st) * 0.16;
+      }
 
       this.drawPieceSprite({
         x,
@@ -985,17 +1433,22 @@ export class BoardRenderer {
         liftPx: arcLift,
         scale,
         scaleX: 1,
-        shadowStrength: normalizedLift,
+        scaleY: 1,
+        rotationRad,
+        shadowStrength,
       });
       return;
     }
 
-    // Phase 2: 3D horizontal reveal flip (scaleX: 1 -> 0 -> 1)
+    // Phase 2: 3D vertical bottom-to-top reveal flip (scaleY: 1 -> 0 -> 1)
     const flipElapsed = elapsed - anim.flightDurationMs;
     const fp = easeInOutQuad(flipElapsed / REVEAL_FLIP_DURATION_MS);
-    const scaleX = Math.max(MIN_FLIP_SCALE_X, Math.abs(Math.cos(fp * Math.PI)));
+    const scaleY = Math.max(MIN_FLIP_SCALE_Y, Math.abs(Math.cos(fp * Math.PI)));
     const showingFace = fp >= 0.5;
-    const flipLift = Math.sin(fp * Math.PI) * REVEAL_FLIP_LIFT_PX;
+    const liftSine = Math.sin(fp * Math.PI);
+    // Continuous upward pivot bias gives a smooth bottom-to-top flip feel without midpoint jump
+    const bottomToTopBias = liftSine * (0.04 + 0.04 * (1 - fp)) * drawSize;
+    const flipLift = liftSine * REVEAL_FLIP_LIFT_PX + bottomToTopBias;
 
     this.drawPieceSprite({
       x: toPt.x,
@@ -1006,21 +1459,12 @@ export class BoardRenderer {
       isHidden: !showingFace,
       skinId,
       liftPx: flipLift,
-      scale: 1 + Math.sin(fp * Math.PI) * 0.04,
-      scaleX,
-      shadowStrength: Math.sin(fp * Math.PI) * 0.6,
+      scale: 1 + liftSine * 0.05,
+      scaleX: 1,
+      scaleY,
+      rotationRad: 0,
+      shadowStrength: liftSine * 0.65,
     });
-
-    if (showingFace && opts.isCheck && anim.finalType === PieceType.GENERAL) {
-      this.drawSubtleRing(
-        toPt.x,
-        toPt.y - flipLift,
-        cellSize * CHECK_RING_RATIO,
-        'rgba(185, 56, 48, 0.88)',
-        2.2,
-        'rgba(185, 56, 48, 0.35)',
-      );
-    }
   }
 
   private drawPieceSprite(params: {
@@ -1034,7 +1478,10 @@ export class BoardRenderer {
     liftPx: number;
     scale: number;
     scaleX: number;
+    scaleY: number;
+    rotationRad: number;
     shadowStrength: number;
+    alpha?: number;
   }): void {
     const ctx = this.ctx;
     const {
@@ -1048,20 +1495,28 @@ export class BoardRenderer {
       liftPx,
       scale,
       scaleX,
+      scaleY,
+      rotationRad,
       shadowStrength,
+      alpha = 1,
     } = params;
+
+    if (alpha <= 0.005) {
+      return;
+    }
 
     if (shadowStrength > 0.01) {
       ctx.save();
-      const shadowRadius = drawSize * 0.43 * (1 - shadowStrength * 0.06);
-      ctx.fillStyle = `rgba(0, 0, 0, ${(0.28 * shadowStrength).toFixed(3)})`;
+      const shadowRadius = drawSize * 0.43 * (1 - shadowStrength * 0.05);
+      const tiltOffsetX = -rotationRad * 14;
+      ctx.fillStyle = `rgba(0, 0, 0, ${(0.3 * shadowStrength * alpha).toFixed(3)})`;
       ctx.beginPath();
       ctx.ellipse(
-        x + shadowStrength * 1.5,
-        y + 3 + liftPx * 0.38,
+        x + shadowStrength * 2.2 + tiltOffsetX,
+        y + 3.5 + liftPx * 0.42,
         shadowRadius * Math.max(0.35, scaleX),
-        shadowRadius * 0.82,
-        0,
+        shadowRadius * 0.82 * Math.max(0.35, scaleY),
+        rotationRad * 0.35,
         0,
         Math.PI * 2,
       );
@@ -1073,8 +1528,14 @@ export class BoardRenderer {
     const pieceImg = this.requestImage(pieceUrl);
 
     ctx.save();
+    if (alpha < 0.995) {
+      ctx.globalAlpha = alpha;
+    }
     ctx.translate(x, y - liftPx);
-    ctx.scale(scale * scaleX, scale);
+    if (Math.abs(rotationRad) > 0.0005) {
+      ctx.rotate(rotationRad);
+    }
+    ctx.scale(scale * scaleX, scale * scaleY);
     const halfDraw = drawSize * 0.5;
     if (pieceImg) {
       ctx.drawImage(pieceImg, -halfDraw, -halfDraw, drawSize, drawSize);
@@ -1083,30 +1544,6 @@ export class BoardRenderer {
       this.drawSoftLoadingDisc(drawSize * 0.44);
     }
     ctx.restore();
-  }
-
-  private drawCheckRingIfNeeded(
-    piece: VisiblePiece,
-    x: number,
-    y: number,
-    cellSize: number,
-    opts: RenderOptions,
-  ): void {
-    const isCheckedGeneral =
-      Boolean(opts.isCheck) &&
-      !piece.is_hidden &&
-      piece.type === PieceType.GENERAL &&
-      piece.side === opts.checkedSide;
-    if (isCheckedGeneral) {
-      this.drawSubtleRing(
-        x,
-        y,
-        cellSize * CHECK_RING_RATIO,
-        'rgba(185, 56, 48, 0.88)',
-        2.2,
-        'rgba(185, 56, 48, 0.35)',
-      );
-    }
   }
 
   private drawSoftLoadingDisc(radius: number): void {
@@ -1159,8 +1596,8 @@ export class BoardRenderer {
     const cellSize = Math.min(this.stepX, this.stepY);
 
     ctx.save();
-    // Soft origin circle matching ref/3.jpg subtle point indicator
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+    // Soft origin circle + enlarged crisp center dot
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
     ctx.beginPath();
     ctx.arc(
       fromPt.x,
@@ -1171,36 +1608,24 @@ export class BoardRenderer {
     );
     ctx.fill();
 
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
     ctx.beginPath();
-    ctx.arc(fromPt.x, fromPt.y, 3.2, 0, Math.PI * 2);
+    ctx.arc(
+      fromPt.x,
+      fromPt.y,
+      Math.max(4.6, cellSize * LAST_MOVE_ORIGIN_DOT_RATIO),
+      0,
+      Math.PI * 2,
+    );
     ctx.fill();
 
-    // Restrained ring under destination piece
-    ctx.strokeStyle = 'rgba(255, 248, 224, 0.72)';
-    ctx.lineWidth = 1.8;
+    // Tight white halo hugging the destination piece rim
+    ctx.strokeStyle = 'rgba(255, 250, 236, 0.85)';
+    ctx.lineWidth = 1.6;
+    ctx.shadowColor = 'rgba(255, 250, 236, 0.42)';
+    ctx.shadowBlur = 2.5;
     ctx.beginPath();
     ctx.arc(toPt.x, toPt.y, cellSize * LAST_MOVE_DEST_RATIO, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  private drawSubtleRing(
-    x: number,
-    y: number,
-    radius: number,
-    strokeStyle: string,
-    lineWidth: number,
-    glowColor: string,
-  ): void {
-    const ctx = this.ctx;
-    ctx.save();
-    ctx.strokeStyle = strokeStyle;
-    ctx.lineWidth = lineWidth;
-    ctx.shadowColor = glowColor;
-    ctx.shadowBlur = 8;
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
   }
