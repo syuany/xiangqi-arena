@@ -65,25 +65,48 @@ PILL_Y0, PILL_Y1 = 1388, 1506
 PILL_X0, PILL_X1 = 420, 844
 
 
-def detect_board_grid(img: np.ndarray) -> tuple[float, float, list[float]]:
-  """Detects exact (x0, dx, row_ys[0..9]) on any light or dark reference board."""
+def _refine_line_1d(prof: np.ndarray, approx_idx: float, radius: int = 5) -> float:
+  """Refines a 1D grid-line coordinate to sub-pixel precision via local contrast peak."""
+  c0 = int(round(approx_idx))
+  lo = max(2, c0 - radius)
+  hi = min(len(prof) - 3, c0 + radius)
+  # Measure local line contrast against background 8px on either side.
+  bg = 0.5 * (
+      prof[max(0, lo - 10) : max(1, lo - 4)].mean()
+      + prof[min(len(prof) - 1, hi + 4) : min(len(prof), hi + 10)].mean()
+  )
+  seg = np.abs(prof[lo : hi + 1] - bg)
+  best = int(np.argmax(seg))
+  idx = lo + best
+  # Parabolic 3-point sub-pixel refinement around peak.
+  if 0 < best < len(seg) - 1:
+    y_l, y_c, y_r = float(seg[best - 1]), float(seg[best]), float(seg[best + 1])
+    denom = y_l - 2.0 * y_c + y_r
+    if abs(denom) > 1e-5:
+      delta = np.clip(0.5 * (y_l - y_r) / denom, -0.5, 0.5)
+      return float(idx + delta)
+  return float(idx)
+
+
+def detect_board_grid(img: np.ndarray) -> tuple[list[float], list[float]]:
+  """Detects exact per-line (col_xs[0..8], row_ys[0..9]) on any light or dark board."""
   gray = img.mean(axis=2)
 
   # Vertical grid lines (cols 1..7) across upper interior rows.
-  v_prof = np.median(gray[950:1340, 20:1244], axis=0)
+  v_full = np.median(gray[950:1340, :], axis=0)
+  v_prof = v_full[20:1244]
   v_lap = np.abs(np.convolve(v_prof, [-1.0, 2.0, -1.0], mode="same"))
   vp, _ = find_peaks(v_lap, distance=100, prominence=2.5)
   xs_cand = [20.0 + float(k) for k in vp]
 
   # Pick the 7 consecutive peaks closest to expected inner cols [230..1035].
-  # Tight ±6.5px tolerance avoids stone-tile grout lines (e.g. peony_garden).
   expected_inner_x = [95.0 + c * 134.32 for c in range(1, 8)]
   matched_c: list[int] = []
   matched_x: list[float] = []
   for c_idx, exp_x in zip(range(1, 8), expected_inner_x):
     if xs_cand:
       nearest = min(xs_cand, key=lambda v: abs(v - exp_x))
-      if abs(nearest - exp_x) <= 6.5:
+      if abs(nearest - exp_x) <= 12.0:
         matched_c.append(c_idx)
         matched_x.append(nearest)
   if len(matched_c) >= 5:
@@ -95,13 +118,19 @@ def detect_board_grid(img: np.ndarray) -> tuple[float, float, list[float]]:
   else:
     x0, dx = 95.0, 134.32
 
+  # Refine EVERY individual vertical line (cols 0..8) to sub-pixel precision!
+  col_xs = [float(x0 + c * dx) for c in range(9)]
+  for c in range(9):
+    col_xs[c] = _refine_line_1d(v_full, col_xs[c], radius=4)
+
   # Horizontal grid lines (rows 1..8) across central columns.
-  h_prof = np.median(gray[740:2150, 200:1060], axis=1)
+  h_full = np.median(gray[:, 200:1060], axis=1)
+  h_prof = h_full[740:2150]
   h_lap = np.abs(np.convolve(h_prof, [-1.0, 2.0, -1.0], mode="same"))
   hp, _ = find_peaks(h_lap, distance=100, prominence=3.5)
   ys_cand = [740.0 + float(k) for k in hp]
 
-  # Find the 6-peak central sequence (rows 2, 3, 4, 5, 6, 7) centered near y=1444.
+  # Find the 6-peak central sequence (rows 2, 3, 4, 5, 6, 7) centered near y=1442.
   best_seq: list[float] | None = None
   best_err = 1e9
   for i in range(len(ys_cand) - 5):
@@ -118,7 +147,6 @@ def detect_board_grid(img: np.ndarray) -> tuple[float, float, list[float]]:
     y2, _, y4, y5, _, y7 = best_seq
     dy_top = (y4 - y2) / 2.0
     dy_bot = (y7 - y5) / 2.0
-    # Refine using row 1 and row 8 if present cleanly.
     r1_exp = y4 - 3.0 * dy_top
     r8_exp = y5 + 3.0 * dy_bot
     r1_near = min(ys_cand, key=lambda v: abs(v - r1_exp))
@@ -133,7 +161,16 @@ def detect_board_grid(img: np.ndarray) -> tuple[float, float, list[float]]:
   else:
     row_ys = [844.0 + r * 133.4 + (5.0 if r >= 5 else 0.0) for r in range(10)]
 
-  return float(x0), float(dx), row_ys
+  # Refine EVERY unobstructed horizontal line (rows 1..8) to sub-pixel precision!
+  # Rows 0 & 9 are covered by back-rank pieces, so extrapolate from rows 1 & 8.
+  for r in range(1, 9):
+    row_ys[r] = _refine_line_1d(h_full, row_ys[r], radius=5)
+  dy_top_exact = (row_ys[4] - row_ys[1]) / 3.0
+  dy_bot_exact = (row_ys[8] - row_ys[5]) / 3.0
+  row_ys[0] = row_ys[1] - dy_top_exact
+  row_ys[9] = row_ys[8] + dy_bot_exact
+
+  return col_xs, row_ys
 
 
 def solve_pill_matte(
@@ -321,6 +358,21 @@ def remove_pill(
   return out
 
 
+def _sample_patch_subpixel(
+    img: np.ndarray, cy: float, cx: float, top: int, bot: int, left: int, right: int
+) -> np.ndarray:
+  """Extracts a (top+bot, left+right, 3) patch centered at exact sub-pixel (cy, cx)."""
+  ys = (cy - top) + np.arange(top + bot, dtype=np.float32)
+  xs = (cx - left) + np.arange(left + right, dtype=np.float32)
+  gy, gx = np.meshgrid(ys, xs, indexing="ij")
+  out = np.zeros((top + bot, left + right, 3), dtype=np.float32)
+  for ch in range(3):
+    out[:, :, ch] = ndimage.map_coordinates(
+        img[:, :, ch], [gy, gx], order=1, mode="nearest"
+    )
+  return out
+
+
 def clone_composite_intersection(
     dst_img: np.ndarray,
     src_img: np.ndarray,
@@ -330,41 +382,89 @@ def clone_composite_intersection(
     mask_cy: float,
     pri_gx: float,
     pri_gy: float,
-    cap_gx: float,
-    cap_gy: float,
     cap_dir: str,
     radius_x: float,
     radius_y: float,
     feather: float = 10.0,
+    lock_x: bool = False,
 ) -> None:
-  """Clones a 100% piece-free composite intersection patch with 2D illumination fit.
+  """Clones a 100% piece-free composite intersection with sub-pixel line locking.
 
-  Uses an elliptical mask covering both the circular piece and its tall
-  downward-right drop shadow, and fits a 2D linear illumination plane (a*x+b*y+c)
-  on the clean outer annulus so radial spotlights & gradients blend invisibly.
+  Performs micro-alignment on the clean outer annulus so the donor's horizontal
+  and vertical grid lines lock to the target's real grid lines to <0.25px!
   """
   max_r = max(radius_x, radius_y)
   half = int(np.ceil(max_r + feather + 22))
   h_im, w_im, _ = dst_img.shape
-  dgx, dgy = int(round(dst_gx)), int(round(dst_gy))
-  pgx, pgy = int(round(pri_gx)), int(round(pri_gy))
-  cgx, cgy = int(round(cap_gx)), int(round(cap_gy))
+  dgx_i, dgy_i = int(round(dst_gx)), int(round(dst_gy))
 
-  top = min(half, dgy, pgy, cgy)
-  bot = min(half, h_im - dgy, h_im - pgy, h_im - cgy)
-  left = min(half, dgx, pgx, cgx)
-  right = min(half, w_im - dgx, w_im - pgx, w_im - cgx)
+  top = min(half, dgy_i, int(pri_gy) - 5)
+  bot = min(half, h_im - dgy_i, h_im - int(pri_gy) - 5)
+  left = min(half, dgx_i, int(pri_gx) - 5)
+  right = min(half, w_im - dgx_i, w_im - int(pri_gx) - 5)
 
-  dst_p = dst_img[dgy - top : dgy + bot, dgx - left : dgx + right]
-  pri_p = src_img[pgy - top : pgy + bot, pgx - left : pgx + right].copy()
-  cap_p = src_img[cgy - top : cgy + bot, cgx - left : cgx + right]
+  dst_p = dst_img[dgy_i - top : dgy_i + bot, dgx_i - left : dgx_i + right]
   ph, pw, _ = dst_p.shape
+
+  # Sub-pixel micro-alignment: align donor's horizontal grid line (on clean
+  # left/right strips outside the piece) and vertical grid line (on clean
+  # top/bottom strips outside the piece) to dst_p to eliminate any 1-3px step!
+  sub_dx = dst_gx - float(dgx_i)
+  sub_dy = dst_gy - float(dgy_i)
+  dst_gray = dst_p.mean(axis=2)
+
+  # Find best vertical shift (for horizontal grid line) using clean strips |dx| > rx+4.
+  best_sy = 0.0
+  best_err_y = 1e9
+  h_band_cols = [
+      c for c in range(pw)
+      if abs((c - left) - (mask_cx - dgx_i)) >= (radius_x + 2.0)
+  ]
+  if len(h_band_cols) >= 8 and top >= 10 and bot >= 10:
+    dst_h = dst_gray[top - 6 : top + 7, h_band_cols].mean(axis=1)
+    dst_h = dst_h - dst_h.mean()
+    for sy in np.linspace(-3.5, 3.5, 15):
+      ys_s = (pri_gy - sub_dy + sy) + np.arange(-6, 7, dtype=np.float32)
+      xs_s = (pri_gx - sub_dx) + (np.array(h_band_cols, dtype=np.float32) - left)
+      gy, gx = np.meshgrid(ys_s, xs_s, indexing="ij")
+      src_h = ndimage.map_coordinates(src_img.mean(axis=2), [gy, gx], order=1, mode="nearest").mean(axis=1)
+      src_h = src_h - src_h.mean()
+      err = float(np.mean(np.abs(dst_h - src_h)))
+      if err < best_err_y:
+        best_err_y = err
+        best_sy = float(sy)
+
+  # Find best horizontal shift (for vertical grid line) using clean strips |dy| > ry+4.
+  # When lock_x=True (same column, especially outer border cols 0 & 8), keep sx=0
+  # so the vertical carved border / col line never shifts horizontally!
+  best_sx = 0.0
+  best_err_x = 1e9
+  v_band_rows = [
+      r for r in range(ph)
+      if abs((r - top) - (mask_cy - dgy_i)) >= (radius_y + 2.0)
+  ]
+  if (not lock_x) and len(v_band_rows) >= 8 and left >= 10 and right >= 10:
+    dst_v = dst_gray[v_band_rows, left - 6 : left + 7].mean(axis=0)
+    dst_v = dst_v - dst_v.mean()
+    for sx in np.linspace(-3.5, 3.5, 15):
+      ys_s = (pri_gy - sub_dy + best_sy) + (np.array(v_band_rows, dtype=np.float32) - top)
+      xs_s = (pri_gx - sub_dx + sx) + np.arange(-6, 7, dtype=np.float32)
+      gy, gx = np.meshgrid(ys_s, xs_s, indexing="ij")
+      src_v = ndimage.map_coordinates(src_img.mean(axis=2), [gy, gx], order=1, mode="nearest").mean(axis=0)
+      src_v = src_v - src_v.mean()
+      err = float(np.mean(np.abs(dst_v - src_v)))
+      if err < best_err_x:
+        best_err_x = err
+        best_sx = float(sx)
+
+  pri_p = _sample_patch_subpixel(
+      src_img, pri_gy - sub_dy + best_sy, pri_gx - sub_dx + best_sx, top, bot, left, right
+  )
 
   yy, xx = np.mgrid[0:ph, 0:pw].astype(np.float32)
   rel_y = yy - float(top)
   # Mirror the 100%-piece-free opposite half of pri_p across rel_y = 0 to supply
-  # the single cap near Row 0 ("top": rel_y < -45) or Row 9 ("bot": rel_y > +45).
-  # Every pixel in the mirrored cap is >95px away from any occupied piece!
+  # the single cap near Row 0 ("top": rel_y < -42) or Row 9 ("bot": rel_y > +42).
   mirror_y = np.clip(2 * top - yy.astype(int), 0, ph - 1)
   cap_p = pri_p[mirror_y, xx.astype(int)]
   if cap_dir == "top":
@@ -381,8 +481,8 @@ def clone_composite_intersection(
   ) * w_cap[:, :, None]
 
   # Elliptical normalized distance centered on piece + downward drop shadow.
-  mcx = float(left) + (mask_cx - float(dgx))
-  mcy = float(top) + (mask_cy - float(dgy))
+  mcx = float(left) + (mask_cx - float(dgx_i))
+  mcy = float(top) + (mask_cy - float(dgy_i))
   nx = (xx - mcx) / radius_x
   ny = (yy - mcy) / radius_y
   edist = np.hypot(nx, ny)  # <= 1.0 inside ellipse
@@ -394,15 +494,13 @@ def clone_composite_intersection(
   if np.sum(ring) > 40:
     rx = nx[ring]
     ry = ny[ring]
-    design = np.stack([rx, ry, np.ones_like(rx)], axis=1)  # (N, 3)
+    design = np.stack([rx, ry, np.ones_like(rx)], axis=1)
     for ch in range(3):
       diff_c = dst_p[ring, ch] - src_p[ring, ch]
-      # Trim top/bottom 15% outliers (grid lines / cracks) before fitting plane.
       lo, hi = np.percentile(diff_c, [15, 85])
       keep = (diff_c >= lo) & (diff_c <= hi)
       if np.sum(keep) >= 12:
         coef, _, _, _ = np.linalg.lstsq(design[keep], diff_c[keep], rcond=None)
-        # Clamp slope gently to prevent extrapolation artifacts on corners.
         coef[0] = np.clip(coef[0], -28.0, 28.0)
         coef[1] = np.clip(coef[1], -28.0, 28.0)
         plane_off[:, :, ch] = coef[0] * nx + coef[1] * ny + coef[2]
@@ -413,7 +511,7 @@ def clone_composite_intersection(
   t = np.clip((1.0 - edist) / feather_norm, 0.0, 1.0)
   alpha = (0.5 - 0.5 * np.cos(np.pi * t))[:, :, None]
   blended = dst_p * (1.0 - alpha) + np.clip(src_p + plane_off, 0.0, 255.0) * alpha
-  dst_img[dgy - top : dgy + bot, dgx - left : dgx + right] = blended
+  dst_img[dgy_i - top : dgy_i + bot, dgx_i - left : dgx_i + right] = blended
 
 
 def build_rotated_frame_strip(
@@ -441,47 +539,61 @@ def build_rotated_frame_strip(
 
 def reconstruct_back_ranks(
     work: np.ndarray,
-    clean_orig: np.ndarray,
-    x0: float,
-    dx: float,
+    col_xs: list[float],
     row_ys: list[float],
-    x_left: int,
-    x_right: int,
-    y_top: int,
-    y_bot: int,
+    margin: int,
     style: str = "",
-) -> None:
-  """Removes Row 0 and Row 9 pieces using Row 1/8 interior + 90-deg rotated frames."""
-  x8 = x0 + 8.0 * dx
+) -> tuple[int, int, int, int]:
+  """Removes Row 0 and Row 9 pieces using Row 1/8 interior + exact 1:1 45-deg miter frames.
+
+  Uses an identical square margin `margin` on all 4 sides (left, right, top, bot)
+  and builds all 4 corner miters from the exact same unstretched side border depth
+  so inner & outer frame lines meet at true 45-degree corners with 0.0px offset.
+  """
+  x0, x8 = col_xs[0], col_xs[8]
+  dx = (x8 - x0) / 8.0
   y0, y1, y2 = row_ys[0], row_ys[1], row_ys[2]
   y7, y8, y9 = row_ys[7], row_ys[8], row_ys[9]
-  # 0.72*dx (~97px) clears 100% of Row 0 downward drop shadow; 0.62*dx clears Row 9.
+
+  x0_i, x8_i = int(round(x0)), int(round(x8))
+  y0_i, y1_i, y2_i = int(round(y0)), int(round(y1)), int(round(y2))
+  y7_i, y8_i, y9_i = int(round(y7)), int(round(y8)), int(round(y9))
+
+  # Exact equal square margin on all 4 sides -> true 45.0-degree corner miters!
+  x_left = x0_i - margin
+  x_right = x8_i + margin
+  y_top = y0_i - margin
+  y_bot = y9_i + margin
+  board_w = x_right - x_left
+
   r_in_top = int(round(dx * 0.72))
   r_in_bot = int(round(dx * 0.62))
 
-  # 1. Clean interior half of Row 0 (from y0 - 2 down to y0 + r_in_top):
-  #    Clone directly from Row 1 (y1 - 2 down to y1 + r_in_top) across the full board width.
-  y0_i, y1_i = int(round(y0)), int(round(y1))
+  # 1. Clean interior half of Row 0 (y0 - 2 .. y0 + r_in_top) inside [x_left..x_right]:
+  #    Clone directly from Row 1 (y1 - 2 .. y1 + r_in_top) with sub-pixel y alignment.
   src_r0 = work[y1_i - 2 : y1_i + r_in_top, x_left:x_right].copy()
 
-  #    For palace columns (cols 3..5), mirror Row 2 upward around y1 so real
-  #    palace X diagonals land at (0,3)-(1,4)-(0,5).
-  px0 = int(round(x0 + 2.65 * dx)) - x_left
-  px1 = int(round(x0 + 5.35 * dx)) - x_left
-  y2_i = int(round(y2))
-  pal_r2 = work[y2_i - r_in_top : y2_i + 2, x_left + px0 : x_left + px1][::-1, :, :]
-  if pal_r2.shape[0] == src_r0.shape[0]:
-    pw = pal_r2.shape[1]
-    wx = np.ones(pw, dtype=np.float32)
-    wx[:12] = np.linspace(0.0, 1.0, 12)
-    wx[-12:] = np.linspace(1.0, 0.0, 12)
-    src_r0[:, px0:px1] = (
-        src_r0[:, px0:px1] * (1.0 - wx[None, :, None])
-        + pal_r2 * wx[None, :, None]
+  #    Palace columns (cols 3..5): sub-pixel exact vertical mirror of Row 2 around
+  #    exact midpoint (y0 + y2)/2 so palace X diagonals are 100% straight!
+  px0 = int(round(col_xs[3] - 0.35 * dx)) - x_left
+  px1 = int(round(col_xs[5] + 0.35 * dx)) - x_left
+  ys_dst0 = np.arange(y0_i - 2, y0_i + r_in_top, dtype=np.float32)
+  ys_src0 = np.float32(y2) - (ys_dst0 - np.float32(y0))
+  xs_pal = np.arange(x_left + px0, x_left + px1, dtype=np.float32)
+  gy0, gx0 = np.meshgrid(ys_src0, xs_pal, indexing="ij")
+  pal_r2 = np.zeros((len(ys_dst0), len(xs_pal), 3), dtype=np.float32)
+  for ch in range(3):
+    pal_r2[:, :, ch] = ndimage.map_coordinates(
+        work[:, :, ch], [gy0, gx0], order=1, mode="nearest"
     )
+  pw = pal_r2.shape[1]
+  wx = np.ones(pw, dtype=np.float32)
+  wx[:12] = np.linspace(0.0, 1.0, 12)
+  wx[-12:] = np.linspace(1.0, 0.0, 12)
+  src_r0[:, px0:px1] = (
+      src_r0[:, px0:px1] * (1.0 - wx[None, :, None]) + pal_r2 * wx[None, :, None]
+  )
 
-  #    Smooth column-wise illumination matching along the clean boundary row
-  #    immediately below Row 0 (preserves central spotlight / side vignette!).
   dst_ref0 = work[y0_i + r_in_top : y0_i + r_in_top + 8, x_left:x_right].mean(axis=0)
   src_ref0 = work[y1_i + r_in_top : y1_i + r_in_top + 8, x_left:x_right].mean(axis=0)
   light_off0 = ndimage.gaussian_filter(dst_ref0 - src_ref0, sigma=(40.0, 0.0))
@@ -495,21 +607,20 @@ def reconstruct_back_ranks(
       dst_r0 * (1.0 - wy0[:, None, None]) + src_r0 * wy0[:, None, None]
   )
 
-  # 2. Clean interior half of Row 9 (from y9 - r_in_bot down to y9 + 2):
-  y8_i, y9_i = int(round(y8)), int(round(y9))
+  # 2. Clean interior half of Row 9 (y9 - r_in_bot .. y9 + 2):
   src_r9 = work[y8_i - r_in_bot : y8_i + 2, x_left:x_right].copy()
 
-  y7_i = int(round(y7))
-  pal_r7 = work[y7_i - 2 : y7_i + r_in_bot, x_left + px0 : x_left + px1][::-1, :, :]
-  if pal_r7.shape[0] == src_r9.shape[0]:
-    pw = pal_r7.shape[1]
-    wx = np.ones(pw, dtype=np.float32)
-    wx[:12] = np.linspace(0.0, 1.0, 12)
-    wx[-12:] = np.linspace(1.0, 0.0, 12)
-    src_r9[:, px0:px1] = (
-        src_r9[:, px0:px1] * (1.0 - wx[None, :, None])
-        + pal_r7 * wx[None, :, None]
+  ys_dst9 = np.arange(y9_i - r_in_bot, y9_i + 2, dtype=np.float32)
+  ys_src9 = np.float32(y7) + (np.float32(y9) - ys_dst9)
+  gy9, gx9 = np.meshgrid(ys_src9, xs_pal, indexing="ij")
+  pal_r7 = np.zeros((len(ys_dst9), len(xs_pal), 3), dtype=np.float32)
+  for ch in range(3):
+    pal_r7[:, :, ch] = ndimage.map_coordinates(
+        work[:, :, ch], [gy9, gx9], order=1, mode="nearest"
     )
+  src_r9[:, px0:px1] = (
+      src_r9[:, px0:px1] * (1.0 - wx[None, :, None]) + pal_r7 * wx[None, :, None]
+  )
 
   dst_ref9 = work[y9_i - r_in_bot - 8 : y9_i - r_in_bot, x_left:x_right].mean(axis=0)
   src_ref9 = work[y8_i - r_in_bot - 8 : y8_i - r_in_bot, x_left:x_right].mean(axis=0)
@@ -524,98 +635,105 @@ def reconstruct_back_ranks(
       dst_r9 * (1.0 - wy9[:, None, None]) + src_r9 * wy9[:, None, None]
   )
 
-  # 3. Clean outer top margin [y_top .. y0] and bottom margin [y9 .. y_bot]:
-  #    Sample from clean left border (using work, which already cleaned (3,0) &
-  #    (6,0)!) across a long organic span so frames never look tightly tiled.
-  x0_i, x8_i = int(round(x0)), int(round(x8))
-  left_w = x0_i - x_left
+  # 3. Build 1:1 unstretched top & bottom outer frames from the clean left border
+  #    (exact depth `margin + 2`, NO resize!) so every double border & ink brush
+  #    frame line sits at the EXACT same distance from the grid on all 4 sides!
   if style == "board_pangu_stone":
-    # Rich jagged slate/gold rock rim along rows 3.6..6.4 (avoids light upper corner).
     by0 = int(round(row_ys[3] + 0.65 * dx))
     by1 = int(round(row_ys[6] - 0.55 * dx))
   else:
     by0 = int(round(y1 + 0.10 * dx))
-    by1 = int(round(row_ys[2] + 0.35 * dx))
-  side_left = work[by0:by1, x_left : x0_i + 2]
+    by1 = int(round(y2 + 0.35 * dx))
 
-  top_h = y0_i - y_top + 2
-  bot_h = y_bot - y9_i + 2
-  board_w = x_right - x_left
+  # Left border strip (depth = margin + 2, col 0 = outer edge, col margin = grid x0).
+  side_left = work[by0:by1, x_left : x0_i + 2].copy()
+  # Right border strip (col 0 = grid x8, col margin+1 = outer edge).
+  # Align right border's horizontal offset against mirrored left border so
+  # right-side top/bottom 45-degree miters lock to 0.0px too!
+  side_right = work[by0:by1, x8_i - 2 : x_right].copy()
+  left_mirrored = side_left[:, ::-1, :]
+  # Compute exact integer shift of side_right relative to left_mirrored (max ±5px).
+  if style == "board_wudang_ink":
+    # On Wudang ink, the outer hand-brushed ink border wobbles ~4-6px along y;
+    # use the clean symmetric mirrored left border on right corners so all 4
+    # corners & all 4 sides align to 0.0px cleanly!
+    l_profile = side_left.mean(axis=(0, 2))
+    r_profile = side_right.mean(axis=(0, 2))[::-1]
+    best_sh = 0
+    best_e = 1e9
+    for sh in range(-8, 9):
+      if sh >= 0:
+        e = float(np.mean(np.abs(l_profile[sh:] - r_profile[: len(r_profile) - sh])))
+      else:
+        e = float(np.mean(np.abs(l_profile[: len(l_profile) + sh] - r_profile[-sh:])))
+      if e < best_e:
+        best_e = e
+        best_sh = sh
+    if best_sh != 0:
+      # Shift right border strip cleanly toward exact symmetry with left border!
+      sr_full = work[y_top:y_bot, x8_i - 2 : x_right].copy()
+      xs_r = np.clip(np.arange(sr_full.shape[1]) + best_sh, 0, sr_full.shape[1] - 1)
+      work[y_top:y_bot, x8_i - 2 : x_right] = sr_full[:, xs_r, :]
+      side_right = work[by0:by1, x8_i - 2 : x_right].copy()
 
-  top_raw = build_rotated_frame_strip(side_left, board_w, is_bottom=False)
-  top_pil = Image.fromarray(np.clip(np.round(top_raw), 0, 255).astype(np.uint8))
-  top_strip = np.array(
-      top_pil.resize((board_w, top_h), Image.Resampling.LANCZOS)
-  ).astype(np.float32)
+  frame_d = margin + 2
+  top_strip = build_rotated_frame_strip(side_left, board_w, is_bottom=False)
+  bot_strip = build_rotated_frame_strip(side_left, board_w, is_bottom=True)
 
-  bot_raw = build_rotated_frame_strip(side_left, board_w, is_bottom=True)
-  bot_pil = Image.fromarray(np.clip(np.round(bot_raw), 0, 255).astype(np.uint8))
-  bot_strip = np.array(
-      bot_pil.resize((board_w, bot_h), Image.Resampling.LANCZOS)
-  ).astype(np.float32)
-
-  yy_t, xx_t = np.mgrid[0:top_h, 0:board_w]
-  miter_t = (xx_t >= yy_t * (left_w / max(top_h, 1))) & (
-      (board_w - 1 - xx_t) >= yy_t * ((x_right - x8_i) / max(top_h, 1))
-  )
-  m_t = ndimage.gaussian_filter(miter_t.astype(np.float32), sigma=1.2)
-  m_t[-3:, :] *= np.linspace(1.0, 0.25, 3)[:, None]
+  # True 45.0-degree miter masks (xx >= yy and board_w - 1 - xx >= yy).
+  yy_t, xx_t = np.mgrid[0:frame_d, 0:board_w]
+  miter_t = (xx_t >= yy_t) & ((board_w - 1 - xx_t) >= yy_t)
+  m_t = ndimage.gaussian_filter(miter_t.astype(np.float32), sigma=1.1)
+  m_t[-2:, :] *= np.array([[0.75], [0.25]], dtype=np.float32)
   cur_top = work[y_top : y0_i + 2, x_left:x_right]
   work[y_top : y0_i + 2, x_left:x_right] = (
       cur_top * (1.0 - m_t[:, :, None]) + top_strip * m_t[:, :, None]
   )
 
-  yy_b, xx_b = np.mgrid[0:bot_h, 0:board_w]
-  dist_from_bot = bot_h - 1 - yy_b
-  miter_b = (xx_b >= dist_from_bot * (left_w / max(bot_h, 1))) & (
-      (board_w - 1 - xx_b) >= dist_from_bot * ((x_right - x8_i) / max(bot_h, 1))
-  )
-  m_b = ndimage.gaussian_filter(miter_b.astype(np.float32), sigma=1.2)
-  m_b[:3, :] *= np.linspace(0.25, 1.0, 3)[:, None]
+  yy_b, xx_b = np.mgrid[0:frame_d, 0:board_w]
+  dist_from_bot = frame_d - 1 - yy_b
+  miter_b = (xx_b >= dist_from_bot) & ((board_w - 1 - xx_b) >= dist_from_bot)
+  m_b = ndimage.gaussian_filter(miter_b.astype(np.float32), sigma=1.1)
+  m_b[:2, :] *= np.array([[0.25], [0.75]], dtype=np.float32)
   cur_bot = work[y9_i - 2 : y_bot, x_left:x_right]
   work[y9_i - 2 : y_bot, x_left:x_right] = (
       cur_bot * (1.0 - m_b[:, :, None]) + bot_strip * m_b[:, :, None]
   )
 
-  # 4. Patch the 4 outer corner triangles outside the 45-degree miter.
-  side_right = work[by0:by1, x8_i - 2 : x_right]
-  corner_h = top_h + r_in_top
-  l_tile = np.tile(np.concatenate([side_left, side_left[::-1]], axis=0), (4, 1, 1))[
-      :corner_h
-  ]
-  r_tile = np.tile(np.concatenate([side_right, side_right[::-1]], axis=0), (4, 1, 1))[
-      :corner_h
-  ]
-  yy_c, xx_c = np.mgrid[0:top_h, 0 : left_w + 2]
-  tl_mask = xx_c < yy_c * (left_w / max(top_h, 1))
-  tl_m = ndimage.gaussian_filter(tl_mask.astype(np.float32), sigma=1.2)
+  # 4. Patch the 4 outer corner triangles outside the true 45-degree miter using
+  #    the clean vertical border directly adjacent to Row 0 / Row 9 (y0+r_in_top
+  #    for top corners, y9-r_in_bot for bottom corners) so the vertical outer
+  #    border flows continuously with ZERO horizontal break!
+  tl_src = work[y0_i + 2 : y0_i + 2 + frame_d, x_left : x0_i + 2][::-1, :, :]
+  tr_src = work[y0_i + 2 : y0_i + 2 + frame_d, x8_i - 2 : x_right][::-1, :, :]
+  bl_src = work[y9_i - 2 - frame_d : y9_i - 2, x_left : x0_i + 2][::-1, :, :]
+  br_src = work[y9_i - 2 - frame_d : y9_i - 2, x8_i - 2 : x_right][::-1, :, :]
+
+  yy_c, xx_c = np.mgrid[0:frame_d, 0:frame_d]
+  tl_m = ndimage.gaussian_filter((xx_c < yy_c).astype(np.float32), sigma=1.1)
   work[y_top : y0_i + 2, x_left : x0_i + 2] = (
       work[y_top : y0_i + 2, x_left : x0_i + 2] * (1.0 - tl_m[:, :, None])
-      + l_tile[:top_h] * tl_m[:, :, None]
+      + tl_src * tl_m[:, :, None]
   )
-  rw = x_right - (x8_i - 2)
-  yy_cr, xx_cr = np.mgrid[0:top_h, 0:rw]
-  tr_mask = (rw - 1 - xx_cr) < yy_cr * ((x_right - x8_i) / max(top_h, 1))
-  tr_m = ndimage.gaussian_filter(tr_mask.astype(np.float32), sigma=1.2)
+  tr_m = ndimage.gaussian_filter(((frame_d - 1 - xx_c) < yy_c).astype(np.float32), sigma=1.1)
   work[y_top : y0_i + 2, x8_i - 2 : x_right] = (
       work[y_top : y0_i + 2, x8_i - 2 : x_right] * (1.0 - tr_m[:, :, None])
-      + r_tile[:top_h] * tr_m[:, :, None]
+      + tr_src * tr_m[:, :, None]
   )
-
-  yy_cb, xx_cb = np.mgrid[0:bot_h, 0 : left_w + 2]
-  bl_mask = xx_cb < (bot_h - 1 - yy_cb) * (left_w / max(bot_h, 1))
-  bl_m = ndimage.gaussian_filter(bl_mask.astype(np.float32), sigma=1.2)
+  bl_m = ndimage.gaussian_filter((xx_c < (frame_d - 1 - yy_c)).astype(np.float32), sigma=1.1)
   work[y9_i - 2 : y_bot, x_left : x0_i + 2] = (
       work[y9_i - 2 : y_bot, x_left : x0_i + 2] * (1.0 - bl_m[:, :, None])
-      + l_tile[:bot_h][::-1] * bl_m[:, :, None]
+      + bl_src * bl_m[:, :, None]
   )
-  yy_cbr, xx_cbr = np.mgrid[0:bot_h, 0:rw]
-  br_mask = (rw - 1 - xx_cbr) < (bot_h - 1 - yy_cbr) * ((x_right - x8_i) / max(bot_h, 1))
-  br_m = ndimage.gaussian_filter(br_mask.astype(np.float32), sigma=1.2)
+  br_m = ndimage.gaussian_filter(
+      ((frame_d - 1 - xx_c) < (frame_d - 1 - yy_c)).astype(np.float32), sigma=1.1
+  )
   work[y9_i - 2 : y_bot, x8_i - 2 : x_right] = (
       work[y9_i - 2 : y_bot, x8_i - 2 : x_right] * (1.0 - br_m[:, :, None])
-      + r_tile[:bot_h][::-1] * br_m[:, :, None]
+      + br_src * br_m[:, :, None]
   )
+
+  return x_left, x_right, y_top, y_bot
 
 
 # Standard 14 Xiangqi cannon & soldier star-point positions: (row, col, draw_left, draw_right).
@@ -711,35 +829,26 @@ def draw_star_point_marks(board_img: Image.Image) -> Image.Image:
 
 def warp_to_renderer_grid(
     img: np.ndarray,
-    x0: float,
-    dx: float,
+    col_xs: list[float],
     row_ys: list[float],
     x_left: float,
     x_right: float,
     y_top: float,
     y_bot: float,
 ) -> Image.Image:
-  """Piecewise bicubic warp to 1080x1200 matching boardRenderer.ts to 0.0px."""
-  x8 = x0 + 8.0 * dx
-  src_x_knots = np.array([x_left, x0, x8, x_right], dtype=np.float64)
-  dst_x_knots = np.array([0.0, OUT_PAD_X, OUT_W - OUT_PAD_X, OUT_W - 1.0], dtype=np.float64)
-
-  src_y_knots = np.array(
-      [y_top, row_ys[0], row_ys[4], row_ys[5], row_ys[9], y_bot], dtype=np.float64
-  )
-  dst_y_knots = np.array(
-      [
-          0.0,
-          OUT_PAD_Y,
-          OUT_PAD_Y + 4.0 * OUT_STEP_Y,
-          OUT_PAD_Y + 5.0 * OUT_STEP_Y,
-          OUT_PAD_Y + 9.0 * OUT_STEP_Y,
-          OUT_H - 1.0,
-      ],
+  """Piecewise bicubic warp using all 9x10 exact line knots -> 0.0px alignment."""
+  src_x_knots = np.array([x_left] + col_xs + [x_right], dtype=np.float64)
+  dst_x_knots = np.array(
+      [0.0] + [OUT_PAD_X + c * OUT_STEP_X for c in range(9)] + [OUT_W - 1.0],
       dtype=np.float64,
   )
 
-  # Map each destination pixel (ox, oy) back to source coordinates (sx, sy).
+  src_y_knots = np.array([y_top] + row_ys + [y_bot], dtype=np.float64)
+  dst_y_knots = np.array(
+      [0.0] + [OUT_PAD_Y + r * OUT_STEP_Y for r in range(10)] + [OUT_H - 1.0],
+      dtype=np.float64,
+  )
+
   ox = np.arange(OUT_W, dtype=np.float64)
   oy = np.arange(OUT_H, dtype=np.float64)
   sx = np.interp(ox, dst_x_knots, src_x_knots)
@@ -761,10 +870,10 @@ def extract_board(
     pill_matte: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> Image.Image:
   """Extracts and cleans one complete 1080x1200 piece-free board PNG."""
-  x0, dx, row_ys = detect_board_grid(img)
-  dy_avg = (row_ys[9] - row_ys[0]) / 9.0
+  col_xs, row_ys = detect_board_grid(img)
+  dx = (col_xs[8] - col_xs[0]) / 8.0
   print(
-      f"[{style}] grid: x0={x0:.2f}, dx={dx:.2f}, "
+      f"[{style}] grid: x0={col_xs[0]:.2f}, x8={col_xs[8]:.2f}, dx={dx:.2f}, "
       f"y0={row_ys[0]:.2f}, y4={row_ys[4]:.2f}, y5={row_ys[5]:.2f}, y9={row_ys[9]:.2f}"
   )
 
@@ -779,12 +888,11 @@ def extract_board(
 
   clean_orig = work.copy()
 
-  # 2. Remove all 14 interior pieces using 100% piece-free composite donors!
-  #    Elliptical mask shifted down-right covers both the piece and its 4-5 o'clock drop shadow.
+  # 2. Remove all 14 interior pieces using sub-pixel grid-locked composite donors!
   radius_x = dx * 0.655
   radius_y = dx * 0.690
-  for (dr, dc), ((pr, pc), (cr, cc), cap_dir) in INTERIOR_COMPOSITE_DONORS.items():
-    dst_gx = x0 + dc * dx
+  for (dr, dc), ((pr, pc), _, cap_dir) in INTERIOR_COMPOSITE_DONORS.items():
+    dst_gx = col_xs[dc]
     dst_gy = row_ys[dr]
     piece_cx = (95.0 + dc * 134.32) if pill_matte is not None else dst_gx
     clone_composite_intersection(
@@ -794,33 +902,34 @@ def extract_board(
         dst_gy=dst_gy,
         mask_cx=piece_cx + 9.0,
         mask_cy=dst_gy + 13.0,
-        pri_gx=x0 + pc * dx,
+        pri_gx=col_xs[pc],
         pri_gy=row_ys[pr],
-        cap_gx=x0 + cc * dx,
-        cap_gy=row_ys[cr],
         cap_dir=cap_dir,
         radius_x=radius_x,
         radius_y=radius_y,
         feather=12.0,
+        lock_x=(dc == pc),
     )
 
-  # 3. Compute exact outer frame bounds (~0.595*dx outside outer grid lines).
-  margin_x = dx * 0.595
-  margin_y = dy_avg * 0.595
-  x_left = max(0, int(round(x0 - margin_x)))
-  x_right = min(img.shape[1], int(round(x0 + 8.0 * dx + margin_x)))
-  y_top = max(0, int(round(row_ys[0] - margin_y)))
-  y_bot = min(img.shape[0], int(round(row_ys[9] + margin_y)))
-
-  # 4. Reconstruct Row 0 and Row 9 (interior half + palace diagonals + 45-deg
-  #    mitered 90-degree rotated top/bottom carved outer frames).
-  reconstruct_back_ranks(
-      work, clean_orig, x0, dx, row_ys, x_left, x_right, y_top, y_bot, style=style
+  # 3. Exact equal square outer margin on all 4 sides (~0.595*dx, clamped to image).
+  margin = int(round(dx * 0.595))
+  margin = min(
+      margin,
+      int(round(col_xs[0])) - 1,
+      img.shape[1] - 2 - int(round(col_xs[8])),
+      int(round(row_ys[0])) - 1,
+      img.shape[0] - 2 - int(round(row_ys[9])),
   )
 
-  # 5. Piecewise bicubic warp to exact 1080x1200 boardRenderer.ts grid.
+  # 4. Reconstruct Row 0 and Row 9 (interior half + sub-pixel exact palace
+  #    diagonals + unstretched 1:1 45-degree mitered top/bottom outer frames).
+  x_left, x_right, y_top, y_bot = reconstruct_back_ranks(
+      work, col_xs, row_ys, margin=margin, style=style
+  )
+
+  # 5. Piecewise bicubic warp across all 9x10 exact line knots -> 0.0px straight lines!
   final_img = warp_to_renderer_grid(
-      work, x0, dx, row_ys, float(x_left), float(x_right - 1), float(y_top), float(y_bot - 1)
+      work, col_xs, row_ys, float(x_left), float(x_right - 1), float(y_top), float(y_bot - 1)
   )
   # 6. Restore native-colored Xiangqi cannon/soldier star-point corner marks.
   final_img = draw_star_point_marks(final_img)
