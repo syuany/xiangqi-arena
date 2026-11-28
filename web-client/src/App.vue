@@ -80,7 +80,9 @@ type ThemeMode = 'dark' | 'light';
 type DrawerTab = 'create' | 'join' | 'rank' | 'chat' | 'shop' | 'replay';
 type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename' | 'switch';
 type NavModeKey = 'xiangqi' | 'jieqi' | 'banqi';
-type AppView = 'home' | 'game';
+type AppView = 'home' | 'jieqi' | 'game';
+type PveReadyStage = 'none' | 'waiting' | 'stamped';
+type LobbyFriendMode = null | 'create' | 'join';
 
 const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
@@ -140,6 +142,22 @@ let unmounted = false;
 
 const theme = ref<ThemeMode>('dark');
 const currentView = ref<AppView>('home');
+const pveReadyStage = ref<PveReadyStage>('none');
+const lobbyFriendMode = ref<LobbyFriendMode>(null);
+const tabTakenOver = ref(false);
+let pveReadyStartTimer: number | null = null;
+let sessionChannel: BroadcastChannel | null = null;
+const TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+function clearPveReadyTimer(): void {
+  if (pveReadyStartTimer !== null) {
+    window.clearTimeout(pveReadyStartTimer);
+    pveReadyStartTimer = null;
+  }
+}
 const sidebarVisible = ref(true);
 const activeDrawer = ref<DrawerTab | null>(null);
 const isFullscreen = ref(false);
@@ -524,7 +542,12 @@ const mySide = computed<SideValue>(() => {
 });
 
 const perspective = computed<SideValue>(() => {
-  const base = mySide.value === Side.BLACK ? Side.BLACK : Side.RED;
+  const base =
+    !snapshot.value && pveReadyStage.value !== 'none'
+      ? preferredPvESide.value
+      : mySide.value === Side.BLACK
+        ? Side.BLACK
+        : Side.RED;
   if (!manualFlip.value) return base;
   return base === Side.RED ? Side.BLACK : Side.RED;
 });
@@ -598,11 +621,23 @@ interface CapturedItem {
   wasHidden: boolean;
 }
 
+const aiDifficultyLabel = computed<string>(() => {
+  switch (selectedAiDifficulty.value) {
+    case AiDifficulty.EASY:
+      return '入门';
+    case AiDifficulty.MASTER:
+      return '大师';
+    default:
+      return '进阶';
+  }
+});
+
 interface SeatBarData {
   side: SideValue;
   sideLabel: string;
   nickname: string;
   isBot: boolean;
+  isReady: boolean;
   avatarUrl: string | null;
   avatarFallback: string;
   online: boolean;
@@ -637,6 +672,7 @@ function buildSeatBar(side: SideValue): SeatBarData {
       sideLabel: isRed ? '红' : '黑',
       nickname,
       isBot,
+      isReady: false,
       avatarUrl,
       avatarFallback: nickname.slice(0, 1) || '棋',
       online: true,
@@ -651,6 +687,34 @@ function buildSeatBar(side: SideValue): SeatBarData {
   }
 
   const snap = snapshot.value;
+  if (!snap && pveReadyStage.value !== 'none') {
+    const isMySeat = side === preferredPvESide.value;
+    const isBot = !isMySeat;
+    const nickname = isMySeat
+      ? myNickname.value.trim() || '棋友'
+      : `揭棋 AI（${aiDifficultyLabel.value}）`;
+    const capturedSide: SideValue = isRed ? Side.BLACK : Side.RED;
+    const capturedSkinId =
+      capturedSide === Side.RED ? redPieceSkinId.value : blackPieceSkinId.value;
+    return {
+      side,
+      sideLabel: isRed ? '红' : '黑',
+      nickname,
+      isBot,
+      isReady: isBot || pveReadyStage.value === 'stamped',
+      avatarUrl: isBot ? AI_AVATAR_URL : myAvatarSrc.value,
+      avatarFallback: nickname.slice(0, 1) || '棋',
+      online: true,
+      seated: true,
+      isTurn: false,
+      stepLeftMs: 0,
+      totalLeftMs: 0,
+      capturedItems: [],
+      capturedSide,
+      capturedSkinId,
+    };
+  }
+
   const player: PlayerView | undefined = snap
     ? isRed
       ? snap.red_player
@@ -698,6 +762,7 @@ function buildSeatBar(side: SideValue): SeatBarData {
     sideLabel: isRed ? '红' : '黑',
     nickname,
     isBot,
+    isReady: false,
     avatarUrl,
     avatarFallback,
     online: seated ? Boolean(player?.online) : false,
@@ -1157,6 +1222,16 @@ function handleEnvelope(env: WsEnvelope): void {
       loadAiPieceSkinForUid(data.uid);
       nicknameInput.value = data.nickname;
       loggedIn.value = true;
+      tabTakenOver.value = false;
+      try {
+        sessionChannel?.postMessage({
+          type: 'tab_takeover',
+          tabId: TAB_ID,
+          uid: data.uid,
+        });
+      } catch {
+        // Ignore BroadcastChannel posting errors.
+      }
       settlePendingAuthLogin(true);
       sessionStorage.setItem(STORAGE_JWT_KEY, data.token);
       sessionStorage.setItem(STORAGE_NICKNAME_KEY, data.nickname);
@@ -1210,6 +1285,8 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.MATCH_FOUND_NOTIFY: {
       const found = env.payload as MatchFoundNotify;
+      clearPveReadyTimer();
+      pveReadyStage.value = 'none';
       currentView.value = 'game';
       isMatching.value = false;
       pendingOptimisticMove.value = null;
@@ -1257,6 +1334,8 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.ROOM_SNAPSHOT_NOTIFY: {
       const snap = env.payload as RoomSnapshot;
+      clearPveReadyTimer();
+      pveReadyStage.value = 'none';
       const isRestoringThisRoom =
         pendingRoomRestoreId !== null && pendingRoomRestoreId === snap.room_id;
       const deferGameView = isRestoringThisRoom || isPreloadingAssets.value;
@@ -1681,6 +1760,8 @@ function handleEnvelope(env: WsEnvelope): void {
     }
 
     case CmdId.KICK_OUT_NOTIFY: {
+      clearPveReadyTimer();
+      pveReadyStage.value = 'none';
       loggedIn.value = false;
       isMatching.value = false;
       pendingOptimisticMove.value = null;
@@ -1737,6 +1818,8 @@ function settlePendingAuthLogin(ok: boolean): void {
 }
 
 function resetBoardAndMatchState(): void {
+  clearPveReadyTimer();
+  pveReadyStage.value = 'none';
   settlePendingRoomRestore();
   stopMatchTimer();
   stopBatchAnalysis();
@@ -1859,10 +1942,84 @@ function ensureLoggedIn(): boolean {
 
 function goHome(): void {
   openNavMode.value = null;
+  clearPveReadyTimer();
+  pveReadyStage.value = 'none';
   if (isFullscreen.value) {
     exitFullscreen();
   }
   currentView.value = 'home';
+}
+
+function goJieqiLobby(): void {
+  openNavMode.value = null;
+  clearPveReadyTimer();
+  pveReadyStage.value = 'none';
+  if (isFullscreen.value) {
+    exitFullscreen();
+  }
+  currentView.value = 'jieqi';
+}
+
+function handleReconnectFromTakeover(): void {
+  tabTakenOver.value = false;
+  if (!wsClient.isOpen()) {
+    wsClient.connect(defaultWsUrl);
+  } else if (myToken.value) {
+    wsClient.send(CmdId.LOGIN_REQ, { token: myToken.value });
+  } else if (myNickname.value) {
+    wsClient.send(CmdId.LOGIN_REQ, { nickname: myNickname.value });
+  }
+}
+
+async function handleEnterPvEReadyRoom(): Promise<void> {
+  openNavMode.value = null;
+  if (isPreloadingAssets.value) return;
+  if (isMatching.value) {
+    showToast('请先取消当前匹配');
+    return;
+  }
+  if (hasActiveRoom.value && !isPvERoom.value) {
+    showToast('排位对局进行中，请先结束当前对局');
+    return;
+  }
+  const [authed] = await Promise.all([
+    ensureAuthenticatedSession(),
+    ensureAssetsPreloaded(),
+  ]);
+  if (unmounted || !authed) return;
+  if (hasActiveRoom.value && isPvERoom.value) {
+    pveReadyStage.value = 'none';
+    enterGameLobby();
+    return;
+  }
+  resetBoardAndMatchState();
+  pveReadyStage.value = 'waiting';
+  enterGameLobby();
+}
+
+function handleConfirmPvEReady(): void {
+  if (pveReadyStage.value !== 'waiting') return;
+  soundEngine.playMove();
+  pveReadyStage.value = 'stamped';
+  clearPveReadyTimer();
+  pveReadyStartTimer = window.setTimeout(() => {
+    pveReadyStartTimer = null;
+    if (
+      unmounted ||
+      currentView.value !== 'game' ||
+      pveReadyStage.value !== 'stamped'
+    ) {
+      return;
+    }
+    pveReadyStage.value = 'none';
+    handleStartPvE();
+  }, 520);
+}
+
+function handleCancelPvEReady(): void {
+  clearPveReadyTimer();
+  pveReadyStage.value = 'none';
+  goJieqiLobby();
 }
 
 function enterGameLobby(): void {
@@ -2279,6 +2436,8 @@ async function enterReplay(replay: SavedReplay): Promise<void> {
   }
   await ensureAssetsPreloaded();
   if (unmounted) return;
+  clearPveReadyTimer();
+  pveReadyStage.value = 'none';
   stopBatchAnalysis();
   activeReplay.value = {
     ...replay,
@@ -2631,6 +2790,36 @@ onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('keydown', handleWindowKeyDown);
 
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      sessionChannel = new BroadcastChannel('xiangqi_arena_session');
+      sessionChannel.onmessage = (ev: MessageEvent) => {
+        const msg = ev.data as
+          | { type?: string; tabId?: string; uid?: number }
+          | undefined;
+        if (
+          msg?.type === 'tab_takeover' &&
+          msg.tabId &&
+          msg.tabId !== TAB_ID &&
+          msg.uid &&
+          msg.uid > 0 &&
+          myUid.value === msg.uid &&
+          loggedIn.value
+        ) {
+          tabTakenOver.value = true;
+          clearPveReadyTimer();
+          pveReadyStage.value = 'none';
+          loggedIn.value = false;
+          isMatching.value = false;
+          stopMatchTimer();
+          wsClient.disconnect();
+        }
+      };
+    } catch {
+      sessionChannel = null;
+    }
+  }
+
   versionCheckTimer = window.setInterval(() => {
     void checkAppVersion();
   }, VERSION_CHECK_INTERVAL_MS);
@@ -2663,8 +2852,17 @@ onBeforeUnmount(() => {
   unmounted = true;
   clearAccountHoverTimer();
   clearPreloadOverlayTimer();
+  clearPveReadyTimer();
   settlePendingRoomRestore();
   settlePendingAuthLogin(false);
+  if (sessionChannel) {
+    try {
+      sessionChannel.close();
+    } catch {
+      // Ignore close errors.
+    }
+    sessionChannel = null;
+  }
   stopBatchAnalysis();
   if (clockTimer !== null) {
     window.clearInterval(clockTimer);
@@ -2748,9 +2946,10 @@ onBeforeUnmount(() => {
             @mouseenter="openNavMode = 'jieqi'"
           >
             <button
-              class="nav-btn mode-trigger active"
+              class="nav-btn mode-trigger"
+              :class="{ active: currentView === 'jieqi' || currentView === 'game' }"
               type="button"
-              @click="toggleNavMode('jieqi')"
+              @click="goJieqiLobby"
             >
               <span>揭棋</span>
               <span class="nav-caret" aria-hidden="true">▾</span>
@@ -2780,7 +2979,7 @@ onBeforeUnmount(() => {
                 type="button"
                 role="menuitem"
                 :disabled="isMatching || isPreloadingAssets"
-                @click="handlePvEEntryWithPreload"
+                @click="handleEnterPvEReadyRoom"
               >
                 <span>人机</span>
               </button>
@@ -3340,8 +3539,16 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Multi-tab takeover gentle banner -->
+    <div v-if="tabTakenOver && !isFullscreen" class="notice-bar">
+      <span>当前账号已在另一个标签页中接管</span>
+      <button class="notice-action" type="button" @click="handleReconnectFromTakeover">
+        重新连接
+      </button>
+    </div>
+
     <!-- Gentle banner only when actually disconnected or kicked -->
-    <div v-if="showConnectionBanner && !isFullscreen" class="notice-bar">
+    <div v-else-if="showConnectionBanner && !isFullscreen" class="notice-bar">
       <span>{{ connNotice }}</span>
       <button
         v-if="connStatus === 'kicked'"
@@ -3354,86 +3561,272 @@ onBeforeUnmount(() => {
 
     <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
 
-    <!-- Minimalist luxury project home page -->
+    <!-- Flagship minimalist homepage (inspired by ref/5.png & ref/6.png) -->
     <section
       v-if="currentView === 'home' && !isFullscreen"
       class="home-stage"
       @click.self="activeDrawer = null; openNavMode = null"
     >
-      <div class="home-inner">
-        <div class="home-hero">
-          <div class="home-eyebrow">
-            <span class="eyebrow-dot" />
-            <span>东方智弈 · 现代竞技</span>
-          </div>
-          <h1 class="home-title">
-            楚汉揭棋
-            <span class="home-title-sub">Xiangqi Arena</span>
-          </h1>
-          <p class="home-tagline">
-            迷雾暗子交锋，落子无悔。融合传统象棋谋略与不完全信息博弈的现代在线对弈平台，兼顾 AI 深度推演、排位竞技与国风视觉美学。
-          </p>
-          <div class="home-actions">
+      <div class="home-aurora-ribs" aria-hidden="true" />
+      <div class="home-flagship">
+        <div class="home-center-hero">
+          <h1 class="home-flagship-title">楚汉揭棋</h1>
+          <p class="home-flagship-slogan">方寸之间，智胜千里</p>
+
+          <button
+            class="home-pill-cta"
+            type="button"
+            @click="goJieqiLobby"
+          >
+            <span>进入揭棋</span>
+          </button>
+
+          <div class="home-sub-meta">
+            <span>Xiangqi Arena</span>
+            <span class="home-meta-dot">·</span>
             <button
-              class="home-cta-primary"
+              class="home-quick-link"
               type="button"
               :disabled="isPreloadingAssets"
-              @click="handlePvEEntryWithPreload"
+              @click="handleEnterPvEReadyRoom"
             >
-              <span>开始人机对弈</span>
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <line x1="5" y1="12" x2="19" y2="12" />
-                <polyline points="12 5 19 12 12 19" />
-              </svg>
-            </button>
-            <button
-              class="home-cta-secondary"
-              type="button"
-              :disabled="isPreloadingAssets"
-              @click="enterGameLobbyWithPreload"
-            >
-              进入对战大厅
+              快速人机对弈 ›
             </button>
           </div>
         </div>
 
-        <div class="home-features">
-          <article class="feature-card">
-            <div class="feature-index">01</div>
-            <h2 class="feature-title">迷雾博弈 · 揭棋规则</h2>
-            <p class="feature-desc">
-              暗子开局随机布阵，首步揭明身份，将信息推理、局势判断与传统象棋残局功底融为一体。
-            </p>
+        <footer class="home-bottom-strip">
+          <div class="home-pillars">
+            <span class="home-pillar">迷雾博弈</span>
+            <span class="home-pillar-sep">·</span>
+            <span class="home-pillar">揭棋引擎</span>
+            <span class="home-pillar-sep">·</span>
+            <span class="home-pillar">复盘分析</span>
+            <span class="home-pillar-sep">·</span>
+            <span class="home-pillar">实时匹配</span>
+          </div>
+          <div class="home-footnote">东方传统棋艺 · 现代在线竞技平台</div>
+        </footer>
+      </div>
+    </section>
+
+    <!-- Jieqi intermediate lobby view (home -> jieqi -> game) -->
+    <section
+      v-if="currentView === 'jieqi' && !isFullscreen"
+      class="jieqi-lobby-stage"
+      @click.self="activeDrawer = null; openNavMode = null"
+    >
+      <div class="jieqi-lobby-inner">
+        <header class="jieqi-lobby-header">
+          <h1 class="jieqi-lobby-title">揭棋大厅</h1>
+          <p class="jieqi-lobby-sub">迷雾暗子交锋，落子无悔</p>
+        </header>
+
+        <div class="jieqi-mode-grid">
+          <!-- Mode Card 1: PvE AI -->
+          <article class="jieqi-mode-card">
+            <div class="jieqi-card-top">
+              <div class="jieqi-card-icon">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <rect x="4" y="6" width="16" height="12" rx="3" />
+                  <line x1="12" y1="2" x2="12" y2="6" />
+                  <circle cx="9.5" cy="12" r="1.2" />
+                  <circle cx="14.5" cy="12" r="1.2" />
+                </svg>
+              </div>
+              <div>
+                <h2 class="jieqi-card-title">人机对弈</h2>
+                <p class="jieqi-card-desc">三档揭棋引擎，随时开局切磋</p>
+              </div>
+            </div>
+
+            <div class="jieqi-option-group">
+              <div class="jieqi-option-label">难度选择</div>
+              <div class="jieqi-pill-row">
+                <button
+                  type="button"
+                  class="jieqi-pill-btn"
+                  :class="{ active: selectedAiDifficulty === AiDifficulty.EASY }"
+                  @click="selectedAiDifficulty = AiDifficulty.EASY"
+                >
+                  入门
+                </button>
+                <button
+                  type="button"
+                  class="jieqi-pill-btn"
+                  :class="{ active: selectedAiDifficulty === AiDifficulty.MEDIUM }"
+                  @click="selectedAiDifficulty = AiDifficulty.MEDIUM"
+                >
+                  进阶
+                </button>
+                <button
+                  type="button"
+                  class="jieqi-pill-btn"
+                  :class="{ active: selectedAiDifficulty === AiDifficulty.MASTER }"
+                  @click="selectedAiDifficulty = AiDifficulty.MASTER"
+                >
+                  大师
+                </button>
+              </div>
+            </div>
+
+            <div class="jieqi-option-group">
+              <div class="jieqi-option-label">执子先后</div>
+              <div class="jieqi-pill-row two-col">
+                <button
+                  type="button"
+                  class="jieqi-pill-btn"
+                  :class="{ active: preferredPvESide === Side.RED }"
+                  @click="preferredPvESide = Side.RED"
+                >
+                  执红
+                </button>
+                <button
+                  type="button"
+                  class="jieqi-pill-btn"
+                  :class="{ active: preferredPvESide === Side.BLACK }"
+                  @click="preferredPvESide = Side.BLACK"
+                >
+                  执黑
+                </button>
+              </div>
+            </div>
+
+            <button
+              class="jieqi-card-cta primary"
+              type="button"
+              :disabled="isMatching || isPreloadingAssets"
+              @click="handleEnterPvEReadyRoom"
+            >
+              <span>{{ hasActiveRoom && isPvERoom ? '回到对局' : '进入房间' }}</span>
+            </button>
           </article>
-          <article class="feature-card">
-            <div class="feature-index">02</div>
-            <h2 class="feature-title">多档 AI · 实时对弈</h2>
-            <p class="feature-desc">
-              内置入门、进阶、大师三档揭棋引擎，支持即时重开与悔棋复盘，随时随地切磋精进。
+
+          <!-- Mode Card 2: Ranked Online Match -->
+          <article class="jieqi-mode-card">
+            <div class="jieqi-card-top">
+              <div class="jieqi-card-icon">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                  <circle cx="9" cy="7" r="4" />
+                  <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                </svg>
+              </div>
+              <div>
+                <h2 class="jieqi-card-title">在线匹配</h2>
+                <p class="jieqi-card-desc">实时棋力排位撮合，实力相当</p>
+              </div>
+            </div>
+
+            <div class="jieqi-elo-box">
+              <span class="jieqi-elo-label">当前棋力</span>
+              <strong class="jieqi-elo-value">{{ myElo }}</strong>
+            </div>
+
+            <div v-if="isMatching" class="jieqi-matching-status">
+              <span class="matching-pulse-dot" />
+              <span>正在寻找对手 · {{ matchElapsedSec }}s（预计 {{ matchEstimatedSec }}s）</span>
+            </div>
+            <p v-else class="jieqi-match-note">
+              系统将按棋力动态扩圈匹配在线棋友，撮合成功后自动进入对局。
             </p>
+
+            <button
+              v-if="!isMatching"
+              class="jieqi-card-cta"
+              type="button"
+              :disabled="hasActiveRoom || isPreloadingAssets"
+              @click="handleStartMatch"
+            >
+              <span>开始匹配</span>
+            </button>
+            <button
+              v-else
+              class="jieqi-card-cta danger"
+              type="button"
+              @click="handleCancelMatch"
+            >
+              <span>取消匹配（{{ matchElapsedSec }}s）</span>
+            </button>
           </article>
-          <article class="feature-card">
-            <div class="feature-index">03</div>
-            <h2 class="feature-title">国风棋盘 · 臻品皮肤</h2>
-            <p class="feature-desc">
-              精选红木、墨玉鎏金、水墨武当等多款棋盘与棋子皮肤，通过实战积分即可解锁换装。
-            </p>
-          </article>
-          <article class="feature-card">
-            <div class="feature-index">04</div>
-            <h2 class="feature-title">极速响应 · 质感手感</h2>
-            <p class="feature-desc">
-              乐观零延迟落子、立体浮空压吃与翻棋动效，兼备棋力排位匹配与好友建房约战体验。
-            </p>
-          </article>
+        </div>
+
+        <!-- Subtle Friend Room Bar -->
+        <div class="jieqi-friend-bar">
+          <div class="jieqi-friend-head">
+            <span class="jieqi-friend-title">好友房约战</span>
+            <div class="jieqi-friend-tabs">
+              <button
+                type="button"
+                class="jieqi-friend-tab"
+                :class="{ active: lobbyFriendMode === 'create' }"
+                @click="
+                  lobbyFriendMode =
+                    lobbyFriendMode === 'create' ? null : 'create'
+                "
+              >
+                创建房间
+              </button>
+              <button
+                type="button"
+                class="jieqi-friend-tab"
+                :class="{ active: lobbyFriendMode === 'join' }"
+                @click="
+                  lobbyFriendMode = lobbyFriendMode === 'join' ? null : 'join'
+                "
+              >
+                加入房间
+              </button>
+            </div>
+          </div>
+
+          <div v-if="lobbyFriendMode === 'create'" class="jieqi-friend-form">
+            <input
+              v-model="createRoomIdInput"
+              class="field-input"
+              placeholder="自定义房间号（留空自动生成）"
+              @keyup.enter="handleCreateRoom"
+            />
+            <button
+              class="solid-btn compact"
+              type="button"
+              :disabled="isMatching || isPreloadingAssets"
+              @click="handleCreateRoom"
+            >
+              创建
+            </button>
+          </div>
+          <div v-else-if="lobbyFriendMode === 'join'" class="jieqi-friend-form">
+            <input
+              v-model="joinRoomIdInput"
+              class="field-input"
+              placeholder="输入好友分享的房间号"
+              @keyup.enter="handleJoinRoom"
+            />
+            <button
+              class="solid-btn compact"
+              type="button"
+              :disabled="isMatching || isPreloadingAssets"
+              @click="handleJoinRoom"
+            >
+              加入
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -3472,8 +3865,9 @@ onBeforeUnmount(() => {
               <div class="player-info">
                 <div class="player-name-row">
                   <span class="player-name">{{ topSeat.nickname }}</span>
+                  <span v-if="topSeat.isReady" class="seat-ready-pill">已准备</span>
                   <span
-                    v-if="topSeat.seated"
+                    v-else-if="topSeat.seated"
                     class="presence-dot"
                     :class="{ online: topSeat.online }"
                   />
@@ -3523,6 +3917,66 @@ onBeforeUnmount(() => {
               :height="CANVAS_LOGICAL_HEIGHT"
               @click="handleBoardClick"
             />
+
+            <!-- Classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) -->
+            <Transition name="ready-fade">
+              <div
+                v-if="pveReadyStage !== 'none' && !snapshot && !activeReplay"
+                class="pve-ready-overlay"
+                role="dialog"
+                aria-label="对局准备"
+              >
+                <div class="pve-ready-card">
+                  <div class="pve-ready-title-wrap">
+                    <span class="pve-ready-title-diamond" aria-hidden="true" />
+                    <span class="pve-ready-title">揭棋</span>
+                    <span class="pve-ready-title-diamond" aria-hidden="true" />
+                  </div>
+                  <div class="pve-ready-info">
+                    <div class="pve-ready-line">
+                      模式：人机对弈 · {{ aiDifficultyLabel }}
+                    </div>
+                    <div class="pve-ready-line">
+                      执子：{{
+                        preferredPvESide === Side.RED ? '执红先手' : '执黑后手'
+                      }}
+                    </div>
+                    <div class="pve-ready-line">局时：不限 · 步时：不限</div>
+                  </div>
+                </div>
+
+                <div class="pve-ready-actions">
+                  <button
+                    class="pve-ready-btn start"
+                    type="button"
+                    :disabled="pveReadyStage === 'stamped'"
+                    @click="handleConfirmPvEReady"
+                  >
+                    开始
+                  </button>
+                  <button
+                    class="pve-ready-btn back"
+                    type="button"
+                    :disabled="pveReadyStage === 'stamped'"
+                    @click="handleCancelPvEReady"
+                  >
+                    返回大厅
+                  </button>
+                </div>
+
+                <div class="pve-ready-stamp-slot">
+                  <Transition name="stamp-slam">
+                    <div
+                      v-if="pveReadyStage === 'stamped'"
+                      class="pve-ready-stamp"
+                      aria-live="polite"
+                    >
+                      <span>已准备</span>
+                    </div>
+                  </Transition>
+                </div>
+              </div>
+            </Transition>
           </div>
 
           <!-- Bottom player bar + compact mini captured pieces (ref/3.jpg) -->
@@ -5178,198 +5632,703 @@ onBeforeUnmount(() => {
   top: 14px;
 }
 
-/* Minimalist luxury project home page */
+/* Flagship minimalist homepage (inspired by ref/5.png & ref/6.png) */
 .home-stage {
   flex: 1;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
-  padding: 42px 84px 56px 28px;
+  padding: 28px 64px 28px 28px;
   position: relative;
-  overflow-x: hidden;
+  overflow: hidden;
+  background:
+    radial-gradient(960px 540px at 22% 24%, rgba(58, 108, 128, 0.28), transparent 68%),
+    radial-gradient(820px 520px at 78% 28%, rgba(84, 72, 134, 0.24), transparent 66%),
+    radial-gradient(900px 460px at 52% 92%, rgba(196, 150, 96, 0.18), transparent 70%),
+    linear-gradient(180deg, #10141c 0%, #151924 52%, #19181e 100%);
 }
 
-.home-stage::before {
-  content: '';
+.app-root[data-theme='light'] .home-stage {
+  background:
+    radial-gradient(920px 540px at 24% 22%, rgba(92, 152, 168, 0.24), transparent 66%),
+    radial-gradient(840px 500px at 78% 26%, rgba(132, 122, 186, 0.18), transparent 66%),
+    radial-gradient(960px 460px at 50% 94%, rgba(214, 174, 124, 0.24), transparent 70%),
+    linear-gradient(180deg, #edf2f6 0%, #f3f2ee 56%, #f5efe7 100%);
+}
+
+/* Soft vertical fluted glass light-pillars (ref/5.png aesthetic) */
+.home-aurora-ribs {
   position: absolute;
   inset: 0;
-  background:
-    radial-gradient(640px 360px at 50% 18%, rgba(196, 154, 88, 0.09), transparent 72%),
-    radial-gradient(520px 320px at 78% 82%, rgba(178, 72, 62, 0.06), transparent 74%);
   pointer-events: none;
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.045) 0px,
+    rgba(255, 255, 255, 0.01) 18px,
+    rgba(0, 0, 0, 0.06) 34px,
+    rgba(255, 255, 255, 0.03) 48px
+  );
+  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.82) 0%, rgba(0, 0, 0, 0.95) 60%, rgba(0, 0, 0, 0.5) 100%);
 }
 
-.home-inner {
+.app-root[data-theme='light'] .home-aurora-ribs {
+  background-image: repeating-linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.36) 0px,
+    rgba(255, 255, 255, 0.06) 18px,
+    rgba(24, 34, 52, 0.035) 34px,
+    rgba(255, 255, 255, 0.24) 48px
+  );
+}
+
+.home-flagship {
   position: relative;
   z-index: 1;
   width: min(860px, 100%);
+  min-height: calc(100vh - 108px);
   display: flex;
   flex-direction: column;
-  gap: 44px;
+  align-items: center;
+  justify-content: space-between;
+  text-align: center;
+  padding: 24px 0 8px 0;
 }
 
-.home-hero {
+.home-center-hero {
+  margin: auto 0;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: 18px;
 }
 
-.home-eyebrow {
+.home-flagship-title {
+  margin: 0;
+  font-size: clamp(44px, 6.8vw, 72px);
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  line-height: 1.1;
+  color: var(--text-primary);
+  text-shadow: 0 6px 32px rgba(0, 0, 0, 0.28);
+}
+
+.app-root[data-theme='light'] .home-flagship-title {
+  color: #161b24;
+  text-shadow: 0 4px 24px rgba(255, 255, 255, 0.65);
+}
+
+.home-flagship-slogan {
+  margin: 0 0 10px 0;
+  font-size: clamp(15px, 2vw, 20px);
+  font-weight: 400;
+  letter-spacing: 0.24em;
+  color: var(--text-secondary);
+}
+
+.home-pill-cta {
+  height: 52px;
+  min-width: 210px;
+  padding: 0 36px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(246, 247, 250, 0.94);
+  color: #12151c;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.26);
+  transition:
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.2s ease,
+    background-color 0.18s ease;
+}
+
+.app-root[data-theme='light'] .home-pill-cta {
+  background: #171b24;
+  color: #f7f8fa;
+  border-color: transparent;
+  box-shadow: 0 14px 32px rgba(20, 28, 44, 0.22);
+}
+
+.home-pill-cta:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.32);
+}
+
+.home-sub-meta {
+  margin-top: 4px;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 12px;
+  font-size: 12.5px;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.home-meta-dot {
+  opacity: 0.5;
+}
+
+.home-quick-link {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.home-quick-link:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.home-quick-link:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.home-bottom-strip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding-top: 20px;
+}
+
+.home-pillars {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  padding: 7px 18px;
   border-radius: 999px;
-  background: var(--bg-surface);
+  background: rgba(255, 255, 255, 0.05);
   border: 1px solid var(--border-subtle);
+  backdrop-filter: blur(8px);
   font-size: 12px;
   letter-spacing: 0.08em;
   color: var(--text-secondary);
 }
 
-.eyebrow-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #c89f5c;
-  box-shadow: 0 0 8px rgba(200, 159, 92, 0.65);
+.app-root[data-theme='light'] .home-pillars {
+  background: rgba(255, 255, 255, 0.58);
 }
 
-.home-title {
-  margin: 0;
-  font-size: clamp(36px, 5.2vw, 52px);
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  line-height: 1.12;
-  color: var(--text-primary);
+.home-pillar-sep {
+  opacity: 0.35;
+}
+
+.home-footnote {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
+/* Jieqi intermediate lobby view */
+.jieqi-lobby-stage {
+  flex: 1;
   display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 14px;
+  align-items: center;
+  justify-content: center;
+  padding: 36px 80px 56px 28px;
 }
 
-.home-title-sub {
-  font-size: clamp(14px, 1.8vw, 18px);
-  font-weight: 400;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
+.jieqi-lobby-inner {
+  width: min(820px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.jieqi-lobby-header {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.jieqi-lobby-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--text-primary);
+}
+
+.jieqi-lobby-sub {
+  margin: 0;
+  font-size: 13px;
+  letter-spacing: 0.08em;
   color: var(--text-muted);
 }
 
-.home-tagline {
-  margin: 0;
-  max-width: 600px;
-  font-size: 15px;
-  line-height: 1.75;
-  color: var(--text-secondary);
+.jieqi-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
 }
 
-.home-actions {
+.jieqi-mode-card {
+  padding: 24px;
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.jieqi-mode-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+
+.jieqi-card-top {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 6px;
+  gap: 14px;
 }
 
-.home-cta-primary {
-  height: 44px;
-  padding: 0 22px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: var(--solid-bg);
-  color: var(--solid-text);
-  font-size: 14px;
-  font-weight: 500;
-  letter-spacing: 0.03em;
+.jieqi-card-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.jieqi-card-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.jieqi-card-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.jieqi-card-desc {
+  margin: 3px 0 0 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.jieqi-option-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.jieqi-option-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+}
+
+.jieqi-pill-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  cursor: pointer;
-  transition: transform 0.16s ease, opacity 0.16s ease, box-shadow 0.16s ease;
 }
 
-.home-cta-primary svg {
-  width: 16px;
-  height: 16px;
+.jieqi-pill-row.two-col {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.home-cta-primary:hover:not(:disabled) {
-  transform: translateY(-1px);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.22);
-}
-
-.home-cta-primary:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.home-cta-secondary {
-  height: 44px;
-  padding: 0 20px;
+.jieqi-pill-btn {
+  height: 34px;
   border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.jieqi-pill-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.jieqi-pill-btn.active {
+  background: var(--bg-active);
+  border-color: rgba(200, 159, 92, 0.72);
+  color: var(--text-primary);
+}
+
+.jieqi-elo-box {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.jieqi-elo-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.jieqi-elo-value {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.jieqi-match-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  flex: 1;
+}
+
+.jieqi-matching-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(200, 159, 92, 0.12);
+  border: 1px solid rgba(200, 159, 92, 0.28);
+  font-size: 12.5px;
+  color: var(--text-primary);
+  flex: 1;
+}
+
+.matching-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #c89f5c;
+  animation: match-pulse 1.2s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes match-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.jieqi-card-cta {
+  margin-top: auto;
+  height: 42px;
+  border-radius: 9px;
   border: 1px solid var(--border-strong);
   background: transparent;
   color: var(--text-primary);
   font-size: 14px;
-  font-weight: 500;
-  letter-spacing: 0.03em;
+  font-weight: 600;
+  letter-spacing: 0.06em;
   cursor: pointer;
-  transition: background-color 0.16s ease, border-color 0.16s ease;
+  transition: background-color 0.15s ease, transform 0.15s ease, opacity 0.15s ease;
 }
 
-.home-cta-secondary:hover {
+.jieqi-card-cta:hover:not(:disabled) {
   background: var(--bg-hover);
+  transform: translateY(-1px);
 }
 
-.home-features {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+.jieqi-card-cta.primary {
+  border-color: transparent;
+  background: var(--solid-bg);
+  color: var(--solid-text);
 }
 
-.feature-card {
-  padding: 20px 22px;
+.jieqi-card-cta.primary:hover:not(:disabled) {
+  background: var(--solid-bg);
+  opacity: 0.92;
+}
+
+.jieqi-card-cta.danger {
+  border-color: rgba(217, 107, 99, 0.55);
+  color: #e0766e;
+}
+
+.jieqi-card-cta:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.jieqi-friend-bar {
+  padding: 14px 18px;
   border-radius: 12px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
+  gap: 12px;
+}
+
+.jieqi-friend-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.jieqi-friend-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.jieqi-friend-tabs {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
-  transition: border-color 0.18s ease, transform 0.18s ease;
 }
 
-.feature-card:hover {
+.jieqi-friend-tab {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.jieqi-friend-tab:hover,
+.jieqi-friend-tab.active {
+  background: var(--bg-hover);
   border-color: var(--border-strong);
-  transform: translateY(-2px);
+  color: var(--text-primary);
 }
 
-.feature-index {
-  font-size: 11px;
+.jieqi-friend-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Seat ready pill (AI opponent auto-ready indicator) */
+.seat-ready-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.12em;
-  color: #c89f5c;
-  font-variant-numeric: tabular-nums;
+  color: #5cc489;
+  background: rgba(92, 196, 137, 0.14);
+  border: 1px solid rgba(92, 196, 137, 0.32);
+  flex-shrink: 0;
 }
 
-.app-root[data-theme='light'] .feature-index {
-  color: #9a7230;
+.app-root[data-theme='light'] .seat-ready-pill {
+  color: #21854d;
+  background: rgba(33, 133, 77, 0.1);
+  border-color: rgba(33, 133, 77, 0.28);
 }
 
-.feature-title {
-  margin: 0;
+/* Board-center classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) */
+.pve-ready-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 18px;
+  border-radius: 6px;
+  background: rgba(24, 18, 12, 0.18);
+}
+
+.pve-ready-card {
+  width: min(82%, 410px);
+  padding: 18px 20px 20px 20px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #f8f3e9 0%, #f1e9da 100%);
+  border: 1.5px solid #c9b99d;
+  box-shadow:
+    inset 0 0 0 3px #f6f0e4,
+    inset 0 0 0 4px rgba(186, 168, 138, 0.55),
+    0 14px 34px rgba(24, 16, 8, 0.34);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  color: #3a2d21;
+}
+
+.pve-ready-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 4px 22px;
+  border-top: 1px solid #cdbda2;
+  border-bottom: 1px solid #cdbda2;
+  background: rgba(235, 224, 204, 0.42);
+}
+
+.pve-ready-title-diamond {
+  width: 6px;
+  height: 6px;
+  background: #b7a280;
+  transform: rotate(45deg);
+}
+
+.pve-ready-title {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  color: #3b2d20;
+}
+
+.pve-ready-info {
+  width: 100%;
+  padding: 14px 16px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  background: rgba(226, 215, 195, 0.52);
+  border: 1px solid rgba(196, 180, 152, 0.45);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.pve-ready-line {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: #463728;
+}
+
+.pve-ready-actions {
+  width: min(82%, 410px);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.pve-ready-btn {
+  height: 40px;
+  border-radius: 999px;
   font-size: 15px;
   font-weight: 600;
-  color: var(--text-primary);
-  letter-spacing: 0.02em;
+  letter-spacing: 0.12em;
+  cursor: pointer;
+  transition: transform 0.14s ease, filter 0.14s ease, opacity 0.14s ease;
 }
 
-.feature-desc {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.65;
-  color: var(--text-secondary);
+.pve-ready-btn.start {
+  border: 1.5px solid #c39a55;
+  background: linear-gradient(180deg, #f7e4b4 0%, #dfbc73 100%);
+  color: #4a3114;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.7),
+    0 6px 16px rgba(32, 20, 8, 0.28);
+}
+
+.pve-ready-btn.back {
+  border: 1.5px solid #afa495;
+  background: linear-gradient(180deg, #efeae0 0%, #d4cab8 100%);
+  color: #42362a;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.72),
+    0 6px 16px rgba(32, 20, 8, 0.24);
+}
+
+.pve-ready-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.03);
+}
+
+.pve-ready-btn:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+.pve-ready-stamp-slot {
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pve-ready-stamp {
+  padding: 5px 22px;
+  border-radius: 5px;
+  border: 2.5px solid rgba(196, 52, 42, 0.88);
+  box-shadow:
+    inset 0 0 0 2px rgba(248, 241, 228, 0.45),
+    inset 0 0 0 3.5px rgba(196, 52, 42, 0.65),
+    0 4px 12px rgba(120, 20, 14, 0.22);
+  background: rgba(206, 56, 44, 0.84);
+  color: #fdf6ec;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 0.22em;
+  text-indent: 0.22em;
+  transform: rotate(-8deg);
+  user-select: none;
+}
+
+.stamp-slam-enter-active {
+  animation: stamp-slam 0.24s cubic-bezier(0.2, 0.9, 0.3, 1.15) forwards;
+}
+
+@keyframes stamp-slam {
+  0% {
+    opacity: 0;
+    transform: rotate(-14deg) scale(1.75);
+  }
+  70% {
+    opacity: 1;
+    transform: rotate(-7deg) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: rotate(-8deg) scale(1);
+  }
+}
+
+.ready-fade-enter-active,
+.ready-fade-leave-active {
+  transition: opacity 0.22s ease;
+}
+
+.ready-fade-enter-from,
+.ready-fade-leave-to {
+  opacity: 0;
 }
 
 /* Full-screen ultra-minimalist frosted-glass asset preloader overlay */
@@ -5624,6 +6583,7 @@ onBeforeUnmount(() => {
 }
 
 .board-frame {
+  position: relative;
   width: 100%;
   display: flex;
   justify-content: center;
@@ -6654,15 +7614,19 @@ onBeforeUnmount(() => {
     text-align: center;
   }
   .home-stage {
-    padding: 24px 16px 84px 16px;
+    padding: 20px 16px 84px 16px;
+  }
+  .jieqi-lobby-stage {
+    padding: 20px 14px 86px 14px;
     align-items: flex-start;
   }
-  .home-inner {
-    gap: 28px;
-  }
-  .home-features {
+  .jieqi-mode-grid {
     grid-template-columns: 1fr;
-    gap: 10px;
+    gap: 14px;
+  }
+  .pve-ready-card,
+  .pve-ready-actions {
+    width: min(90%, 360px);
   }
   .stage-wrap {
     padding: 8px 8px 74px 8px;
@@ -6776,19 +7740,6 @@ onBeforeUnmount(() => {
   }
   .nav-hint {
     display: none;
-  }
-  .home-actions {
-    width: 100%;
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .home-cta-primary,
-  .home-cta-secondary {
-    justify-content: center;
-    width: 100%;
-  }
-  .feature-card {
-    padding: 15px 16px;
   }
   .clock-area {
     font-size: 11px;
