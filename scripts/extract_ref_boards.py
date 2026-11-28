@@ -22,7 +22,7 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 from scipy import ndimage
 from scipy.signal import find_peaks
 
@@ -618,6 +618,97 @@ def reconstruct_back_ranks(
   )
 
 
+# Standard 14 Xiangqi cannon & soldier star-point positions: (row, col, draw_left, draw_right).
+STAR_POINTS: list[tuple[int, int, bool, bool]] = [
+    (2, 1, True, True),
+    (2, 7, True, True),
+    (7, 1, True, True),
+    (7, 7, True, True),
+    (3, 0, False, True),
+    (3, 2, True, True),
+    (3, 4, True, True),
+    (3, 6, True, True),
+    (3, 8, True, False),
+    (6, 0, False, True),
+    (6, 2, True, True),
+    (6, 4, True, True),
+    (6, 6, True, True),
+    (6, 8, True, False),
+]
+
+
+def sample_grid_line_color(board_img: Image.Image) -> tuple[int, int, int]:
+  """Samples the exact native grid-line RGB color from unobstructed row 1 & 8."""
+  arr = np.array(board_img).astype(np.float32)
+  # Compare pixels right on horizontal grid lines (rows 1, 4, 5, 8) vs 10px away.
+  line_samples = []
+  bg_samples = []
+  x_lo = int(OUT_PAD_X + 0.5 * OUT_STEP_X)
+  x_hi = int(OUT_W - OUT_PAD_X - 0.5 * OUT_STEP_X)
+  for r in (1, 4, 5, 8):
+    y_c = int(round(OUT_PAD_Y + r * OUT_STEP_Y))
+    # Find the exact peak line pixel within y_c ± 2 (handles 1px subpixel shifts).
+    band = arr[y_c - 2 : y_c + 3, x_lo:x_hi]
+    bg_above = arr[y_c - 12 : y_c - 8, x_lo:x_hi].mean(axis=0)
+    bg_below = arr[y_c + 8 : y_c + 12, x_lo:x_hi].mean(axis=0)
+    bg_ref = 0.5 * (bg_above + bg_below)
+    # Pick the row inside y_c ± 2 with maximum contrast against bg_ref.
+    diffs = np.linalg.norm(band - bg_ref[None, :, :], axis=2)
+    best_dy = int(np.argmax(diffs.mean(axis=1)))
+    line_samples.append(band[best_dy])
+    bg_samples.append(bg_ref)
+
+  line_px = np.concatenate(line_samples, axis=0)
+  bg_px = np.concatenate(bg_samples, axis=0)
+  # Use 75th-percentile contrast pixels so breaks/highlights don't wash out color.
+  d = np.linalg.norm(line_px - bg_px, axis=1)
+  strong = d >= np.percentile(d, 55)
+  rgb = np.median(line_px[strong], axis=0) if np.any(strong) else np.median(line_px, axis=0)
+  return (int(np.clip(round(rgb[0]), 0, 255)),
+          int(np.clip(round(rgb[1]), 0, 255)),
+          int(np.clip(round(rgb[2]), 0, 255)))
+
+
+def draw_star_point_marks(board_img: Image.Image) -> Image.Image:
+  """Draws native-matched Xiangqi cannon/soldier L-bracket marks on all 14 points."""
+  line_rgb = sample_grid_line_color(board_img)
+  scale = 2
+  ov = Image.new("RGBA", (OUT_W * scale, OUT_H * scale), (0, 0, 0, 0))
+  draw = ImageDraw.Draw(ov)
+
+  gap = 9.0 * scale
+  arm = 19.5 * scale
+  stroke_w = int(round(3.1 * scale))
+  color_rgba = (line_rgb[0], line_rgb[1], line_rgb[2], 235)
+
+  for row, col, draw_left, draw_right in STAR_POINTS:
+    cx = (OUT_PAD_X + col * OUT_STEP_X) * scale
+    cy = (OUT_PAD_Y + row * OUT_STEP_Y) * scale
+    for sx in (-1, 1):
+      if sx == -1 and not draw_left:
+        continue
+      if sx == 1 and not draw_right:
+        continue
+      for sy in (-1, 1):
+        corner_x = cx + sx * gap
+        corner_y = cy + sy * gap
+        # Horizontal arm + vertical arm meeting cleanly at the corner vertex.
+        draw.line(
+            [(corner_x + sx * arm, corner_y), (corner_x, corner_y), (corner_x, corner_y + sy * arm)],
+            fill=color_rgba,
+            width=stroke_w,
+            joint="curve",
+        )
+
+  # Downsample 2x with LANCZOS + gentle 0.55px blur to match native grid-line softness.
+  marks = ov.resize((OUT_W, OUT_H), Image.Resampling.LANCZOS).filter(
+      ImageFilter.GaussianBlur(radius=0.55)
+  )
+  out = board_img.convert("RGBA")
+  out.alpha_composite(marks)
+  return out.convert("RGB")
+
+
 def warp_to_renderer_grid(
     img: np.ndarray,
     x0: float,
@@ -731,6 +822,8 @@ def extract_board(
   final_img = warp_to_renderer_grid(
       work, x0, dx, row_ys, float(x_left), float(x_right - 1), float(y_top), float(y_bot - 1)
   )
+  # 6. Restore native-colored Xiangqi cannon/soldier star-point corner marks.
+  final_img = draw_star_point_marks(final_img)
   out_path.parent.mkdir(parents=True, exist_ok=True)
   final_img.save(out_path, optimize=True)
   return final_img
