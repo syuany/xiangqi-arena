@@ -1,6 +1,8 @@
 package lobby
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +26,22 @@ const (
 	// MaxNicknameRunes 是玩家昵称允许的最大字符数。
 	MaxNicknameRunes = 32
 
+	// MinRenameRunes / MaxRenameRunes 限制主动改名长度。
+	MinRenameRunes = 2
+	MaxRenameRunes = 16
+
+	// MaxDailyRenames 限制每个自然日最多改名次数。
+	MaxDailyRenames = 5
+
+	// MaxPresetAvatarRunes 是预设头像 ID 允许的最大字符数。
+	MaxPresetAvatarRunes = 32
+
+	// MaxAvatarDataURLBytes 限制自定义头像 DataURL 的最大字节数（80 KiB）。
+	MaxAvatarDataURLBytes = 80 * 1024
+
+	// DefaultGuestInactiveTTL 是匿名游客档超过该时长未活跃后自动清理的默认期限（7 天）。
+	DefaultGuestInactiveTTL = 7 * 24 * time.Hour
+
 	initialUserUID int64 = 10001
 	jwtAlgorithm         = "HS256"
 	jwtType              = "JWT"
@@ -41,6 +59,18 @@ var (
 
 	// ErrInvalidNickname 表示玩家昵称为空或超出长度限制。
 	ErrInvalidNickname = errors.New("invalid player nickname")
+
+	// ErrInvalidAvatar 表示头像 ID 或自定义图片 DataURL 格式不合法或超出大小限制。
+	ErrInvalidAvatar = errors.New("头像格式不支持或图片过大")
+
+	// ErrNicknameTaken 表示目标昵称已被其他玩家占用。
+	ErrNicknameTaken = errors.New("该昵称已被使用")
+
+	// ErrRenameLimitExceeded 表示当日改名次数已达上限。
+	ErrRenameLimitExceeded = errors.New("今日改名次数已用完（每日限 5 次）")
+
+	// ErrUserNotFound 表示用户不存在。
+	ErrUserNotFound = errors.New("user not found")
 
 	// ErrInvalidMatchID 表示对局结算时缺少有效的 match_id。
 	ErrInvalidMatchID = errors.New("invalid match id")
@@ -187,14 +217,33 @@ func (m *TokenManager) Verify(token string) (Claims, error) {
 	}, nil
 }
 
+// DifficultyRecord 记录单个 AI 难度下的胜/负/和场次。
+type DifficultyRecord struct {
+	Wins   int32 `json:"wins"`
+	Losses int32 `json:"losses"`
+	Draws  int32 `json:"draws"`
+}
+
+// PvEStats 记录玩家在不同 AI 难度下的人机对战战绩。
+type PvEStats struct {
+	Easy   DifficultyRecord `json:"easy"`
+	Medium DifficultyRecord `json:"medium"`
+	Master DifficultyRecord `json:"master"`
+}
+
 // User 表示大厅中存储的玩家基础档案与战绩。
 type User struct {
-	UID      int64  `json:"uid"`
-	Nickname string `json:"nickname"`
-	ELO      int32  `json:"elo"`
-	Wins     int32  `json:"wins"`
-	Losses   int32  `json:"losses"`
-	Draws    int32  `json:"draws"`
+	UID              int64    `json:"uid"`
+	Nickname         string   `json:"nickname"`
+	AvatarID         string   `json:"avatar_id,omitempty"`
+	ELO              int32    `json:"elo"`
+	Wins             int32    `json:"wins"`
+	Losses           int32    `json:"losses"`
+	Draws            int32    `json:"draws"`
+	PvEStats         PvEStats `json:"pve_stats,omitempty"`
+	LastActiveAt     int64    `json:"last_active_at,omitempty"`
+	RenameDate       string   `json:"rename_date,omitempty"`
+	RenameCountToday int      `json:"rename_count_today,omitempty"`
 }
 
 // Settlement 记录单场对局的幂等 ELO 结算结果。
@@ -219,6 +268,37 @@ func WithStateFile(path string) UserStoreOption {
 	}
 }
 
+// WithUserStoreNowFunc 注入自定义时钟函数，便于确定性测试游客清理与跨天改名限额。
+func WithUserStoreNowFunc(fn func() time.Time) UserStoreOption {
+	return func(s *UserStore) {
+		if fn != nil {
+			s.nowFunc = fn
+		}
+	}
+}
+
+// WithGuestInactiveTTL 配置匿名游客档不活跃自动清理阈值（默认 7 天）。
+func WithGuestInactiveTTL(ttl time.Duration) UserStoreOption {
+	return func(s *UserStore) {
+		if ttl > 0 {
+			s.guestTTL = ttl
+		}
+	}
+}
+
+// WithProtectedNicknames 配置免于不活跃自动清理的受保护账号昵称（不区分大小写）。
+func WithProtectedNicknames(nicks ...string) UserStoreOption {
+	return func(s *UserStore) {
+		set := make(map[string]struct{}, len(nicks))
+		for _, n := range nicks {
+			if trimmed := strings.ToLower(strings.TrimSpace(n)); trimmed != "" {
+				set[trimmed] = struct{}{}
+			}
+		}
+		s.protectedNicks = set
+	}
+}
+
 type persistedUserStore struct {
 	NextUID int64                 `json:"next_uid"`
 	Users   []User                `json:"users"`
@@ -227,22 +307,28 @@ type persistedUserStore struct {
 
 // UserStore 提供线程安全的玩家登录/注册、按 UID 查询与按 match_id 幂等结算能力。
 type UserStore struct {
-	mu         sync.RWMutex
-	stateFile  string
-	loadErr    error
-	nextUID    int64
-	byUID      map[int64]*User
-	byNickname map[string]int64
-	settled    map[string]Settlement
+	mu             sync.RWMutex
+	stateFile      string
+	loadErr        error
+	nowFunc        func() time.Time
+	guestTTL       time.Duration
+	protectedNicks map[string]struct{}
+	nextUID        int64
+	byUID          map[int64]*User
+	byNickname     map[string]int64
+	settled        map[string]Settlement
 }
 
 // NewUserStore 创建一个用户存储实例；配置 WithStateFile 时启动自动加载历史档案。
 func NewUserStore(opts ...UserStoreOption) *UserStore {
 	s := &UserStore{
-		nextUID:    initialUserUID,
-		byUID:      make(map[int64]*User),
-		byNickname: make(map[string]int64),
-		settled:    make(map[string]Settlement),
+		nowFunc:        time.Now,
+		guestTTL:       DefaultGuestInactiveTTL,
+		protectedNicks: map[string]struct{}{"dev": {}},
+		nextUID:        initialUserUID,
+		byUID:          make(map[int64]*User),
+		byNickname:     make(map[string]int64),
+		settled:        make(map[string]Settlement),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -292,6 +378,9 @@ func (s *UserStore) loadFromDisk() error {
 	if st.NextUID > s.nextUID {
 		s.nextUID = st.NextUID
 	}
+	now := s.nowFunc()
+	nowMs := now.UnixMilli()
+	pruned := false
 	for _, u := range st.Users {
 		if u.UID <= 0 {
 			continue
@@ -300,14 +389,21 @@ func (s *UserStore) loadFromDisk() error {
 		if cp.ELO <= 0 {
 			cp.ELO = match.DefaultELO
 		}
+		if cp.LastActiveAt <= 0 {
+			cp.LastActiveAt = nowMs
+		}
+		if cp.UID >= s.nextUID {
+			s.nextUID = cp.UID + 1
+		}
+		if s.isExpiredGuestLocked(&cp, now) {
+			pruned = true
+			continue
+		}
 		s.byUID[cp.UID] = &cp
 		if cp.Nickname != "" {
 			if _, taken := s.byNickname[cp.Nickname]; !taken {
 				s.byNickname[cp.Nickname] = cp.UID
 			}
-		}
-		if cp.UID >= s.nextUID {
-			s.nextUID = cp.UID + 1
 		}
 	}
 	for matchID, settlement := range st.Settled {
@@ -315,7 +411,58 @@ func (s *UserStore) loadFromDisk() error {
 			s.settled[matchID] = settlement
 		}
 	}
+	if pruned {
+		_ = s.persistLocked()
+	}
 	return nil
+}
+
+func (s *UserStore) isProtectedNickLocked(nickname string) bool {
+	if len(s.protectedNicks) == 0 {
+		return false
+	}
+	_, ok := s.protectedNicks[strings.ToLower(strings.TrimSpace(nickname))]
+	return ok
+}
+
+func (s *UserStore) isExpiredGuestLocked(u *User, now time.Time) bool {
+	if u == nil || s.guestTTL <= 0 || u.LastActiveAt <= 0 {
+		return false
+	}
+	if s.isProtectedNickLocked(u.Nickname) {
+		return false
+	}
+	return now.Sub(time.UnixMilli(u.LastActiveAt)) > s.guestTTL
+}
+
+// CleanupInactiveGuests 清理超过不活跃期限（默认 7 天）的游客账号并返回清理数量。
+func (s *UserStore) CleanupInactiveGuests() int {
+	return s.CleanupInactiveGuestsExcluding(nil)
+}
+
+// CleanupInactiveGuestsExcluding 清理超过不活跃期限的游客账号，跳过 skip 返回 true 的在线用户。
+func (s *UserStore) CleanupInactiveGuestsExcluding(skip func(uid int64) bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.nowFunc()
+	removed := 0
+	for uid, u := range s.byUID {
+		if skip != nil && skip(uid) {
+			continue
+		}
+		if s.isExpiredGuestLocked(u, now) {
+			delete(s.byUID, uid)
+			if curUID, ok := s.byNickname[u.Nickname]; ok && curUID == uid {
+				delete(s.byNickname, u.Nickname)
+			}
+			removed++
+		}
+	}
+	if removed > 0 {
+		_ = s.persistLocked()
+	}
+	return removed
 }
 
 func (s *UserStore) persistLocked() error {
@@ -384,16 +531,21 @@ func (s *UserStore) LoginOrRegister(nickname string) (User, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	nowMs := s.nowFunc().UnixMilli()
 	if uid, ok := s.byNickname[trimmed]; ok {
-		return *s.byUID[uid], nil
+		existing := s.byUID[uid]
+		existing.LastActiveAt = nowMs
+		_ = s.persistLocked()
+		return *existing, nil
 	}
 
 	uid := s.nextUID
 	s.nextUID++
 	u := &User{
-		UID:      uid,
-		Nickname: trimmed,
-		ELO:      match.DefaultELO,
+		UID:          uid,
+		Nickname:     trimmed,
+		ELO:          match.DefaultELO,
+		LastActiveAt: nowMs,
 	}
 	s.byUID[uid] = u
 	s.byNickname[trimmed] = uid
@@ -418,9 +570,18 @@ func (s *UserStore) EnsureUser(uid int64, nickname string) User {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	nowMs := s.nowFunc().UnixMilli()
 	if existing, ok := s.byUID[uid]; ok {
+		changed := false
 		if existing.Nickname == "" && trimmed != "" {
 			existing.Nickname = trimmed
+			changed = true
+		}
+		if existing.LastActiveAt < nowMs {
+			existing.LastActiveAt = nowMs
+			changed = true
+		}
+		if changed {
 			_ = s.persistLocked()
 		}
 		return *existing
@@ -430,9 +591,10 @@ func (s *UserStore) EnsureUser(uid int64, nickname string) User {
 		trimmed = fmt.Sprintf("棋友%d", uid)
 	}
 	u := &User{
-		UID:      uid,
-		Nickname: trimmed,
-		ELO:      match.DefaultELO,
+		UID:          uid,
+		Nickname:     trimmed,
+		ELO:          match.DefaultELO,
+		LastActiveAt: nowMs,
 	}
 	s.byUID[uid] = u
 	if _, taken := s.byNickname[trimmed]; !taken {
@@ -532,4 +694,182 @@ func (s *UserStore) SettleMatch(
 	s.settled[matchID] = result
 	_ = s.persistLocked()
 	return result, true, nil
+}
+
+// RecordPvEResult 记录指定玩家在对应 AI 难度（1=入门, 2=进阶, 3=大师）下的人机胜/负/和战绩并持久化。
+// outcome: 1=胜, -1=负, 0=和。
+func (s *UserStore) RecordPvEResult(uid int64, difficulty int32, outcome int32) (PvEStats, bool) {
+	if uid <= 0 {
+		return PvEStats{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	u, ok := s.byUID[uid]
+	if !ok {
+		return PvEStats{}, false
+	}
+	var rec *DifficultyRecord
+	switch difficulty {
+	case 1:
+		rec = &u.PvEStats.Easy
+	case 3:
+		rec = &u.PvEStats.Master
+	default:
+		rec = &u.PvEStats.Medium
+	}
+	switch {
+	case outcome > 0:
+		rec.Wins++
+	case outcome < 0:
+		rec.Losses++
+	default:
+		rec.Draws++
+	}
+	u.LastActiveAt = s.nowFunc().UnixMilli()
+	_ = s.persistLocked()
+	return u.PvEStats, true
+}
+
+// RemainingRenamesToday 返回指定玩家今日剩余可改名次数。
+func (s *UserStore) RemainingRenamesToday(uid int64) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u, ok := s.byUID[uid]
+	if !ok {
+		return MaxDailyRenames
+	}
+	today := s.nowFunc().Format("2006-01-02")
+	if u.RenameDate != today {
+		return MaxDailyRenames
+	}
+	rem := MaxDailyRenames - u.RenameCountToday
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// validateAvatarID 校验头像标识：支持安全的预设国风头像 ID 或
+// 经过严格前缀、大小、Base64 与真实图片魔数（Magic Bytes）校验的 PNG/JPEG/WEBP DataURL（拒绝 SVG 与 XSS 载荷）。
+func validateAvatarID(avatar string) error {
+	if avatar == "" {
+		return nil
+	}
+	if strings.HasPrefix(avatar, "data:") {
+		if len(avatar) > MaxAvatarDataURLBytes {
+			return ErrInvalidAvatar
+		}
+		var (
+			mime string
+			b64  string
+		)
+		switch {
+		case strings.HasPrefix(avatar, "data:image/png;base64,"):
+			mime = "png"
+			b64 = avatar[len("data:image/png;base64,"):]
+		case strings.HasPrefix(avatar, "data:image/jpeg;base64,"):
+			mime = "jpeg"
+			b64 = avatar[len("data:image/jpeg;base64,"):]
+		case strings.HasPrefix(avatar, "data:image/webp;base64,"):
+			mime = "webp"
+			b64 = avatar[len("data:image/webp;base64,"):]
+		default:
+			return ErrInvalidAvatar
+		}
+		if b64 == "" || strings.ContainsAny(b64, " \t\r\n<>\"'") {
+			return ErrInvalidAvatar
+		}
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil || len(decoded) == 0 {
+			return ErrInvalidAvatar
+		}
+		switch mime {
+		case "png":
+			if !bytes.HasPrefix(decoded, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}) {
+				return ErrInvalidAvatar
+			}
+		case "jpeg":
+			if len(decoded) < 3 || decoded[0] != 0xff || decoded[1] != 0xd8 || decoded[2] != 0xff {
+				return ErrInvalidAvatar
+			}
+		case "webp":
+			if len(decoded) < 12 || string(decoded[0:4]) != "RIFF" || string(decoded[8:12]) != "WEBP" {
+				return ErrInvalidAvatar
+			}
+		}
+		return nil
+	}
+
+	if utf8.RuneCountInString(avatar) > MaxPresetAvatarRunes {
+		return ErrInvalidAvatar
+	}
+	for _, r := range avatar {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return ErrInvalidAvatar
+		}
+	}
+	return nil
+}
+
+// UpdateProfile 更新玩家昵称与/或头像（支持预设头像 ID 或安全校验后的自定义图片 DataURL）。
+// 改名每日最多 5 次；仅更换头像或昵称未变化时不消耗改名次数。
+func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (User, int, error) {
+	if uid <= 0 {
+		return User{}, 0, ErrUserNotFound
+	}
+	trimmedNick := strings.TrimSpace(newNickname)
+	trimmedAvatar := strings.TrimSpace(newAvatarID)
+	if trimmedAvatar != "" {
+		if err := validateAvatarID(trimmedAvatar); err != nil {
+			return User{}, s.RemainingRenamesToday(uid), err
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	u, ok := s.byUID[uid]
+	if !ok {
+		return User{}, 0, ErrUserNotFound
+	}
+
+	now := s.nowFunc()
+	today := now.Format("2006-01-02")
+	if u.RenameDate != today {
+		u.RenameDate = today
+		u.RenameCountToday = 0
+	}
+
+	if trimmedNick != "" && trimmedNick != u.Nickname {
+		runeLen := utf8.RuneCountInString(trimmedNick)
+		if runeLen < MinRenameRunes || runeLen > MaxRenameRunes {
+			return User{}, MaxDailyRenames - u.RenameCountToday, ErrInvalidNickname
+		}
+		if existingUID, taken := s.byNickname[trimmedNick]; taken && existingUID != uid {
+			return User{}, MaxDailyRenames - u.RenameCountToday, ErrNicknameTaken
+		}
+		if u.RenameCountToday >= MaxDailyRenames {
+			return User{}, 0, ErrRenameLimitExceeded
+		}
+		if curUID, exists := s.byNickname[u.Nickname]; exists && curUID == uid {
+			delete(s.byNickname, u.Nickname)
+		}
+		u.Nickname = trimmedNick
+		s.byNickname[trimmedNick] = uid
+		u.RenameCountToday++
+	}
+
+	if trimmedAvatar != "" {
+		u.AvatarID = trimmedAvatar
+	}
+
+	u.LastActiveAt = now.UnixMilli()
+	_ = s.persistLocked()
+
+	remaining := MaxDailyRenames - u.RenameCountToday
+	if remaining < 0 {
+		remaining = 0
+	}
+	return *u, remaining, nil
 }

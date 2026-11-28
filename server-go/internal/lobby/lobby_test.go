@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -366,5 +367,143 @@ func TestMemoryLeaderboardRankingAndSelfRank(t *testing.T) {
 	_, found, err = lb.RankOf(ctx, 9999)
 	if err != nil || found {
 		t.Errorf("RankOf(9999) = (_, %v, %v), want (_, false, nil)", found, err)
+	}
+}
+
+func TestUserStoreGuestCleanupAndDailyRenameQuota(t *testing.T) {
+	now := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	statePath := t.TempDir() + "/users.json"
+
+	store := NewUserStore(
+		WithStateFile(statePath),
+		WithUserStoreNowFunc(func() time.Time { return now }),
+		WithGuestInactiveTTL(7*24*time.Hour),
+		WithProtectedNicknames("dev"),
+	)
+
+	guest, err := store.LoginOrRegister("过客甲")
+	if err != nil {
+		t.Fatalf("LoginOrRegister(guest) error = %v", err)
+	}
+	devUser, err := store.LoginOrRegister("dev")
+	if err != nil {
+		t.Fatalf("LoginOrRegister(dev) error = %v", err)
+	}
+
+	// 1. 仅更换头像不消耗改名次数
+	updated, rem, err := store.UpdateProfile(guest.UID, "", "ink_jade")
+	if err != nil || updated.AvatarID != "ink_jade" || rem != MaxDailyRenames {
+		t.Fatalf("avatar-only update = (%+v, rem=%d, err=%v), want avatar=ink_jade rem=%d", updated, rem, err, MaxDailyRenames)
+	}
+
+	// 2. 同日连续改名 5 次应成功，第 6 次触发每日限额
+	for i := 1; i <= MaxDailyRenames; i++ {
+		nick := fmt.Sprintf("棋客%d号", i)
+		u, r, uErr := store.UpdateProfile(guest.UID, nick, "")
+		if uErr != nil || u.Nickname != nick || r != MaxDailyRenames-i {
+			t.Fatalf("rename #%d = (%+v, rem=%d, err=%v)", i, u, r, uErr)
+		}
+	}
+	if _, _, err := store.UpdateProfile(guest.UID, "棋客6号", ""); !errors.Is(err, ErrRenameLimitExceeded) {
+		t.Fatalf("6th rename error = %v, want %v", err, ErrRenameLimitExceeded)
+	}
+
+	// 3. 跨天后改名次数自动重置
+	now = now.Add(25 * time.Hour)
+	if rem := store.RemainingRenamesToday(guest.UID); rem != MaxDailyRenames {
+		t.Fatalf("next-day remaining renames = %d, want %d", rem, MaxDailyRenames)
+	}
+	if _, rem, err := store.UpdateProfile(guest.UID, "次日棋客", ""); err != nil || rem != MaxDailyRenames-1 {
+		t.Fatalf("next-day rename = (rem=%d, err=%v), want (%d, nil)", rem, err, MaxDailyRenames-1)
+	}
+
+	// 4. 超过 7 天未活跃：游客被清理，受保护的 dev 账号保留
+	now = now.Add(8 * 24 * time.Hour)
+	removed := store.CleanupInactiveGuests()
+	if removed != 1 {
+		t.Fatalf("CleanupInactiveGuests removed = %d, want 1", removed)
+	}
+	if _, exists := store.GetByUID(guest.UID); exists {
+		t.Fatalf("expired guest UID %d should have been removed", guest.UID)
+	}
+	if _, exists := store.GetByUID(devUser.UID); !exists {
+		t.Fatalf("protected dev UID %d should be preserved", devUser.UID)
+	}
+}
+
+func TestUserStoreCustomAvatarDataURLValidationAndPersistence(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "users.json")
+	store := NewUserStore(WithStateFile(statePath))
+
+	u, err := store.LoginOrRegister("头像测试员")
+	if err != nil {
+		t.Fatalf("LoginOrRegister error = %v", err)
+	}
+
+	// 1. 合法 webp/png/jpeg DataURL（含真实魔数）应保存成功且不消耗改名次数。
+	validWebP := "data:image/webp;base64," + base64.StdEncoding.EncodeToString([]byte{'R', 'I', 'F', 'F', 0x10, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '})
+	updated, rem, err := store.UpdateProfile(u.UID, "", validWebP)
+	if err != nil {
+		t.Fatalf("UpdateProfile(valid webp) error = %v", err)
+	}
+	if updated.AvatarID != validWebP || rem != MaxDailyRenames {
+		t.Fatalf("UpdateProfile(valid webp) = (avatar=%q, rem=%d), want (%q, %d)", updated.AvatarID, rem, validWebP, MaxDailyRenames)
+	}
+
+	validPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00})
+	updated, rem, err = store.UpdateProfile(u.UID, "", validPNG)
+	if err != nil || updated.AvatarID != validPNG || rem != MaxDailyRenames {
+		t.Fatalf("UpdateProfile(valid png) = (avatar=%q, rem=%d, err=%v)", updated.AvatarID, rem, err)
+	}
+
+	validJPEG := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10})
+	updated, rem, err = store.UpdateProfile(u.UID, "", validJPEG)
+	if err != nil || updated.AvatarID != validJPEG || rem != MaxDailyRenames {
+		t.Fatalf("UpdateProfile(valid jpeg) = (avatar=%q, rem=%d, err=%v)", updated.AvatarID, rem, err)
+	}
+
+	// 2. 重启加载后自定义头像持久化保持不变。
+	reloaded := NewUserStore(WithStateFile(statePath))
+	if err := reloaded.LoadErr(); err != nil {
+		t.Fatalf("reloaded LoadErr = %v", err)
+	}
+	got, ok := reloaded.GetByUID(u.UID)
+	if !ok || got.AvatarID != validJPEG {
+		t.Fatalf("reloaded user avatar = %q (ok=%v), want %q", got.AvatarID, ok, validJPEG)
+	}
+
+	// 3. 严格拒绝 SVG / XSS / 伪造魔数 / 非法前缀 / 非法 Base64 / 超长 DataURL。
+	oversizedPayload := base64.StdEncoding.EncodeToString(make([]byte, MaxAvatarDataURLBytes))
+	invalidCases := []struct {
+		name   string
+		avatar string
+	}{
+		{"svg xss", "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte("<svg onload=alert(1)/>"))},
+		{"html data url", "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte("<script>alert(1)</script>"))},
+		{"spoofed png magic", "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("<script>alert(1)</script>"))},
+		{"spoofed jpeg magic", "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})},
+		{"spoofed webp magic", "data:image/webp;base64," + base64.StdEncoding.EncodeToString([]byte("RIFFfakewavdata!"))},
+		{"truncated webp", "data:image/webp;base64," + base64.StdEncoding.EncodeToString([]byte("RIFF1234"))},
+		{"javascript scheme", "javascript:alert(1)"},
+		{"script tag preset", "<script>alert(1)</script>"},
+		{"empty base64 payload", "data:image/png;base64,"},
+		{"invalid base64", "data:image/png;base64,!!!not-base64!!!"},
+		{"oversized data url", "data:image/webp;base64," + oversizedPayload},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := store.UpdateProfile(u.UID, "", tc.avatar); !errors.Is(err, ErrInvalidAvatar) {
+				t.Errorf("UpdateProfile(%s) error = %v, want %v", tc.name, err, ErrInvalidAvatar)
+			}
+		})
+	}
+
+	// 拒绝无效头像后，原头像保持完好且改名次数未被消耗。
+	after, _ := store.GetByUID(u.UID)
+	if after.AvatarID != validJPEG {
+		t.Errorf("avatar after rejected updates = %q, want %q", after.AvatarID, validJPEG)
+	}
+	if gotRem := store.RemainingRenamesToday(u.UID); gotRem != MaxDailyRenames {
+		t.Errorf("remaining renames after avatar updates = %d, want %d", gotRem, MaxDailyRenames)
 	}
 }
