@@ -59,3 +59,21 @@ xiangqi-arena/
 - 6 周分阶段开发与压测路线图：[docs/ROADMAP.md](docs/ROADMAP.md)
 - Google 代码规范落地指南：[docs/STYLE_ADOPTION.md](docs/STYLE_ADOPTION.md)（完整官方规范见 [docs/styleguide/](docs/styleguide/)）
 - 开源项目学习与可复用轮子指南：[docs/OPEN_SOURCE_REFERENCES.md](docs/OPEN_SOURCE_REFERENCES.md)
+
+## 公开资源与致谢 (Open-Source Credits)
+
+本项目在开发与体验打磨过程中使用或参考了以下优秀的开源项目与公开免费素材，特此致谢：
+
+- **揭棋 AI 引擎 — PikaJieQi / Pikafish**
+  - 来源：[Pikafish](https://github.com/official-pikafish/Pikafish) 及其揭棋分支 PikaJieQi（基于 Stockfish / NNUE 架构的中国象棋与揭棋开源引擎，GPL-3.0 许可）。
+  - 用途：作为高强度揭棋对弈与复盘分析的可选后端 AI 引擎（通过 UCI/管道桥接调用，未启用时自动回退至本项目自研 C++20 Alpha-Beta / ISMCTS 引擎）。
+- **棋类实录音效 — Lichess (`lila`)**
+  - 来源：[lichess-org/lila](https://github.com/lichess-org/lila/tree/master/public/sound)（`lisp` 与 `standard` 主题音效包）。
+  - 用途：用于落子、吃子、选中、翻棋、将军提醒及终局胜负的实木质感音效。
+- **高清桌面壁纸（如启用）— Unsplash**
+  - 来源：[Unsplash](https://unsplash.com/)（Unsplash License，免费商用高清摄影作品）。
+  - 用途：对局室可选背景壁纸。
+- **工程规范 — Google Style Guides**
+  - 来源：[google/styleguide](https://github.com/google/styleguide)（CC-BY-3.0），详见 [docs/styleguide/](docs/styleguide/)。
+- **核心开源框架与依赖**
+  - 前端：Vue 3、TypeScript、Vite；后端：Go、gorilla/websocket、go-redis、zap、Prometheus、gRPC / Protobuf。
