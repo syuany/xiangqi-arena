@@ -37,13 +37,44 @@ const (
 	// DefaultPieceSkinID is the default owned and equipped piece theme.
 	DefaultPieceSkinID int64 = 101
 
-	// RewardWinPoints is the match settlement points reward for a win.
+	// RewardWinPoints is the default (Master) match settlement points reward for a win.
 	RewardWinPoints int64 = 100
-	// RewardDrawPoints is the match settlement points reward for a draw.
+	// RewardDrawPoints is the default (Master) match settlement points reward for a draw.
 	RewardDrawPoints int64 = 40
-	// RewardLossPoints is the match settlement points reward for a loss.
+	// RewardLossPoints is the default (Master) match settlement points reward for a loss.
 	RewardLossPoints int64 = 20
+
+	// PvE Easy tier rewards.
+	RewardEasyWinPoints  int64 = 30
+	RewardEasyDrawPoints int64 = 15
+	RewardEasyLossPoints int64 = 10
+
+	// PvE Medium tier rewards.
+	RewardMediumWinPoints  int64 = 60
+	RewardMediumDrawPoints int64 = 25
+	RewardMediumLossPoints int64 = 15
+
+	// PvE Master tier rewards.
+	RewardMasterWinPoints  int64 = 100
+	RewardMasterDrawPoints int64 = 40
+	RewardMasterLossPoints int64 = 20
 )
+
+// MatchRewardRule defines per-match win/draw/loss points rewards.
+type MatchRewardRule struct {
+	WinPoints  int64
+	DrawPoints int64
+	LossPoints int64
+}
+
+// DefaultMatchRewardRule returns the standard Master-tier reward rule.
+func DefaultMatchRewardRule() MatchRewardRule {
+	return MatchRewardRule{
+		WinPoints:  RewardWinPoints,
+		DrawPoints: RewardDrawPoints,
+		LossPoints: RewardLossPoints,
+	}
+}
 
 var (
 	// ErrInvalidParam indicates missing or malformed request fields.
@@ -117,6 +148,7 @@ type Repository interface {
 	GetPoints(ctx context.Context, uid int64) (int64, error)
 	EnsureMinPoints(ctx context.Context, uid, minPoints int64) (int64, error)
 	RewardMatchTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error)
+	RewardMatchWithRuleTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32, rule MatchRewardRule) (MatchReward, error)
 }
 
 type skinCatalogEntry struct {
@@ -132,22 +164,19 @@ type skinCatalogEntry struct {
 func defaultCatalogSkins() []skinCatalogEntry {
 	return []skinCatalogEntry{
 		{SkinID: 1, Name: "经典红木棋盘", Category: CategoryBoard, PricePoints: 0, AssetKey: "board_classic_wood", Active: true},
-		{SkinID: 2, Name: "青花瓷韵棋盘", Category: CategoryBoard, PricePoints: 500, AssetKey: "board_blue_porcelain", Active: true},
-		{SkinID: 3, Name: "墨玉鎏金棋盘", Category: CategoryBoard, PricePoints: 1200, AssetKey: "board_jade_gold", Active: true},
-		{SkinID: 4, Name: "游园惊梦棋盘", Category: CategoryBoard, PricePoints: 800, AssetKey: "board_peony_garden", Active: true},
-		{SkinID: 5, Name: "鎏金岁月棋盘", Category: CategoryBoard, PricePoints: 1200, AssetKey: "board_gilded_years", Active: true},
-		{SkinID: 6, Name: "龙腾天坛棋盘", Category: CategoryBoard, PricePoints: 1500, AssetKey: "board_dragon_tiantan", Active: true},
-		{SkinID: 7, Name: "皮影戏棋盘", Category: CategoryBoard, PricePoints: 1600, AssetKey: "board_shadow_puppet", Active: true},
-		{SkinID: 8, Name: "朱漆雕龙棋盘", Category: CategoryBoard, PricePoints: 1500, AssetKey: "board_cinnabar_dragon", Active: true},
-		{SkinID: 9, Name: "问道武当棋盘", Category: CategoryBoard, PricePoints: 1800, AssetKey: "board_wudang_ink", Active: true},
-		{SkinID: 10, Name: "盘古开天棋盘", Category: CategoryBoard, PricePoints: 1800, AssetKey: "board_pangu_stone", Active: true},
+		{SkinID: 3, Name: "墨玉鎏金棋盘", Category: CategoryBoard, PricePoints: 13500, AssetKey: "board_jade_gold", Active: true},
+		{SkinID: 4, Name: "游园惊梦棋盘", Category: CategoryBoard, PricePoints: 12000, AssetKey: "board_peony_garden", Active: true},
+		{SkinID: 5, Name: "鎏金岁月棋盘", Category: CategoryBoard, PricePoints: 15000, AssetKey: "board_gilded_years", Active: true},
+		{SkinID: 6, Name: "龙腾天坛棋盘", Category: CategoryBoard, PricePoints: 16500, AssetKey: "board_dragon_tiantan", Active: true},
+		{SkinID: 7, Name: "皮影戏棋盘", Category: CategoryBoard, PricePoints: 19500, AssetKey: "board_shadow_puppet", Active: true},
+		{SkinID: 8, Name: "朱漆雕龙棋盘", Category: CategoryBoard, PricePoints: 18000, AssetKey: "board_cinnabar_dragon", Active: true},
+		{SkinID: 9, Name: "问道武当棋盘", Category: CategoryBoard, PricePoints: 20000, AssetKey: "board_wudang_ink", Active: true},
+		{SkinID: 10, Name: "盘古开天棋盘", Category: CategoryBoard, PricePoints: 22000, AssetKey: "board_pangu_stone", Active: true},
 		{SkinID: 101, Name: "传统檀木棋子", Category: CategoryPiece, PricePoints: 0, AssetKey: "piece_classic_wood", Active: true},
-		{SkinID: 102, Name: "翡翠玉石棋子", Category: CategoryPiece, PricePoints: 800, AssetKey: "piece_emerald_jade", Active: true},
-		{SkinID: 103, Name: "玄铁战甲棋子", Category: CategoryPiece, PricePoints: 1500, AssetKey: "piece_obsidian_iron", Active: true},
-		{SkinID: 104, Name: "宋韵通宝棋子", Category: CategoryPiece, PricePoints: 1000, AssetKey: "piece_song_coin", Active: true},
-		{SkinID: 105, Name: "林间石径棋子", Category: CategoryPiece, PricePoints: 800, AssetKey: "piece_forest_stone", Active: true},
-		{SkinID: 106, Name: "烽火棋驹棋子", Category: CategoryPiece, PricePoints: 1400, AssetKey: "piece_beacon_gold", Active: true},
-		{SkinID: 107, Name: "墨染武当棋子", Category: CategoryPiece, PricePoints: 1500, AssetKey: "piece_wudang_ink", Active: true},
+		{SkinID: 104, Name: "宋韵通宝棋子", Category: CategoryPiece, PricePoints: 13500, AssetKey: "piece_song_coin", Active: true},
+		{SkinID: 105, Name: "林间石径棋子", Category: CategoryPiece, PricePoints: 12000, AssetKey: "piece_forest_stone", Active: true},
+		{SkinID: 106, Name: "烽火棋驹棋子", Category: CategoryPiece, PricePoints: 16500, AssetKey: "piece_beacon_gold", Active: true},
+		{SkinID: 107, Name: "墨染武当棋子", Category: CategoryPiece, PricePoints: 20000, AssetKey: "piece_wudang_ink", Active: true},
 	}
 }
 
@@ -170,7 +199,7 @@ type persistedShopState struct {
 }
 
 // MemoryRepository is a zero-dependency thread-safe Repository preloaded with
-// the 6 skins from deploy/sql/001_init.sql and optional atomic JSON file
+// the 14 skins from deploy/sql/001_init.sql and optional atomic JSON file
 // persistence across restarts.
 type MemoryRepository struct {
 	mu             sync.Mutex
@@ -248,7 +277,9 @@ func (r *MemoryRepository) loadFromDisk() error {
 		equipped[CategoryPiece] = DefaultPieceSkinID
 		for cat, sid := range pa.Equipped {
 			if sid > 0 && owned[sid] {
-				equipped[cat] = sid
+				if entry, exists := r.catalog[sid]; exists && entry.Active && entry.Category == cat {
+					equipped[cat] = sid
+				}
 			}
 		}
 		r.accounts[uid] = &memoryUserAccount{
@@ -365,19 +396,31 @@ func (r *MemoryRepository) ensureAccountLocked(uid int64) (*memoryUserAccount, b
 	return acc, false
 }
 
+func (r *MemoryRepository) isValidActiveSkinLocked(skinID int64, cat SkinCategory) bool {
+	if skinID <= 0 {
+		return false
+	}
+	entry, ok := r.catalog[skinID]
+	return ok && entry.Active && entry.Category == cat
+}
+
 func (r *MemoryRepository) loadoutLocked(acc *memoryUserAccount) Loadout {
 	boardID := acc.equipped[CategoryBoard]
-	if boardID == 0 {
+	if !r.isValidActiveSkinLocked(boardID, CategoryBoard) {
 		boardID = DefaultBoardSkinID
 	}
 	pieceID := acc.equipped[CategoryPiece]
-	if pieceID == 0 {
+	if !r.isValidActiveSkinLocked(pieceID, CategoryPiece) {
 		pieceID = DefaultPieceSkinID
+	}
+	avatarFrameID := acc.equipped[CategoryAvatarFrame]
+	if avatarFrameID > 0 && !r.isValidActiveSkinLocked(avatarFrameID, CategoryAvatarFrame) {
+		avatarFrameID = 0
 	}
 	return Loadout{
 		BoardSkinID:   boardID,
 		PieceSkinID:   pieceID,
-		AvatarFrameID: acc.equipped[CategoryAvatarFrame],
+		AvatarFrameID: avatarFrameID,
 	}
 }
 
@@ -395,6 +438,7 @@ func (r *MemoryRepository) ListSkins(_ context.Context, uid int64, category Skin
 			return 0, nil, err
 		}
 	}
+	loadout := r.loadoutLocked(acc)
 	items := make([]SkinItem, 0, len(r.catalogOrder))
 	for _, id := range r.catalogOrder {
 		entry := r.catalog[id]
@@ -404,6 +448,17 @@ func (r *MemoryRepository) ListSkins(_ context.Context, uid int64, category Skin
 		if category != CategoryUnspecified && entry.Category != category {
 			continue
 		}
+		equipped := false
+		switch entry.Category {
+		case CategoryBoard:
+			equipped = loadout.BoardSkinID == entry.SkinID
+		case CategoryPiece:
+			equipped = loadout.PieceSkinID == entry.SkinID
+		case CategoryAvatarFrame:
+			equipped = loadout.AvatarFrameID == entry.SkinID
+		default:
+			equipped = acc.equipped[entry.Category] == entry.SkinID
+		}
 		items = append(items, SkinItem{
 			SkinID:      entry.SkinID,
 			Name:        entry.Name,
@@ -411,7 +466,7 @@ func (r *MemoryRepository) ListSkins(_ context.Context, uid int64, category Skin
 			PricePoints: entry.PricePoints,
 			AssetKey:    entry.AssetKey,
 			Owned:       acc.owned[entry.SkinID],
-			Equipped:    acc.equipped[entry.Category] == entry.SkinID,
+			Equipped:    equipped,
 		})
 	}
 	return acc.points, items, nil
@@ -545,8 +600,13 @@ func (r *MemoryRepository) EnsureMinPoints(_ context.Context, uid, minPoints int
 	return acc.points, nil
 }
 
-// RewardMatchTx idempotently grants post-match points for matchID.
-func (r *MemoryRepository) RewardMatchTx(_ context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {
+// RewardMatchTx idempotently grants default post-match points for matchID.
+func (r *MemoryRepository) RewardMatchTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {
+	return r.RewardMatchWithRuleTx(ctx, matchID, redUID, blackUID, winner, DefaultMatchRewardRule())
+}
+
+// RewardMatchWithRuleTx idempotently grants post-match points for matchID using rule.
+func (r *MemoryRepository) RewardMatchWithRuleTx(_ context.Context, matchID string, redUID, blackUID int64, winner int32, rule MatchRewardRule) (MatchReward, error) {
 	if matchID == "" {
 		return MatchReward{}, ErrInvalidParam
 	}
@@ -558,7 +618,7 @@ func (r *MemoryRepository) RewardMatchTx(_ context.Context, matchID string, redU
 		return prev, nil
 	}
 
-	redDelta, blackDelta := matchPointsDelta(winner)
+	redDelta, blackDelta := matchPointsDeltaWithRule(winner, rule)
 	res := MatchReward{
 		MatchID:  matchID,
 		RedUID:   redUID,
@@ -585,14 +645,14 @@ func (r *MemoryRepository) RewardMatchTx(_ context.Context, matchID string, redU
 	return res, nil
 }
 
-func matchPointsDelta(winner int32) (redDelta, blackDelta int64) {
+func matchPointsDeltaWithRule(winner int32, rule MatchRewardRule) (redDelta, blackDelta int64) {
 	switch winner {
 	case 1:
-		return RewardWinPoints, RewardLossPoints
+		return rule.WinPoints, rule.LossPoints
 	case 2:
-		return RewardLossPoints, RewardWinPoints
+		return rule.LossPoints, rule.WinPoints
 	default:
-		return RewardDrawPoints, RewardDrawPoints
+		return rule.DrawPoints, rule.DrawPoints
 	}
 }
 
@@ -642,11 +702,14 @@ func (r *MySQLRepository) ListSkins(ctx context.Context, uid int64, category Ski
 	if err := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, uid).Scan(&points); err != nil {
 		return 0, nil, err
 	}
+	loadout, err := r.queryLoadoutTx(ctx, tx, uid)
+	if err != nil {
+		return 0, nil, err
+	}
 
 	query := `
 		SELECT s.skin_id, s.name, s.category, s.price_points, s.asset_key,
-		       COALESCE(ui.skin_id IS NOT NULL, 0) AS owned,
-		       COALESCE(ui.equipped, 0) AS equipped
+		       COALESCE(ui.skin_id IS NOT NULL, 0) AS owned
 		FROM skins s
 		LEFT JOIN user_inventory ui ON ui.skin_id = s.skin_id AND ui.uid = ?
 		WHERE s.is_active = 1`
@@ -666,17 +729,23 @@ func (r *MySQLRepository) ListSkins(ctx context.Context, uid int64, category Ski
 	var items []SkinItem
 	for rows.Next() {
 		var (
-			it       SkinItem
-			cat      int32
-			owned    int
-			equipped int
+			it    SkinItem
+			cat   int32
+			owned int
 		)
-		if scanErr := rows.Scan(&it.SkinID, &it.Name, &cat, &it.PricePoints, &it.AssetKey, &owned, &equipped); scanErr != nil {
+		if scanErr := rows.Scan(&it.SkinID, &it.Name, &cat, &it.PricePoints, &it.AssetKey, &owned); scanErr != nil {
 			return 0, nil, scanErr
 		}
 		it.Category = SkinCategory(cat)
 		it.Owned = owned != 0
-		it.Equipped = equipped != 0
+		switch it.Category {
+		case CategoryBoard:
+			it.Equipped = loadout.BoardSkinID == it.SkinID
+		case CategoryPiece:
+			it.Equipped = loadout.PieceSkinID == it.SkinID
+		case CategoryAvatarFrame:
+			it.Equipped = loadout.AvatarFrameID == it.SkinID
+		}
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {
@@ -879,7 +948,7 @@ func (r *MySQLRepository) queryLoadoutTx(ctx context.Context, tx *sql.Tx, uid in
 		SELECT s.category, ui.skin_id
 		FROM user_inventory ui
 		INNER JOIN skins s ON ui.skin_id = s.skin_id
-		WHERE ui.uid = ? AND ui.equipped = 1`, uid)
+		WHERE ui.uid = ? AND ui.equipped = 1 AND s.is_active = 1`, uid)
 	if err != nil {
 		return loadout, err
 	}
@@ -957,9 +1026,14 @@ func (r *MySQLRepository) EnsureMinPoints(ctx context.Context, uid, minPoints in
 	return points, nil
 }
 
-// RewardMatchTx idempotently settles match points using a unique sentinel order
-// row keyed by matchID inside a single MySQL transaction.
+// RewardMatchTx idempotently settles default match points for matchID.
 func (r *MySQLRepository) RewardMatchTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {
+	return r.RewardMatchWithRuleTx(ctx, matchID, redUID, blackUID, winner, DefaultMatchRewardRule())
+}
+
+// RewardMatchWithRuleTx idempotently settles match points using a unique sentinel order
+// row keyed by matchID inside a single MySQL transaction.
+func (r *MySQLRepository) RewardMatchWithRuleTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32, rule MatchRewardRule) (MatchReward, error) {
 	if r.db == nil || matchID == "" {
 		return MatchReward{}, ErrInvalidParam
 	}
@@ -990,7 +1064,7 @@ func (r *MySQLRepository) RewardMatchTx(ctx context.Context, matchID string, red
 		}, nil
 	}
 
-	redDelta, blackDelta := matchPointsDelta(winner)
+	redDelta, blackDelta := matchPointsDeltaWithRule(winner, rule)
 	out := MatchReward{
 		MatchID:  matchID,
 		RedUID:   redUID,

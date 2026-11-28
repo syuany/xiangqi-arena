@@ -172,9 +172,15 @@ func (s *Service) EnsureMinPoints(ctx context.Context, uid, minPoints int64) (in
 	return s.repo.EnsureMinPoints(ctx, uid, minPoints)
 }
 
-// RewardMatch idempotently distributes post-match points (+100 win / +40 draw /
-// +20 loss) keyed by matchID.
+// RewardMatch idempotently distributes default post-match points (+100 win /
+// +40 draw / +20 loss) keyed by matchID.
 func (s *Service) RewardMatch(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {
+	return s.RewardMatchWithRule(ctx, matchID, redUID, blackUID, winner, DefaultMatchRewardRule())
+}
+
+// RewardMatchWithRule idempotently distributes post-match points keyed by
+// matchID using the specified win/draw/loss reward rule.
+func (s *Service) RewardMatchWithRule(ctx context.Context, matchID string, redUID, blackUID int64, winner int32, rule MatchRewardRule) (MatchReward, error) {
 	matchID = strings.TrimSpace(matchID)
 	if matchID == "" {
 		return MatchReward{}, ErrInvalidParam
@@ -186,7 +192,7 @@ func (s *Service) RewardMatch(ctx context.Context, matchID string, redUID, black
 	}
 	defer unlock()
 
-	return s.repo.RewardMatchTx(ctx, matchID, redUID, blackUID, winner)
+	return s.repo.RewardMatchWithRuleTx(ctx, matchID, redUID, blackUID, winner, rule)
 }
 
 func (s *Service) readLoadoutCache(ctx context.Context, uid int64) (Loadout, bool) {

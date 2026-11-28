@@ -87,22 +87,19 @@ CREATE TABLE IF NOT EXISTS matches (
   KEY idx_black_uid (black_uid, finished_at)
 ) ENGINE=InnoDB;
 
--- 初始商城皮肤数据（3 套经典 + 7 套天天象棋参考棋盘 + 4 套天天象棋参考棋子）
+-- 初始商城皮肤数据（9 套棋盘 + 5 套棋子，按人机月均积分重定价）
 INSERT IGNORE INTO skins (skin_id, name, category, price_points, asset_key) VALUES
   (1, '经典红木棋盘', 1, 0, 'board_classic_wood'),
-  (2, '青花瓷韵棋盘', 1, 500, 'board_blue_porcelain'),
-  (3, '墨玉鎏金棋盘', 1, 1200, 'board_jade_gold'),
-  (4, '游园惊梦棋盘', 1, 800, 'board_peony_garden'),
-  (5, '鎏金岁月棋盘', 1, 1200, 'board_gilded_years'),
-  (6, '龙腾天坛棋盘', 1, 1500, 'board_dragon_tiantan'),
-  (7, '皮影戏棋盘', 1, 1600, 'board_shadow_puppet'),
-  (8, '朱漆雕龙棋盘', 1, 1500, 'board_cinnabar_dragon'),
-  (9, '问道武当棋盘', 1, 1800, 'board_wudang_ink'),
-  (10, '盘古开天棋盘', 1, 1800, 'board_pangu_stone'),
+  (3, '墨玉鎏金棋盘', 1, 13500, 'board_jade_gold'),
+  (4, '游园惊梦棋盘', 1, 12000, 'board_peony_garden'),
+  (5, '鎏金岁月棋盘', 1, 15000, 'board_gilded_years'),
+  (6, '龙腾天坛棋盘', 1, 16500, 'board_dragon_tiantan'),
+  (7, '皮影戏棋盘', 1, 19500, 'board_shadow_puppet'),
+  (8, '朱漆雕龙棋盘', 1, 18000, 'board_cinnabar_dragon'),
+  (9, '问道武当棋盘', 1, 20000, 'board_wudang_ink'),
+  (10, '盘古开天棋盘', 1, 22000, 'board_pangu_stone'),
   (101, '传统檀木棋子', 2, 0, 'piece_classic_wood'),
-  (102, '翡翠玉石棋子', 2, 800, 'piece_emerald_jade'),
-  (103, '玄铁战甲棋子', 2, 1500, 'piece_obsidian_iron'),
-  (104, '宋韵通宝棋子', 2, 1000, 'piece_song_coin'),
-  (105, '林间石径棋子', 2, 800, 'piece_forest_stone'),
-  (106, '烽火棋驹棋子', 2, 1400, 'piece_beacon_gold'),
-  (107, '墨染武当棋子', 2, 1500, 'piece_wudang_ink');
+  (104, '宋韵通宝棋子', 2, 13500, 'piece_song_coin'),
+  (105, '林间石径棋子', 2, 12000, 'piece_forest_stone'),
+  (106, '烽火棋驹棋子', 2, 16500, 'piece_beacon_gold'),
+  (107, '墨染武当棋子', 2, 20000, 'piece_wudang_ink');
