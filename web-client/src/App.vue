@@ -14,6 +14,7 @@ import {
   getPieceAssetUrl,
   getSkinPreviewImageUrl,
 } from './game/boardRenderer';
+import { getIdenticonDataUrl } from './game/identicon';
 import {
   type ReplayFrame,
   type SavedReplay,
@@ -36,6 +37,7 @@ import {
   DEFAULT_BOARD_SKIN_ID,
   DEFAULT_INITIAL_POINTS,
   DEFAULT_PIECE_SKIN_ID,
+  type DifficultyRecord,
   type DrawOfferResp,
   ErrorCode,
   GameMode,
@@ -76,7 +78,7 @@ import { type ConnectionStatus, WsClient } from './net/wsClient';
 
 type ThemeMode = 'dark' | 'light';
 type DrawerTab = 'create' | 'join' | 'rank' | 'chat' | 'shop' | 'replay';
-type AccountSubPanel = null | 'rename' | 'switch';
+type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename' | 'switch';
 type NavModeKey = 'xiangqi' | 'jieqi' | 'banqi';
 type AppView = 'home' | 'game';
 
@@ -201,9 +203,9 @@ const AVATAR_CROP_SIZE = 200;
 const myCustomAvatarUrl = computed<string | null>(() =>
   getCustomAvatarUrl(myAvatarId.value),
 );
-const myAvatarInitial = computed<string>(() => {
-  const nick = myNickname.value.trim();
-  return nick ? nick.slice(0, 1) : '棋';
+const myAvatarSrc = computed<string>(() => {
+  if (myCustomAvatarUrl.value) return myCustomAvatarUrl.value;
+  return getIdenticonDataUrl(myUid.value || myNickname.value || 'guest');
 });
 
 function clearAccountHoverTimer(): void {
@@ -279,11 +281,31 @@ function toggleAccountSubPanel(panel: Exclude<AccountSubPanel, null>): void {
 }
 const myToken = ref<string>('');
 const myElo = ref<number>(DEFAULT_ELO);
-const myRankTitle = ref<string>('业余 3-3');
 const myWins = ref<number>(0);
 const myLosses = ref<number>(0);
 const myDraws = ref<number>(0);
 const myPvEStats = ref<PvEStats>(emptyPvEStats());
+const myPvPStats = ref<DifficultyRecord>({ wins: 0, losses: 0, draws: 0 });
+const aiTotalStats = computed<DifficultyRecord>(() => ({
+  wins:
+    myPvEStats.value.easy.wins +
+    myPvEStats.value.medium.wins +
+    myPvEStats.value.master.wins,
+  losses:
+    myPvEStats.value.easy.losses +
+    myPvEStats.value.medium.losses +
+    myPvEStats.value.master.losses,
+  draws:
+    myPvEStats.value.easy.draws +
+    myPvEStats.value.medium.draws +
+    myPvEStats.value.master.draws,
+}));
+const pvpWinRate = computed<string>(() => {
+  const total =
+    myPvPStats.value.wins + myPvPStats.value.losses + myPvPStats.value.draws;
+  if (total <= 0) return '--';
+  return `${Math.round((myPvPStats.value.wins / total) * 100)}%`;
+});
 const myPoints = ref<number>(DEFAULT_INITIAL_POINTS);
 const mySkins = ref<SkinLoadout>({
   board_skin_id: DEFAULT_BOARD_SKIN_ID,
@@ -581,7 +603,7 @@ interface SeatBarData {
   sideLabel: string;
   nickname: string;
   isBot: boolean;
-  customAvatarUrl: string | null;
+  avatarUrl: string | null;
   avatarFallback: string;
   online: boolean;
   seated: boolean;
@@ -602,10 +624,11 @@ function buildSeatBar(side: SideValue): SeatBarData {
     const nickname = isMe
       ? myNickname.value.trim() || '我'
       : replay.opponentName.trim() || (isBot ? '揭棋 AI' : '对手');
-    const customAvatarUrl = isMe ? myCustomAvatarUrl.value : null;
-    const avatarFallback = isMe
-      ? myAvatarInitial.value
-      : nickname.slice(0, 1) || '棋';
+    const avatarUrl = isBot
+      ? AI_AVATAR_URL
+      : isMe
+        ? myAvatarSrc.value
+        : getIdenticonDataUrl(replay.opponentName || nickname);
     const capturedSide: SideValue = isRed ? Side.BLACK : Side.RED;
     const capturedSkinId =
       capturedSide === Side.RED ? redPieceSkinId.value : blackPieceSkinId.value;
@@ -614,8 +637,8 @@ function buildSeatBar(side: SideValue): SeatBarData {
       sideLabel: isRed ? '红' : '黑',
       nickname,
       isBot,
-      customAvatarUrl,
-      avatarFallback,
+      avatarUrl,
+      avatarFallback: nickname.slice(0, 1) || '棋',
       online: true,
       seated: true,
       isTurn: replay.frames[replayStepIndex.value]?.turn === side,
@@ -639,17 +662,19 @@ function buildSeatBar(side: SideValue): SeatBarData {
     (seated && player?.uid === myUid.value) ||
       (!seated && side === bottomSide.value && loggedIn.value),
   );
-  const customAvatarUrl = !isBot && isMe ? myCustomAvatarUrl.value : null;
   const nickname = seated
     ? player?.nickname || (isRed ? '红方' : '黑方')
     : side === bottomSide.value && loggedIn.value
       ? myNickname.value
       : '等待入座';
-  const avatarFallback = isMe
-    ? myAvatarInitial.value
-    : seated
-      ? (player?.nickname || '').trim().slice(0, 1) || '棋'
-      : '待';
+  const avatarUrl = isBot
+    ? AI_AVATAR_URL
+    : isMe
+      ? myAvatarSrc.value
+      : seated
+        ? getIdenticonDataUrl(player?.uid || player?.nickname || nickname)
+        : null;
+  const avatarFallback = seated ? nickname.slice(0, 1) || '棋' : '待';
   const rawCaptured = snap
     ? isRed
       ? snap.red_captured || []
@@ -673,7 +698,7 @@ function buildSeatBar(side: SideValue): SeatBarData {
     sideLabel: isRed ? '红' : '黑',
     nickname,
     isBot,
-    customAvatarUrl,
+    avatarUrl,
     avatarFallback,
     online: seated ? Boolean(player?.online) : false,
     seated,
@@ -746,10 +771,27 @@ const effectiveAiPieceSkinId = computed<number>(() => {
   return mySkins.value.piece_skin_id || DEFAULT_PIECE_SKIN_ID;
 });
 
+function aiPieceSkinStorageKey(uid: number): string {
+  return uid > 0 ? `${STORAGE_AI_PIECE_SKIN_KEY}_${uid}` : STORAGE_AI_PIECE_SKIN_KEY;
+}
+
+function loadAiPieceSkinForUid(uid: number): void {
+  aiPieceSkinId.value = 0;
+  if (uid <= 0) return;
+  try {
+    const saved = Number(localStorage.getItem(aiPieceSkinStorageKey(uid)));
+    if (Number.isInteger(saved) && saved > 0) {
+      aiPieceSkinId.value = saved;
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
 function selectAiPieceSkin(skinId: number, skinName: string): void {
   aiPieceSkinId.value = skinId;
   try {
-    localStorage.setItem(STORAGE_AI_PIECE_SKIN_KEY, String(skinId));
+    localStorage.setItem(aiPieceSkinStorageKey(myUid.value), String(skinId));
   } catch {
     // Ignore storage quota errors.
   }
@@ -1011,10 +1053,13 @@ function handleSaveReplay(): void {
 
 function handleEnvelope(env: WsEnvelope): void {
   if (env.code !== ErrorCode.OK && env.cmd !== CmdId.KICK_OUT_NOTIFY) {
-    if (env.cmd === CmdId.LOGIN_RESP && env.code === ErrorCode.UNAUTHORIZED) {
-      myToken.value = '';
-      sessionStorage.removeItem(STORAGE_JWT_KEY);
-      loggedIn.value = false;
+    if (env.cmd === CmdId.LOGIN_RESP) {
+      if (env.code === ErrorCode.UNAUTHORIZED) {
+        myToken.value = '';
+        sessionStorage.removeItem(STORAGE_JWT_KEY);
+        loggedIn.value = false;
+      }
+      settlePendingAuthLogin(false);
     }
     if (env.cmd === CmdId.MATCH_START_RESP) {
       isMatching.value = false;
@@ -1073,6 +1118,14 @@ function handleEnvelope(env: WsEnvelope): void {
   switch (env.cmd) {
     case CmdId.LOGIN_RESP: {
       const data = env.payload as LoginResp;
+      const prevUid = myUid.value;
+      const uidChanged = prevUid !== 0 && prevUid !== data.uid;
+      if (uidChanged) {
+        shopItems.value = [];
+        if (!data.room_id) {
+          resetBoardAndMatchState();
+        }
+      }
       myUid.value = data.uid;
       myNickname.value = data.nickname;
       myAvatarId.value = data.avatar_id || '';
@@ -1081,7 +1134,6 @@ function handleEnvelope(env: WsEnvelope): void {
       savedReplays.value = loadUserReplays(data.uid);
       myToken.value = data.token;
       myElo.value = data.elo;
-      myRankTitle.value = data.rank_title;
       myWins.value = data.wins;
       myLosses.value = data.losses;
       myDraws.value = data.draws ?? 0;
@@ -1092,12 +1144,20 @@ function handleEnvelope(env: WsEnvelope): void {
             master: { ...data.pve_stats.master },
           }
         : emptyPvEStats();
+      myPvPStats.value = data.pvp_stats
+        ? { ...data.pvp_stats }
+        : { wins: 0, losses: 0, draws: 0 };
       myPoints.value = data.points ?? DEFAULT_INITIAL_POINTS;
-      if (data.skins) {
-        mySkins.value = { ...data.skins };
-      }
+      mySkins.value = data.skins
+        ? { ...data.skins }
+        : {
+            board_skin_id: DEFAULT_BOARD_SKIN_ID,
+            piece_skin_id: DEFAULT_PIECE_SKIN_ID,
+          };
+      loadAiPieceSkinForUid(data.uid);
       nicknameInput.value = data.nickname;
       loggedIn.value = true;
+      settlePendingAuthLogin(true);
       sessionStorage.setItem(STORAGE_JWT_KEY, data.token);
       sessionStorage.setItem(STORAGE_NICKNAME_KEY, data.nickname);
       requestLeaderboard();
@@ -1189,7 +1249,6 @@ function handleEnvelope(env: WsEnvelope): void {
       );
       if (selfEntry) {
         myElo.value = selfEntry.elo;
-        myRankTitle.value = selfEntry.rank_title;
         myWins.value = selfEntry.wins;
         myLosses.value = selfEntry.losses;
       }
@@ -1492,6 +1551,9 @@ function handleEnvelope(env: WsEnvelope): void {
             master: { ...over.red_pve_stats.master },
           };
         }
+        if (over.red_pvp_stats) {
+          myPvPStats.value = { ...over.red_pvp_stats };
+        }
         if (over.winner === Side.RED) myWins.value += 1;
         else if (over.winner === Side.BLACK) myLosses.value += 1;
         else myDraws.value += 1;
@@ -1508,6 +1570,9 @@ function handleEnvelope(env: WsEnvelope): void {
             medium: { ...over.black_pve_stats.medium },
             master: { ...over.black_pve_stats.master },
           };
+        }
+        if (over.black_pvp_stats) {
+          myPvPStats.value = { ...over.black_pvp_stats };
         }
         if (over.winner === Side.BLACK) myWins.value += 1;
         else if (over.winner === Side.RED) myLosses.value += 1;
@@ -1577,9 +1642,20 @@ function handleEnvelope(env: WsEnvelope): void {
         (i) => i.category === SkinCategory.PIECE && i.equipped,
       );
       mySkins.value = {
-        board_skin_id: equippedBoard?.skin_id ?? mySkins.value.board_skin_id,
-        piece_skin_id: equippedPiece?.skin_id ?? mySkins.value.piece_skin_id,
+        board_skin_id: equippedBoard?.skin_id ?? DEFAULT_BOARD_SKIN_ID,
+        piece_skin_id: equippedPiece?.skin_id ?? DEFAULT_PIECE_SKIN_ID,
       };
+      if (
+        aiPieceSkinId.value > 0 &&
+        !shopItems.value.some(
+          (i) =>
+            i.category === SkinCategory.PIECE &&
+            i.owned &&
+            i.skin_id === aiPieceSkinId.value,
+        )
+      ) {
+        aiPieceSkinId.value = 0;
+      }
       redrawBoard();
       break;
     }
@@ -1644,10 +1720,62 @@ const wsClient = new WsClient({
   onEnvelope: handleEnvelope,
 });
 
+let pendingAuthResolvers: Array<(ok: boolean) => void> = [];
+let pendingAuthTimer: number | null = null;
+const GUEST_AUTH_TIMEOUT_MS = 6_000;
+
+function settlePendingAuthLogin(ok: boolean): void {
+  if (pendingAuthTimer !== null) {
+    window.clearTimeout(pendingAuthTimer);
+    pendingAuthTimer = null;
+  }
+  const resolvers = pendingAuthResolvers;
+  pendingAuthResolvers = [];
+  for (const resolve of resolvers) {
+    resolve(ok);
+  }
+}
+
+function resetBoardAndMatchState(): void {
+  settlePendingRoomRestore();
+  stopMatchTimer();
+  stopBatchAnalysis();
+  isMatching.value = false;
+  snapshot.value = null;
+  lastMove.value = null;
+  selectedPos.value = null;
+  pendingOptimisticMove.value = null;
+  hintMove.value = null;
+  isRequestingHint.value = false;
+  pendingHintContext.value = null;
+  pendingUndoRequest.value = false;
+  isOfferingDraw.value = false;
+  isCheck.value = false;
+  lastSettlement.value = null;
+  lastMatchId.value = '';
+  roomMessages.value = [];
+  activeGameFrames.value = [];
+  activeReplay.value = null;
+  replayStepIndex.value = 0;
+  manualFlip.value = false;
+  renderer?.cancelAnimations();
+}
+
 function handleLogin(): void {
   const nick =
     nicknameInput.value.trim() ||
-    `棋友${Math.floor(RANDOM_NICK_MIN + Math.random() * RANDOM_NICK_SPAN)}`;
+    `游客_${Math.floor(1000 + Math.random() * 9000)}`;
+  const switchingAccount = loggedIn.value && nick !== myNickname.value;
+  if (switchingAccount) {
+    resetBoardAndMatchState();
+    shopItems.value = [];
+    aiPieceSkinId.value = 0;
+    mySkins.value = {
+      board_skin_id: DEFAULT_BOARD_SKIN_ID,
+      piece_skin_id: DEFAULT_PIECE_SKIN_ID,
+    };
+    redrawBoard();
+  }
   myNickname.value = nick;
   myToken.value = '';
   sessionStorage.removeItem(STORAGE_JWT_KEY);
@@ -1660,24 +1788,63 @@ function handleLogin(): void {
 }
 
 function handleLogout(): void {
+  settlePendingAuthLogin(false);
   loggedIn.value = false;
   myUid.value = 0;
+  myNickname.value = '';
+  nicknameInput.value = '';
+  renameInput.value = '';
   myToken.value = '';
   myAvatarId.value = '';
+  myElo.value = DEFAULT_ELO;
   myWins.value = 0;
   myLosses.value = 0;
   myDraws.value = 0;
+  myPoints.value = DEFAULT_INITIAL_POINTS;
   myPvEStats.value = emptyPvEStats();
-  isMatching.value = false;
-  stopMatchTimer();
-  snapshot.value = null;
-  lastSettlement.value = null;
-  roomMessages.value = [];
+  myPvPStats.value = { wins: 0, losses: 0, draws: 0 };
+  savedReplays.value = [];
+  shopItems.value = [];
+  aiPieceSkinId.value = 0;
+  mySkins.value = {
+    board_skin_id: DEFAULT_BOARD_SKIN_ID,
+    piece_skin_id: DEFAULT_PIECE_SKIN_ID,
+  };
+  resetBoardAndMatchState();
   accountSubPanel.value = null;
   sessionStorage.removeItem(STORAGE_JWT_KEY);
   sessionStorage.removeItem(STORAGE_NICKNAME_KEY);
   wsClient.disconnect();
+  redrawBoard();
   showToast('已退出登录');
+}
+
+function ensureAuthenticatedSession(): Promise<boolean> {
+  if (loggedIn.value) {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    const firstWaiter = pendingAuthResolvers.length === 0;
+    pendingAuthResolvers.push(resolve);
+    if (!firstWaiter) {
+      return;
+    }
+    pendingAuthTimer = window.setTimeout(() => {
+      settlePendingAuthLogin(false);
+      showToast('连接超时，请稍后重试');
+    }, GUEST_AUTH_TIMEOUT_MS);
+
+    const guestNick = `游客_${Math.floor(1000 + Math.random() * 9000)}`;
+    myNickname.value = guestNick;
+    nicknameInput.value = guestNick;
+    myToken.value = '';
+    sessionStorage.removeItem(STORAGE_JWT_KEY);
+    if (!wsClient.isOpen()) {
+      wsClient.connect(defaultWsUrl);
+    } else {
+      wsClient.send(CmdId.LOGIN_REQ, { nickname: guestNick });
+    }
+  });
 }
 
 function ensureLoggedIn(): boolean {
@@ -1786,10 +1953,12 @@ async function handlePvEEntryWithPreload(): Promise<void> {
     showToast('排位对局进行中，请先结束当前对局');
     return;
   }
-  await ensureAssetsPreloaded();
-  if (unmounted) return;
+  const [authed] = await Promise.all([
+    ensureAuthenticatedSession(),
+    ensureAssetsPreloaded(),
+  ]);
+  if (unmounted || !authed) return;
   enterGameLobby();
-  if (!ensureLoggedIn()) return;
   handleStartPvE();
 }
 
@@ -1804,10 +1973,12 @@ function handleComingSoon(modeLabel: string, subLabel: string): void {
 
 async function handleStartMatch(): Promise<void> {
   openNavMode.value = null;
-  if (!ensureLoggedIn()) return;
   if (isMatching.value || hasActiveRoom.value) return;
-  await ensureAssetsPreloaded();
-  if (unmounted) return;
+  const [authed] = await Promise.all([
+    ensureAuthenticatedSession(),
+    ensureAssetsPreloaded(),
+  ]);
+  if (unmounted || !authed) return;
   enterGameLobby();
   if (isMatching.value || hasActiveRoom.value) return;
   wsClient.send(CmdId.MATCH_START_REQ, {
@@ -1909,9 +2080,11 @@ function handleCancelMatch(): void {
 }
 
 async function handleCreateRoom(): Promise<void> {
-  if (!ensureLoggedIn()) return;
-  await ensureAssetsPreloaded();
-  if (unmounted) return;
+  const [authed] = await Promise.all([
+    ensureAuthenticatedSession(),
+    ensureAssetsPreloaded(),
+  ]);
+  if (unmounted || !authed) return;
   enterGameLobby();
   lastMove.value = null;
   hintMove.value = null;
@@ -1926,14 +2099,16 @@ async function handleCreateRoom(): Promise<void> {
 }
 
 async function handleJoinRoom(): Promise<void> {
-  if (!ensureLoggedIn()) return;
   const rid = joinRoomIdInput.value.trim();
   if (!rid) {
     showToast('请输入房间号');
     return;
   }
-  await ensureAssetsPreloaded();
-  if (unmounted) return;
+  const [authed] = await Promise.all([
+    ensureAuthenticatedSession(),
+    ensureAssetsPreloaded(),
+  ]);
+  if (unmounted || !authed) return;
   enterGameLobby();
   lastMove.value = null;
   hintMove.value = null;
@@ -1969,11 +2144,6 @@ function isBotChatSender(msg: ChatBroadcast): boolean {
   return (
     msg.sender_uid < 0 || (isPvERoom.value && msg.sender_uid !== myUid.value)
   );
-}
-
-function chatAvatarInitial(msg: ChatBroadcast): string {
-  const nick = (msg.sender_nickname || '').trim();
-  return nick ? nick.slice(0, 1) : '棋';
 }
 
 function triggerAvatarUpload(): void {
@@ -2081,6 +2251,10 @@ function handleAvatarFileChange(ev: Event): void {
 
 function handleRename(): void {
   if (!loggedIn.value || isUpdatingProfile.value) return;
+  if (isInPlayingMatch.value) {
+    showToast('对局进行中暂不支持修改昵称');
+    return;
+  }
   const nextNick = renameInput.value.trim();
   if (nextNick.length < 2 || nextNick.length > 16) {
     showToast('昵称长度需在 2~16 个字符之间');
@@ -2422,10 +2596,6 @@ onMounted(() => {
     if (saved === 'light' || saved === 'dark') {
       initialTheme = saved;
     }
-    const savedAiSkin = Number(localStorage.getItem(STORAGE_AI_PIECE_SKIN_KEY));
-    if (Number.isInteger(savedAiSkin) && savedAiSkin > 0) {
-      aiPieceSkinId.value = savedAiSkin;
-    }
     const savedSide = Number(localStorage.getItem(STORAGE_PVE_SIDE_KEY));
     if (savedSide === Side.RED || savedSide === Side.BLACK) {
       preferredPvESide.value = savedSide;
@@ -2494,6 +2664,7 @@ onBeforeUnmount(() => {
   clearAccountHoverTimer();
   clearPreloadOverlayTimer();
   settlePendingRoomRestore();
+  settlePendingAuthLogin(false);
   stopBatchAnalysis();
   if (clockTimer !== null) {
     window.clearInterval(clockTimer);
@@ -2733,7 +2904,7 @@ onBeforeUnmount(() => {
             :class="{
               open: accountPopoverOpen,
               'is-guest': !loggedIn,
-              'has-img': Boolean(loggedIn && myCustomAvatarUrl),
+              'has-img': loggedIn,
             }"
             :title="loggedIn ? myNickname : '登录账号'"
             :aria-label="loggedIn ? `个人账号：${myNickname}` : '登录账号'"
@@ -2741,14 +2912,11 @@ onBeforeUnmount(() => {
             @click="handleAccountAvatarClick"
           >
             <img
-              v-if="loggedIn && myCustomAvatarUrl"
-              :src="myCustomAvatarUrl"
+              v-if="loggedIn"
+              :src="myAvatarSrc"
               :alt="myNickname"
               class="nav-avatar-img"
             />
-            <span v-else-if="loggedIn" class="nav-avatar-glyph">
-              {{ myAvatarInitial }}
-            </span>
             <span v-else class="nav-avatar-guest">登录</span>
           </button>
 
@@ -2770,7 +2938,6 @@ onBeforeUnmount(() => {
               <template v-if="loggedIn">
                 <div class="account-header">
                   <div class="account-nickname">{{ myNickname }}</div>
-                  <div class="account-rank-badge">{{ myRankTitle }}</div>
                   <div class="account-meta-line">
                     <span>棋力：<strong>{{ myElo }}</strong></span>
                     <span class="meta-sep">·</span>
@@ -2778,43 +2945,121 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <div class="account-stat-row">
-                  <div class="account-stat-col">
-                    <div class="account-stat-num">{{ myWins }}</div>
-                    <div class="account-stat-label">胜</div>
-                  </div>
-                  <div class="account-stat-col">
-                    <div class="account-stat-num">{{ myLosses }}</div>
-                    <div class="account-stat-label">负</div>
-                  </div>
-                  <div class="account-stat-col">
-                    <div class="account-stat-num">{{ myDraws }}</div>
-                    <div class="account-stat-label">和</div>
-                  </div>
-                </div>
-
-                <div class="account-pve-banner">
-                  <div class="account-pve-col">
-                    <span class="account-pve-tier">入门</span>
-                    <span class="account-pve-nums">
-                      {{ myPvEStats.easy.wins }}胜 {{ myPvEStats.easy.losses }}负 {{ myPvEStats.easy.draws }}和
-                    </span>
-                  </div>
-                  <div class="account-pve-col">
-                    <span class="account-pve-tier">进阶</span>
-                    <span class="account-pve-nums">
-                      {{ myPvEStats.medium.wins }}胜 {{ myPvEStats.medium.losses }}负 {{ myPvEStats.medium.draws }}和
-                    </span>
-                  </div>
-                  <div class="account-pve-col">
-                    <span class="account-pve-tier">大师</span>
-                    <span class="account-pve-nums">
-                      {{ myPvEStats.master.wins }}胜 {{ myPvEStats.master.losses }}负 {{ myPvEStats.master.draws }}和
-                    </span>
-                  </div>
-                </div>
-
                 <div class="account-menu">
+                  <button
+                    class="account-menu-row"
+                    type="button"
+                    :class="{ expanded: accountSubPanel === 'ai-stats' }"
+                    @click="toggleAccountSubPanel('ai-stats')"
+                  >
+                    <span class="account-menu-left">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <rect x="4" y="6" width="16" height="12" rx="3" />
+                        <line x1="12" y1="2" x2="12" y2="6" />
+                        <circle cx="9.5" cy="12" r="1.2" />
+                        <circle cx="14.5" cy="12" r="1.2" />
+                      </svg>
+                      <span>AI 战绩</span>
+                    </span>
+                    <span class="account-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+
+                  <div
+                    v-if="accountSubPanel === 'ai-stats'"
+                    class="account-sub-panel"
+                  >
+                    <div class="account-stats-grid">
+                      <div class="account-stats-cell">
+                        <strong>{{ aiTotalStats.wins }}</strong>
+                        <span>总胜</span>
+                      </div>
+                      <div class="account-stats-cell">
+                        <strong>{{ aiTotalStats.losses }}</strong>
+                        <span>总负</span>
+                      </div>
+                      <div class="account-stats-cell">
+                        <strong>{{ aiTotalStats.draws }}</strong>
+                        <span>总和</span>
+                      </div>
+                    </div>
+                    <div class="account-stats-tiers">
+                      <div class="account-tier-row">
+                        <span class="account-tier-name">入门</span>
+                        <span class="account-tier-val">
+                          {{ myPvEStats.easy.wins }} 胜 · {{ myPvEStats.easy.losses }} 负 · {{ myPvEStats.easy.draws }} 和
+                        </span>
+                      </div>
+                      <div class="account-tier-row">
+                        <span class="account-tier-name">进阶</span>
+                        <span class="account-tier-val">
+                          {{ myPvEStats.medium.wins }} 胜 · {{ myPvEStats.medium.losses }} 负 · {{ myPvEStats.medium.draws }} 和
+                        </span>
+                      </div>
+                      <div class="account-tier-row">
+                        <span class="account-tier-name">大师</span>
+                        <span class="account-tier-val">
+                          {{ myPvEStats.master.wins }} 胜 · {{ myPvEStats.master.losses }} 负 · {{ myPvEStats.master.draws }} 和
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    class="account-menu-row"
+                    type="button"
+                    :class="{ expanded: accountSubPanel === 'pvp-stats' }"
+                    @click="toggleAccountSubPanel('pvp-stats')"
+                  >
+                    <span class="account-menu-left">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                        <circle cx="9" cy="7" r="4" />
+                        <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                        <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                      </svg>
+                      <span>对战战绩</span>
+                    </span>
+                    <span class="account-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+
+                  <div
+                    v-if="accountSubPanel === 'pvp-stats'"
+                    class="account-sub-panel"
+                  >
+                    <div class="account-stats-grid four-col">
+                      <div class="account-stats-cell">
+                        <strong>{{ myPvPStats.wins }}</strong>
+                        <span>胜</span>
+                      </div>
+                      <div class="account-stats-cell">
+                        <strong>{{ myPvPStats.losses }}</strong>
+                        <span>负</span>
+                      </div>
+                      <div class="account-stats-cell">
+                        <strong>{{ myPvPStats.draws }}</strong>
+                        <span>和</span>
+                      </div>
+                      <div class="account-stats-cell">
+                        <strong>{{ pvpWinRate }}</strong>
+                        <span>胜率</span>
+                      </div>
+                    </div>
+                  </div>
+
                   <button
                     class="account-menu-row"
                     type="button"
@@ -2860,7 +3105,13 @@ onBeforeUnmount(() => {
                       <span>修改昵称</span>
                     </span>
                     <span class="account-menu-right">
-                      <span class="account-menu-hint">剩余 {{ remainingRenames }}/5</span>
+                      <span class="account-menu-hint">
+                        {{
+                          isInPlayingMatch
+                            ? '对局中不可改'
+                            : `剩余 ${remainingRenames}/5`
+                        }}
+                      </span>
                       <span class="account-menu-chevron" aria-hidden="true">›</span>
                     </span>
                   </button>
@@ -2875,18 +3126,29 @@ onBeforeUnmount(() => {
                         class="field-input"
                         maxlength="16"
                         placeholder="2~16 个字符"
-                        :disabled="isUpdatingProfile || remainingRenames <= 0"
+                        :disabled="
+                          isInPlayingMatch ||
+                          isUpdatingProfile ||
+                          remainingRenames <= 0
+                        "
                         @keyup.enter="handleRename"
                       />
                       <button
                         class="ghost-btn"
                         type="button"
-                        :disabled="isUpdatingProfile || remainingRenames <= 0"
+                        :disabled="
+                          isInPlayingMatch ||
+                          isUpdatingProfile ||
+                          remainingRenames <= 0
+                        "
                         @click="handleRename"
                       >
                         保存
                       </button>
                     </div>
+                    <p v-if="isInPlayingMatch" class="account-rename-lock">
+                      对局进行中暂不可改名
+                    </p>
                   </div>
 
                   <button
@@ -2987,7 +3249,7 @@ onBeforeUnmount(() => {
               <template v-else>
                 <div class="account-header">
                   <div class="account-nickname">游客棋友</div>
-                  <div class="account-guest-sub">登录后同步段位、战绩与自定义头像</div>
+                  <div class="account-guest-sub">登录后同步棋力、战绩与自定义头像</div>
                 </div>
                 <div class="account-guest-form">
                   <input
@@ -3195,19 +3457,13 @@ onBeforeUnmount(() => {
               <div
                 class="avatar-circle"
                 :class="{
-                  'has-img': topSeat.isBot || Boolean(topSeat.customAvatarUrl),
+                  'has-img': Boolean(topSeat.avatarUrl),
                 }"
                 :data-side="topSeat.side"
               >
                 <img
-                  v-if="topSeat.isBot"
-                  :src="AI_AVATAR_URL"
-                  :alt="topSeat.nickname"
-                  class="avatar-img"
-                />
-                <img
-                  v-else-if="topSeat.customAvatarUrl"
-                  :src="topSeat.customAvatarUrl"
+                  v-if="topSeat.avatarUrl"
+                  :src="topSeat.avatarUrl"
                   :alt="topSeat.nickname"
                   class="avatar-img"
                 />
@@ -3275,20 +3531,13 @@ onBeforeUnmount(() => {
               <div
                 class="avatar-circle"
                 :class="{
-                  'has-img':
-                    bottomSeat.isBot || Boolean(bottomSeat.customAvatarUrl),
+                  'has-img': Boolean(bottomSeat.avatarUrl),
                 }"
                 :data-side="bottomSeat.side"
               >
                 <img
-                  v-if="bottomSeat.isBot"
-                  :src="AI_AVATAR_URL"
-                  :alt="bottomSeat.nickname"
-                  class="avatar-img"
-                />
-                <img
-                  v-else-if="bottomSeat.customAvatarUrl"
-                  :src="bottomSeat.customAvatarUrl"
+                  v-if="bottomSeat.avatarUrl"
+                  :src="bottomSeat.avatarUrl"
                   :alt="bottomSeat.nickname"
                   class="avatar-img"
                 />
@@ -4023,12 +4272,17 @@ onBeforeUnmount(() => {
                 class="chat-avatar-img"
               />
               <img
-                v-else-if="msg.sender_uid === myUid && myCustomAvatarUrl"
-                :src="myCustomAvatarUrl"
+                v-else-if="msg.sender_uid === myUid"
+                :src="myAvatarSrc"
                 :alt="msg.sender_nickname"
                 class="chat-avatar-img"
               />
-              <span v-else>{{ chatAvatarInitial(msg) }}</span>
+              <img
+                v-else
+                :src="getIdenticonDataUrl(msg.sender_uid || msg.sender_nickname)"
+                :alt="msg.sender_nickname"
+                class="chat-avatar-img"
+              />
             </div>
             <div class="chat-bubble-col">
               <div class="chat-sender-meta">
@@ -4631,20 +4885,6 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.account-rank-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px 9px;
-  border-radius: 5px;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  color: #fff3e0;
-  background: linear-gradient(135deg, #b83b2c 0%, #8e241c 100%);
-  box-shadow: 0 2px 8px rgba(166, 52, 44, 0.28);
-}
-
 .account-meta-line {
   display: flex;
   align-items: center;
@@ -4664,77 +4904,68 @@ onBeforeUnmount(() => {
   opacity: 0.45;
 }
 
-.account-stat-row {
-  margin-top: 14px;
+.account-stats-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  text-align: center;
   gap: 6px;
+  text-align: center;
 }
 
-.account-stat-col {
+.account-stats-grid.four-col {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.account-stats-cell {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
+  padding: 4px 2px;
 }
 
-.account-stat-num {
-  font-size: 17px;
+.account-stats-cell strong {
+  font-size: 15px;
   font-weight: 700;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
 }
 
-.account-stat-label {
-  font-size: 11.5px;
+.account-stats-cell span {
+  font-size: 11px;
   color: var(--text-muted);
 }
 
-.account-pve-banner {
-  margin-top: 14px;
-  padding: 10px 10px;
-  border-radius: 9px;
-  background: linear-gradient(
-    135deg,
-    rgba(196, 152, 82, 0.14) 0%,
-    rgba(142, 36, 28, 0.12) 100%
-  );
-  border: 1px solid rgba(200, 159, 92, 0.24);
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
-  text-align: center;
-}
-
-.app-root[data-theme='light'] .account-pve-banner {
-  background: linear-gradient(
-    135deg,
-    rgba(196, 152, 82, 0.14) 0%,
-    rgba(166, 52, 44, 0.08) 100%
-  );
-  border-color: rgba(180, 134, 62, 0.26);
-}
-
-.account-pve-col {
+.account-stats-tiers {
   display: flex;
   flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.account-tier-row {
+  display: flex;
   align-items: center;
-  gap: 3px;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
 }
 
-.account-pve-tier {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.account-pve-nums {
-  font-size: 10.5px;
+.account-tier-name {
   color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.account-tier-val {
+  color: var(--text-primary);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+}
+
+.account-rename-lock {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .account-menu {

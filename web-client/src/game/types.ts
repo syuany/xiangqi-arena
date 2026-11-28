@@ -263,6 +263,8 @@ export interface GameOverNotify {
   black_points?: number;
   red_pve_stats?: PvEStats;
   black_pve_stats?: PvEStats;
+  red_pvp_stats?: DifficultyRecord;
+  black_pvp_stats?: DifficultyRecord;
 }
 
 /** Login response payload carrying identity, JWT token, ELO, points, skins, and active room. */
@@ -278,6 +280,7 @@ export interface LoginResp {
   losses: number;
   draws?: number;
   pve_stats?: PvEStats;
+  pvp_stats?: DifficultyRecord;
   points?: number;
   skins?: SkinLoadout;
   room_id?: string;
