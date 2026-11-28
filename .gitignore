@@ -44,3 +44,4 @@ flamegraph*.svg
 ref/
 third_party/
 .tmp-mist/
+tmp/
