@@ -182,11 +182,12 @@ type LoginResp struct {
 	Token            string          `json:"token"`
 	ELO              int32           `json:"elo"`
 	RankTitle        string          `json:"rank_title"`
-	Wins             int32           `json:"wins"`
-	Losses           int32           `json:"losses"`
-	Draws            int32           `json:"draws"`
-	PvEStats         lobby.PvEStats  `json:"pve_stats"`
-	Points           int64           `json:"points"`
+	Wins             int32                  `json:"wins"`
+	Losses           int32                  `json:"losses"`
+	Draws            int32                  `json:"draws"`
+	PvEStats         lobby.PvEStats         `json:"pve_stats"`
+	PvPStats         lobby.DifficultyRecord `json:"pvp_stats"`
+	Points           int64                  `json:"points"`
 	Skins            rpc.SkinLoadout `json:"skins"`
 	RoomID           string          `json:"room_id,omitempty"`
 }
@@ -380,8 +381,10 @@ type GameOverNotify struct {
 	BlackPointsReward int64              `json:"black_points_reward,omitempty"`
 	RedPoints         int64              `json:"red_points,omitempty"`
 	BlackPoints       int64              `json:"black_points,omitempty"`
-	RedPvEStats       *lobby.PvEStats    `json:"red_pve_stats,omitempty"`
-	BlackPvEStats     *lobby.PvEStats    `json:"black_pve_stats,omitempty"`
+	RedPvEStats       *lobby.PvEStats         `json:"red_pve_stats,omitempty"`
+	BlackPvEStats     *lobby.PvEStats         `json:"black_pve_stats,omitempty"`
+	RedPvPStats       *lobby.DifficultyRecord `json:"red_pvp_stats,omitempty"`
+	BlackPvPStats     *lobby.DifficultyRecord `json:"black_pvp_stats,omitempty"`
 }
 
 // ShopListReq 表示积分商城列表查询请求。

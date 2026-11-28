@@ -2412,3 +2412,85 @@ func TestGatewayPvEPreferredBlackSideBotMovesFirst(t *testing.T) {
 		t.Fatalf("first move actor = %d, want bot Red UID %d", bc.ActorUID, snap.RedPlayer.UID)
 	}
 }
+
+func TestGatewayRenameBlockedDuringMatchAndPvPStatsSettled(t *testing.T) {
+	_, _, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	redConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial red: %v", err)
+	}
+	defer redConn.Close()
+
+	blackConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial black: %v", err)
+	}
+	defer blackConn.Close()
+
+	_ = wsSendAndRead(t, redConn, CmdLoginReq, 1, LoginReq{Nickname: "红方棋士"})
+	_ = wsSendAndRead(t, blackConn, CmdLoginReq, 1, LoginReq{Nickname: "黑方棋士"})
+
+	createEnv := wsSendAndRead(t, redConn, CmdRoomCreateReq, 2, RoomCreateReq{
+		RoomID: "PVP-RENAME-TEST",
+		Mode:   rpc.GameModeJieqi,
+	})
+	if createEnv.Code != ErrOK {
+		t.Fatalf("create room failed: %+v", createEnv)
+	}
+
+	joinEnv := wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "PVP-RENAME-TEST"})
+	if joinEnv.Code != ErrOK {
+		t.Fatalf("join room failed: %+v", joinEnv)
+	}
+	// 消费红方收到的房间开局快照
+	_ = wsReadEnv(t, redConn)
+
+	// 1. 对局进行中尝试改名必须被拒绝
+	renameDuringMatch := wsSendAndRead(t, redConn, CmdUpdateProfileReq, 3, UpdateProfileReq{Nickname: "中途改名"})
+	if renameDuringMatch.Cmd != CmdUpdateProfileResp || renameDuringMatch.Code != ErrInvalidParam {
+		t.Fatalf("rename during playing match = %+v, want ErrInvalidParam", renameDuringMatch)
+	}
+	if !strings.Contains(renameDuringMatch.Message, "对局进行中") {
+		t.Fatalf("rename error message = %q, want mention 对局进行中", renameDuringMatch.Message)
+	}
+
+	// 2. 对局进行中仅更换头像依然允许
+	validWebP := "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="
+	avatarDuringMatch := wsSendAndRead(t, redConn, CmdUpdateProfileReq, 4, UpdateProfileReq{AvatarID: validWebP})
+	if avatarDuringMatch.Cmd != CmdUpdateProfileResp || avatarDuringMatch.Code != ErrOK {
+		t.Fatalf("avatar update during playing match = %+v, want ErrOK", avatarDuringMatch)
+	}
+
+	// 3. 黑方认输结束 PVP 对局，验证双方 GameOverNotify 与再次登录携带 PvPStats
+	resignEnv := wsSendAndRead(t, blackConn, CmdResignReq, 3, ResignReq{RoomID: "PVP-RENAME-TEST"})
+	var over GameOverNotify
+	if resignEnv.Cmd == CmdGameOverNotify {
+		_ = json.Unmarshal(resignEnv.Payload, &over)
+	} else {
+		overEnv := wsReadEnv(t, blackConn)
+		_ = json.Unmarshal(overEnv.Payload, &over)
+	}
+	if over.RedPvPStats == nil || over.RedPvPStats.Wins != 1 || over.RedPvPStats.Losses != 0 {
+		t.Fatalf("RedPvPStats = %+v, want Wins=1 Losses=0", over.RedPvPStats)
+	}
+	if over.BlackPvPStats == nil || over.BlackPvPStats.Wins != 0 || over.BlackPvPStats.Losses != 1 {
+		t.Fatalf("BlackPvPStats = %+v, want Wins=0 Losses=1", over.BlackPvPStats)
+	}
+
+	// 消费红方收到的 GameOverNotify 后，对局已结束，允许改名
+	_ = wsReadEnv(t, redConn)
+	renameAfterMatch := wsSendAndRead(t, redConn, CmdUpdateProfileReq, 5, UpdateProfileReq{Nickname: "终局新名"})
+	if renameAfterMatch.Cmd != CmdUpdateProfileResp || renameAfterMatch.Code != ErrOK {
+		t.Fatalf("rename after match = %+v, want ErrOK", renameAfterMatch)
+	}
+
+	// 重新登录校验 PvPStats 随 LOGIN_RESP 下发
+	reloginEnv := wsSendAndRead(t, redConn, CmdLoginReq, 6, LoginReq{Nickname: "终局新名"})
+	var relogin LoginResp
+	_ = json.Unmarshal(reloginEnv.Payload, &relogin)
+	if relogin.PvPStats.Wins != 1 || relogin.PvPStats.Losses != 0 {
+		t.Fatalf("relogin PvPStats = %+v, want Wins=1 Losses=0", relogin.PvPStats)
+	}
+}

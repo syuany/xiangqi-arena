@@ -233,17 +233,18 @@ type PvEStats struct {
 
 // User 表示大厅中存储的玩家基础档案与战绩。
 type User struct {
-	UID              int64    `json:"uid"`
-	Nickname         string   `json:"nickname"`
-	AvatarID         string   `json:"avatar_id,omitempty"`
-	ELO              int32    `json:"elo"`
-	Wins             int32    `json:"wins"`
-	Losses           int32    `json:"losses"`
-	Draws            int32    `json:"draws"`
-	PvEStats         PvEStats `json:"pve_stats,omitempty"`
-	LastActiveAt     int64    `json:"last_active_at,omitempty"`
-	RenameDate       string   `json:"rename_date,omitempty"`
-	RenameCountToday int      `json:"rename_count_today,omitempty"`
+	UID              int64            `json:"uid"`
+	Nickname         string           `json:"nickname"`
+	AvatarID         string           `json:"avatar_id,omitempty"`
+	ELO              int32            `json:"elo"`
+	Wins             int32            `json:"wins"`
+	Losses           int32            `json:"losses"`
+	Draws            int32            `json:"draws"`
+	PvEStats         PvEStats         `json:"pve_stats,omitempty"`
+	PvPStats         DifficultyRecord `json:"pvp_stats,omitempty"`
+	LastActiveAt     int64            `json:"last_active_at,omitempty"`
+	RenameDate       string           `json:"rename_date,omitempty"`
+	RenameCountToday int              `json:"rename_count_today,omitempty"`
 }
 
 // Settlement 记录单场对局的幂等 ELO 结算结果。
@@ -729,6 +730,32 @@ func (s *UserStore) RecordPvEResult(uid int64, difficulty int32, outcome int32) 
 	u.LastActiveAt = s.nowFunc().UnixMilli()
 	_ = s.persistLocked()
 	return u.PvEStats, true
+}
+
+// RecordPvPResult 记录指定玩家在真人 PVP 对局中的胜/负/和战绩并持久化。
+// outcome: 1=胜, -1=负, 0=和。
+func (s *UserStore) RecordPvPResult(uid int64, outcome int32) (DifficultyRecord, bool) {
+	if uid <= 0 {
+		return DifficultyRecord{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	u, ok := s.byUID[uid]
+	if !ok {
+		return DifficultyRecord{}, false
+	}
+	switch {
+	case outcome > 0:
+		u.PvPStats.Wins++
+	case outcome < 0:
+		u.PvPStats.Losses++
+	default:
+		u.PvPStats.Draws++
+	}
+	u.LastActiveAt = s.nowFunc().UnixMilli()
+	_ = s.persistLocked()
+	return u.PvPStats, true
 }
 
 // RemainingRenamesToday 返回指定玩家今日剩余可改名次数。

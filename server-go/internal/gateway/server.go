@@ -700,6 +700,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		Losses:           user.Losses,
 		Draws:            user.Draws,
 		PvEStats:         user.PvEStats,
+		PvPStats:         user.PvPStats,
 		Points:           points,
 		Skins:            loadout,
 		RoomID:           activeRoom,
@@ -745,6 +746,23 @@ func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint
 		if err := json.Unmarshal(payload, &req); err != nil {
 			s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, "invalid update profile payload")
 			return nil
+		}
+	}
+
+	// 对局进行中禁止修改昵称（仅更换头像不受限制）。
+	trimmedNick := strings.TrimSpace(req.Nickname)
+	if trimmedNick != "" && trimmedNick != sess.Nickname() {
+		if roomID := s.roomOfUID(sess.UID()); roomID != "" {
+			inPlayingMatch := true
+			if s.battle != nil {
+				if snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && snap != nil {
+					inPlayingMatch = snap.State == rpc.RoomStatePlaying
+				}
+			}
+			if inPlayingMatch {
+				s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, "对局进行中暂不支持修改昵称")
+				return nil
+			}
 		}
 	}
 
@@ -2121,6 +2139,8 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		blackELO      int32
 		redPvEStats   *lobby.PvEStats
 		blackPvEStats *lobby.PvEStats
+		redPvPStats   *lobby.DifficultyRecord
+		blackPvPStats *lobby.DifficultyRecord
 	)
 	if info.MatchID != "" && info.RedUID != 0 && info.BlackUID != 0 && info.RedUID != info.BlackUID {
 		settlement, applied, err := s.users.SettleMatch(
@@ -2168,6 +2188,24 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 						cp := stats
 						blackPvEStats = &cp
 					}
+				}
+			} else if info.RedUID > 0 && info.BlackUID > 0 {
+				redOutcome := int32(0)
+				blackOutcome := int32(0)
+				if info.Winner == rpc.SideRed {
+					redOutcome = 1
+					blackOutcome = -1
+				} else if info.Winner == rpc.SideBlack {
+					redOutcome = -1
+					blackOutcome = 1
+				}
+				if stats, ok := s.users.RecordPvPResult(info.RedUID, redOutcome); ok {
+					cp := stats
+					redPvPStats = &cp
+				}
+				if stats, ok := s.users.RecordPvPResult(info.BlackUID, blackOutcome); ok {
+					cp := stats
+					blackPvPStats = &cp
 				}
 			}
 
@@ -2218,6 +2256,8 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		BlackPoints:       blackPoints,
 		RedPvEStats:       redPvEStats,
 		BlackPvEStats:     blackPvEStats,
+		RedPvPStats:       redPvPStats,
+		BlackPvPStats:     blackPvPStats,
 	}
 
 	frame, err := MarshalEnvelope(CmdGameOverNotify, 0, ErrOK, "", notify)

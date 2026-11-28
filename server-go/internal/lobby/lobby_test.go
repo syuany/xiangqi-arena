@@ -507,3 +507,35 @@ func TestUserStoreCustomAvatarDataURLValidationAndPersistence(t *testing.T) {
 		t.Errorf("remaining renames after avatar updates = %d, want %d", gotRem, MaxDailyRenames)
 	}
 }
+
+func TestUserStorePvPStatsPersistence(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "users.json")
+	store := NewUserStore(WithStateFile(statePath))
+
+	u, err := store.LoginOrRegister("对局战绩测试员")
+	if err != nil {
+		t.Fatalf("LoginOrRegister error = %v", err)
+	}
+
+	rec, ok := store.RecordPvPResult(u.UID, 1)
+	if !ok || rec.Wins != 1 || rec.Losses != 0 || rec.Draws != 0 {
+		t.Fatalf("RecordPvPResult(win) = (%+v, %v), want Wins=1", rec, ok)
+	}
+	rec, ok = store.RecordPvPResult(u.UID, -1)
+	if !ok || rec.Wins != 1 || rec.Losses != 1 || rec.Draws != 0 {
+		t.Fatalf("RecordPvPResult(loss) = (%+v, %v), want Wins=1 Losses=1", rec, ok)
+	}
+	rec, ok = store.RecordPvPResult(u.UID, 0)
+	if !ok || rec.Wins != 1 || rec.Losses != 1 || rec.Draws != 1 {
+		t.Fatalf("RecordPvPResult(draw) = (%+v, %v), want 1/1/1", rec, ok)
+	}
+
+	reloaded := NewUserStore(WithStateFile(statePath))
+	if err := reloaded.LoadErr(); err != nil {
+		t.Fatalf("reloaded LoadErr = %v", err)
+	}
+	got, exists := reloaded.GetByUID(u.UID)
+	if !exists || got.PvPStats != (DifficultyRecord{Wins: 1, Losses: 1, Draws: 1}) {
+		t.Fatalf("reloaded PvPStats = %+v (exists=%v), want 1/1/1", got.PvPStats, exists)
+	}
+}
