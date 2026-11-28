@@ -13,6 +13,8 @@ export const CmdId = {
   HEARTBEAT_REQ: 103,
   HEARTBEAT_RESP: 104,
   KICK_OUT_NOTIFY: 105,
+  UPDATE_PROFILE_REQ: 107,
+  UPDATE_PROFILE_RESP: 108,
   MATCH_START_REQ: 201,
   MATCH_START_RESP: 202,
   MATCH_CANCEL_REQ: 203,
@@ -31,6 +33,12 @@ export const CmdId = {
   GAME_OVER_NOTIFY: 308,
   ROOM_SNAPSHOT_REQ: 309,
   UNDO_REQ: 310,
+  HINT_REQ: 311,
+  HINT_RESP: 312,
+  DRAW_OFFER_REQ: 313,
+  DRAW_OFFER_RESP: 314,
+  ANALYZE_REQ: 315,
+  ANALYZE_RESP: 316,
   SHOP_LIST_REQ: 401,
   SHOP_LIST_RESP: 402,
   SHOP_BUY_REQ: 403,
@@ -223,6 +231,20 @@ export interface MoveBroadcast {
   snapshot: RoomSnapshot;
 }
 
+/** Per-difficulty PvE wins/losses/draws record. */
+export interface DifficultyRecord {
+  wins: number;
+  losses: number;
+  draws: number;
+}
+
+/** Player PvE match stats broken down by AI difficulty tier. */
+export interface PvEStats {
+  easy: DifficultyRecord;
+  medium: DifficultyRecord;
+  master: DifficultyRecord;
+}
+
 /** Game-over notification including idempotent ELO and points settlement deltas. */
 export interface GameOverNotify {
   room_id: string;
@@ -239,20 +261,34 @@ export interface GameOverNotify {
   black_points_reward?: number;
   red_points?: number;
   black_points?: number;
+  red_pve_stats?: PvEStats;
+  black_pve_stats?: PvEStats;
 }
 
 /** Login response payload carrying identity, JWT token, ELO, points, skins, and active room. */
 export interface LoginResp {
   uid: number;
   nickname: string;
+  avatar_id?: string;
+  remaining_renames?: number;
   token: string;
   elo: number;
   rank_title: string;
   wins: number;
   losses: number;
+  draws?: number;
+  pve_stats?: PvEStats;
   points?: number;
   skins?: SkinLoadout;
   room_id?: string;
+}
+
+/** Response confirming updated nickname/avatar and remaining daily rename quota. */
+export interface UpdateProfileResp {
+  uid: number;
+  nickname: string;
+  avatar_id?: string;
+  remaining_renames: number;
 }
 
 /** Single shop catalog item with ownership and equip status. */
@@ -341,6 +377,30 @@ export interface LeaderboardEntry {
 export interface LeaderboardResp {
   entries: LeaderboardEntry[];
   self_rank: number;
+}
+
+/** AI hint move recommendation response. */
+export interface HintResp {
+  room_id: string;
+  move_count?: number;
+  from: Position;
+  to: Position;
+  winrate_estimate: number;
+}
+
+/** AI draw offer evaluation response. */
+export interface DrawOfferResp {
+  room_id: string;
+  accepted: boolean;
+  message?: string;
+}
+
+/** Read-only replay position AI analysis response. */
+export interface AnalyzeResp {
+  request_id?: string;
+  from: Position;
+  to: Position;
+  winrate_estimate: number;
 }
 
 /** Unified WebSocket JSON envelope. */

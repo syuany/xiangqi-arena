@@ -1,0 +1,4 @@
+/// <reference types="vite/client" />
+
+declare const __APP_BUILD_VERSION__: string;
+declare const __ASSET_CONTENT_VERSION__: string;

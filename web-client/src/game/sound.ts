@@ -1,22 +1,58 @@
 /**
- * Synthesized wooden Xiangqi/Jieqi sound effects powered by Web Audio API.
+ * Real-sampled Xiangqi/Jieqi sound engine powered by Web Audio API AudioBuffers,
+ * with automatic procedural Web Audio synthesizer fallback when samples are
+ * still loading or unavailable.
  *
- * Generates crisp hardwood tap, heavy capture thud, light selection touch,
- * and restrained check warning without external audio files. All AudioContext
+ * Preloads `/assets/sounds/*.mp3?v=${__ASSET_CONTENT_VERSION__}` into decoded
+ * AudioBuffers for zero-latency concurrent playback. All AudioContext
  * operations degrade silently if blocked by autoplay policies or unsupported
  * in the current environment.
  */
 
 const STORAGE_SOUND_MUTED_KEY = 'xiangqi_sound_muted';
 
+type SoundKey = 'select' | 'move' | 'capture' | 'flip' | 'check' | 'win' | 'lose';
+
+const SOUND_KEYS: readonly SoundKey[] = [
+  'select',
+  'move',
+  'capture',
+  'flip',
+  'check',
+  'win',
+  'lose',
+];
+
+const SOUND_GAIN: Record<SoundKey, number> = {
+  select: 0.72,
+  move: 0.9,
+  capture: 0.95,
+  flip: 0.88,
+  check: 0.85,
+  win: 0.88,
+  lose: 0.84,
+};
+
 interface WindowWithWebkitAudio extends Window {
   webkitAudioContext?: typeof AudioContext;
 }
 
-/** Procedural wooden board & piece sound synthesizer. */
+function getSoundAssetUrl(key: SoundKey): string {
+  const version =
+    typeof __ASSET_CONTENT_VERSION__ === 'string' && __ASSET_CONTENT_VERSION__
+      ? __ASSET_CONTENT_VERSION__
+      : 'dev';
+  return `/assets/sounds/${key}.mp3?v=${encodeURIComponent(version)}`;
+}
+
+/** Sample-backed wooden Xiangqi sound engine with procedural fallback. */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private buffers = new Map<SoundKey, AudioBuffer>();
+  private loading = new Map<SoundKey, Promise<void>>();
+  private failed = new Set<SoundKey>();
+  private preloadStarted = false;
   private muted: boolean;
 
   constructor() {
@@ -36,6 +72,9 @@ export class SoundEngine {
     } catch {
       // Ignore storage restrictions.
     }
+    if (!muted) {
+      this.preload();
+    }
   }
 
   /** Toggles mute state and returns the new muted value. */
@@ -44,10 +83,24 @@ export class SoundEngine {
     return this.muted;
   }
 
+  /** Preloads and decodes all MP3 sound samples into Web Audio AudioBuffers. */
+  preload(): void {
+    if (this.preloadStarted || typeof window === 'undefined' || typeof fetch !== 'function') {
+      return;
+    }
+    const ctx = this.ensureContext(true);
+    if (!ctx) return;
+    this.preloadStarted = true;
+    for (const key of SOUND_KEYS) {
+      void this.loadSample(ctx, key);
+    }
+  }
+
   /** Plays a soft wooden fingertip touch when selecting a piece. */
   playSelect(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    if (this.playSample(ctx, 'select')) return;
     try {
       const now = ctx.currentTime;
       this.triggerWoodKnock(ctx, now, {
@@ -67,6 +120,7 @@ export class SoundEngine {
   playMove(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    if (this.playSample(ctx, 'move')) return;
     try {
       const now = ctx.currentTime;
       this.triggerWoodKnock(ctx, now, {
@@ -86,6 +140,7 @@ export class SoundEngine {
   playCapture(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    if (this.playSample(ctx, 'capture')) return;
     try {
       const now = ctx.currentTime;
       this.triggerWoodKnock(ctx, now, {
@@ -110,10 +165,39 @@ export class SoundEngine {
     }
   }
 
-  /** Plays a restrained resonant two-note wooden chime for check warnings. */
+  /** Plays a crisp wooden flip sound when revealing a hidden Jieqi piece. */
+  playFlip(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    if (this.playSample(ctx, 'flip')) return;
+    try {
+      const now = ctx.currentTime;
+      this.triggerWoodKnock(ctx, now, {
+        bodyFreq: 460,
+        overtoneFreq: 1320,
+        bodyGain: 0.15,
+        clickGain: 0.16,
+        decaySec: 0.05,
+        filterFreq: 2100,
+      });
+      this.triggerWoodKnock(ctx, now + 0.045, {
+        bodyFreq: 330,
+        overtoneFreq: 1060,
+        bodyGain: 0.22,
+        clickGain: 0.2,
+        decaySec: 0.08,
+        filterFreq: 1750,
+      });
+    } catch {
+      // Never throw from optional audio feedback.
+    }
+  }
+
+  /** Plays a restrained resonant two-note chime for check warnings. */
   playCheck(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    if (this.playSample(ctx, 'check')) return;
     try {
       const now = ctx.currentTime;
       this.triggerBellTone(ctx, now + 0.05, 587.33, 0.11, 0.22);
@@ -123,16 +207,52 @@ export class SoundEngine {
     }
   }
 
+  /** Plays an uplifting pentatonic victory chime on match win. */
+  playWin(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    if (this.playSample(ctx, 'win')) return;
+    try {
+      const now = ctx.currentTime;
+      this.triggerBellTone(ctx, now + 0.02, 523.25, 0.12, 0.24);
+      this.triggerBellTone(ctx, now + 0.12, 659.25, 0.13, 0.26);
+      this.triggerBellTone(ctx, now + 0.22, 783.99, 0.14, 0.38);
+      this.triggerBellTone(ctx, now + 0.34, 1046.5, 0.15, 0.46);
+    } catch {
+      // Never throw from optional audio feedback.
+    }
+  }
+
+  /** Plays a restrained descending cadence on match defeat. */
+  playLose(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    if (this.playSample(ctx, 'lose')) return;
+    try {
+      const now = ctx.currentTime;
+      this.triggerBellTone(ctx, now + 0.02, 440.0, 0.11, 0.26);
+      this.triggerBellTone(ctx, now + 0.16, 392.0, 0.11, 0.28);
+      this.triggerBellTone(ctx, now + 0.32, 329.63, 0.12, 0.44);
+    } catch {
+      // Never throw from optional audio feedback.
+    }
+  }
+
   /** Releases AudioContext resources on teardown. */
   dispose(): void {
-    if (!this.ctx) return;
-    try {
-      void this.ctx.close();
-    } catch {
-      // Ignore close errors.
+    if (this.ctx) {
+      try {
+        void this.ctx.close();
+      } catch {
+        // Ignore close errors.
+      }
+      this.ctx = null;
     }
-    this.ctx = null;
     this.noiseBuffer = null;
+    this.buffers.clear();
+    this.loading.clear();
+    this.failed.clear();
+    this.preloadStarted = false;
   }
 
   private readStoredMute(): boolean {
@@ -143,8 +263,8 @@ export class SoundEngine {
     }
   }
 
-  private ensureContext(): AudioContext | null {
-    if (this.muted || typeof window === 'undefined') {
+  private ensureContext(allowWhenMuted = false): AudioContext | null {
+    if ((!allowWhenMuted && this.muted) || typeof window === 'undefined') {
       return null;
     }
     if (!this.ctx) {
@@ -160,12 +280,70 @@ export class SoundEngine {
         return null;
       }
     }
-    if (this.ctx.state === 'suspended') {
+    if (!allowWhenMuted && this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {
         // Autoplay policy blocked resume until next user gesture.
       });
     }
     return this.ctx;
+  }
+
+  private async loadSample(ctx: AudioContext, key: SoundKey): Promise<void> {
+    if (this.buffers.has(key) || this.failed.has(key)) {
+      return;
+    }
+    const existing = this.loading.get(key);
+    if (existing) {
+      return existing;
+    }
+    const task = (async () => {
+      try {
+        const resp = await fetch(getSoundAssetUrl(key));
+        if (!resp.ok) {
+          if (this.ctx === ctx) {
+            this.failed.add(key);
+          }
+          return;
+        }
+        const arrayBuf = await resp.arrayBuffer();
+        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        if (this.ctx === ctx) {
+          this.buffers.set(key, decoded);
+        }
+      } catch {
+        if (this.ctx === ctx) {
+          this.failed.add(key);
+        }
+      } finally {
+        this.loading.delete(key);
+      }
+    })();
+    this.loading.set(key, task);
+    return task;
+  }
+
+  private playSample(ctx: AudioContext, key: SoundKey): boolean {
+    if (!this.preloadStarted) {
+      this.preload();
+    } else if (!this.buffers.has(key) && !this.failed.has(key) && !this.loading.has(key)) {
+      void this.loadSample(ctx, key);
+    }
+    const buffer = this.buffers.get(key);
+    if (!buffer) {
+      return false;
+    }
+    try {
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(SOUND_GAIN[key], ctx.currentTime);
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      source.start(0);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private getNoiseBuffer(ctx: AudioContext): AudioBuffer {
