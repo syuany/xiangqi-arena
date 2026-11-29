@@ -16,6 +16,7 @@ import {
 } from './game/boardRenderer';
 import { getIdenticonDataUrl } from './game/identicon';
 import {
+  MAX_REPLAY_IMPORT_BYTES,
   type ReplayFrame,
   type SavedReplay,
   type StepAnalysis,
@@ -23,6 +24,7 @@ import {
   formatMoveCoord,
   getCustomAvatarUrl,
   loadUserReplays,
+  parseImportedReplayJson,
   saveUserReplay,
   updateReplayStepAnalysis,
 } from './game/replayStorage';
@@ -71,7 +73,6 @@ import {
   type UpdateProfileResp,
   type VisiblePiece,
   type WsEnvelope,
-  gameOverReasonLabel,
   pieceLabel,
 } from './game/types';
 import { type ConnectionStatus, WsClient } from './net/wsClient';
@@ -79,8 +80,7 @@ import { type ConnectionStatus, WsClient } from './net/wsClient';
 type ThemeMode = 'dark' | 'light';
 type DrawerTab = 'create' | 'join' | 'rank' | 'chat' | 'shop' | 'replay';
 type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename' | 'switch';
-type NavModeKey = 'xiangqi' | 'jieqi' | 'banqi';
-type AppView = 'home' | 'jieqi' | 'game';
+type AppView = 'home' | 'xiangqi' | 'jieqi' | 'banqi' | 'game';
 type PveReadyStage = 'none' | 'waiting' | 'stamped';
 type LobbyFriendMode = null | 'create' | 'join';
 
@@ -241,7 +241,6 @@ function handleAccountMouseEnter(): void {
     return;
   }
   clearAccountHoverTimer();
-  openNavMode.value = null;
   accountPopoverOpen.value = true;
 }
 
@@ -276,14 +275,11 @@ function handleAccountAvatarClick(): void {
   accountPopoverOpen.value = !accountPopoverOpen.value;
   if (!accountPopoverOpen.value) {
     accountSubPanel.value = null;
-  } else {
-    openNavMode.value = null;
   }
 }
 
 function openAccountPopover(panel: AccountSubPanel = null): void {
   clearAccountHoverTimer();
-  openNavMode.value = null;
   accountPopoverOpen.value = true;
   accountSubPanel.value = panel;
 }
@@ -333,10 +329,9 @@ const mySkins = ref<SkinLoadout>({
 const selectedAiDifficulty = ref<AiDifficultyValue>(AiDifficulty.MEDIUM);
 const preferredPvESide = ref<SideValue>(Side.RED);
 const pendingUndoRequest = ref(false);
-const openNavMode = ref<NavModeKey | null>(null);
-const modeNavRef = ref<HTMLElement | null>(null);
 const showAiSkinPicker = ref(false);
 const aiSkinPickerRef = ref<HTMLElement | null>(null);
+const replayFileInputRef = ref<HTMLInputElement | null>(null);
 const aiPieceSkinId = ref<number>(0);
 const shopCategory = ref<SkinCategoryValue>(SkinCategory.UNSPECIFIED);
 const shopItems = ref<SkinItem[]>([]);
@@ -494,9 +489,6 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (accountPopoverOpen.value) {
       closeAccountPopover();
     }
-    if (openNavMode.value !== null) {
-      openNavMode.value = null;
-    }
     if (showAiSkinPicker.value) {
       showAiSkinPicker.value = false;
     }
@@ -516,11 +508,6 @@ function handleDocumentPointerDown(ev: PointerEvent): void {
       !accountWrapRef.value.contains(target)
     ) {
       closeAccountPopover();
-    }
-  }
-  if (openNavMode.value !== null) {
-    if (!modeNavRef.value || !target || !modeNavRef.value.contains(target)) {
-      openNavMode.value = null;
     }
   }
   if (showAiSkinPicker.value) {
@@ -788,13 +775,11 @@ const boardStatusText = computed(() => {
   if (settlementSummary.value) {
     return settlementSummary.value;
   }
-  const winText =
-    snapshot.value.winner === Side.RED
-      ? '红方胜'
-      : snapshot.value.winner === Side.BLACK
-        ? '黑方胜'
-        : '和棋';
-  return `${winText}（${gameOverReasonLabel(snapshot.value.game_over_reason)}）`;
+  return snapshot.value.winner === Side.RED
+    ? '红方胜'
+    : snapshot.value.winner === Side.BLACK
+      ? '黑方胜'
+      : '和棋';
 });
 
 const visibleShopItems = computed<SkinItem[]>(() => {
@@ -919,7 +904,6 @@ const settlementSummary = computed(() => {
       : over.winner === Side.BLACK
         ? '黑方胜'
         : '和棋';
-  const reasonText = gameOverReasonLabel(over.reason);
   const myDelta =
     myUid.value === over.red_uid
       ? over.red_elo_delta ?? 0
@@ -933,7 +917,7 @@ const settlementSummary = computed(() => {
         ? over.black_points_reward ?? 0
         : 0;
   const rewardPart = myReward > 0 ? ` · 积分 +${myReward}` : '';
-  return `${winText}（${reasonText}） · 棋力 ${formatSignedDelta(myDelta)}${rewardPart}`;
+  return `${winText} · 棋力 ${formatSignedDelta(myDelta)}${rewardPart}`;
 });
 
 const showConnectionBanner = computed(
@@ -1367,6 +1351,7 @@ function handleEnvelope(env: WsEnvelope): void {
       syncClocksFromSnapshot(snap);
       if (isNewRoom) {
         exitReplay();
+        manualFlip.value = false;
         activeGameFrames.value = [
           {
             moveNumber: snap.move_count,
@@ -1940,24 +1925,29 @@ function ensureLoggedIn(): boolean {
   return false;
 }
 
-function goHome(): void {
-  openNavMode.value = null;
+function navigateToView(view: Exclude<AppView, 'game'>): void {
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
   if (isFullscreen.value) {
     exitFullscreen();
   }
-  currentView.value = 'home';
+  currentView.value = view;
+}
+
+function goHome(): void {
+  navigateToView('home');
+}
+
+function goXiangqiLobby(): void {
+  navigateToView('xiangqi');
 }
 
 function goJieqiLobby(): void {
-  openNavMode.value = null;
-  clearPveReadyTimer();
-  pveReadyStage.value = 'none';
-  if (isFullscreen.value) {
-    exitFullscreen();
-  }
-  currentView.value = 'jieqi';
+  navigateToView('jieqi');
+}
+
+function goBanqiLobby(): void {
+  navigateToView('banqi');
 }
 
 function handleReconnectFromTakeover(): void {
@@ -1972,7 +1962,6 @@ function handleReconnectFromTakeover(): void {
 }
 
 async function handleEnterPvEReadyRoom(): Promise<void> {
-  openNavMode.value = null;
   if (isPreloadingAssets.value) return;
   if (isMatching.value) {
     showToast('请先取消当前匹配');
@@ -2023,7 +2012,6 @@ function handleCancelPvEReady(): void {
 }
 
 function enterGameLobby(): void {
-  openNavMode.value = null;
   currentView.value = 'game';
   void nextTick(() => {
     redrawBoard();
@@ -2092,15 +2080,7 @@ async function restoreActiveRoomOnLogin(roomId: string): Promise<void> {
   enterGameLobby();
 }
 
-async function enterGameLobbyWithPreload(): Promise<void> {
-  openNavMode.value = null;
-  await ensureAssetsPreloaded();
-  if (unmounted) return;
-  enterGameLobby();
-}
-
 async function handlePvEEntryWithPreload(): Promise<void> {
-  openNavMode.value = null;
   if (isPreloadingAssets.value) return;
   if (isMatching.value) {
     showToast('请先取消当前匹配');
@@ -2119,17 +2099,7 @@ async function handlePvEEntryWithPreload(): Promise<void> {
   handleStartPvE();
 }
 
-function toggleNavMode(mode: NavModeKey): void {
-  openNavMode.value = openNavMode.value === mode ? null : mode;
-}
-
-function handleComingSoon(modeLabel: string, subLabel: string): void {
-  openNavMode.value = null;
-  showToast(`${modeLabel}·${subLabel} 敬请期待`);
-}
-
 async function handleStartMatch(): Promise<void> {
-  openNavMode.value = null;
   if (isMatching.value || hasActiveRoom.value) return;
   const [authed] = await Promise.all([
     ensureAuthenticatedSession(),
@@ -2145,10 +2115,10 @@ async function handleStartMatch(): Promise<void> {
 }
 
 function handleStartPvE(): void {
-  openNavMode.value = null;
   if (!ensureLoggedIn()) return;
   if (isMatching.value) return;
   if (hasActiveRoom.value && !isPvERoom.value) return;
+  manualFlip.value = false;
   pendingUndoRequest.value = false;
   lastMove.value = null;
   hintMove.value = null;
@@ -2166,22 +2136,13 @@ function handleStartPvE(): void {
   });
 }
 
-function handleTogglePreferredSide(): void {
-  const nextSide: SideValue =
-    preferredPvESide.value === Side.RED ? Side.BLACK : Side.RED;
-  preferredPvESide.value = nextSide;
-  manualFlip.value = false;
+function selectPreferredSide(side: SideValue): void {
+  if (preferredPvESide.value === side) return;
+  preferredPvESide.value = side;
   try {
-    localStorage.setItem(STORAGE_PVE_SIDE_KEY, String(nextSide));
+    localStorage.setItem(STORAGE_PVE_SIDE_KEY, String(side));
   } catch {
     // Ignore storage quota errors.
-  }
-  const label = nextSide === Side.RED ? '执红先手' : '执黑后手';
-  if (isPvERoom.value && hasActiveRoom.value && !isMatching.value) {
-    showToast(`已切换为${label}，正在重新开局`);
-    void handlePvEEntryWithPreload();
-  } else {
-    showToast(`已切换为${label}`);
   }
 }
 
@@ -2231,7 +2192,6 @@ function reloadForUpdate(): void {
 }
 
 function handleCancelMatch(): void {
-  openNavMode.value = null;
   if (!loggedIn.value || !isMatching.value) return;
   wsClient.send(CmdId.MATCH_CANCEL_REQ, {});
 }
@@ -2454,14 +2414,145 @@ function exitReplay(): void {
   stopBatchAnalysis();
   activeReplay.value = null;
   replayStepIndex.value = 0;
+  renderer?.cancelAnimations();
   redrawBoard();
 }
 
-function setReplayStep(step: number): void {
+function setReplayStep(step: number, animate = true): void {
   if (!activeReplay.value) return;
-  const maxStep = Math.max(0, activeReplay.value.frames.length - 1);
-  replayStepIndex.value = Math.max(0, Math.min(step, maxStep));
+  const frames = activeReplay.value.frames;
+  const maxStep = Math.max(0, frames.length - 1);
+  const prevStep = replayStepIndex.value;
+  const nextStep = Math.max(0, Math.min(step, maxStep));
+  if (nextStep === prevStep) return;
+
+  const delta = nextStep - prevStep;
+  const prevFrame = frames[prevStep];
+  const nextFrame = frames[nextStep];
+  replayStepIndex.value = nextStep;
+
+  if (animate && renderer && prevFrame && nextFrame && delta === 1 && nextFrame.move) {
+    const move = nextFrame.move;
+    const movedPiece = nextFrame.pieces.find(
+      (p) => p.row === move.to.row && p.col === move.to.col,
+    );
+    const prevPieceAtFrom = prevFrame.pieces.find(
+      (p) => p.row === move.from.row && p.col === move.from.col,
+    );
+    const capturedPiece =
+      prevFrame.pieces.find(
+        (p) => p.row === move.to.row && p.col === move.to.col,
+      ) ?? null;
+    if (movedPiece) {
+      const revealed = Boolean(
+        nextFrame.revealed ??
+          (prevPieceAtFrom?.is_hidden && !movedPiece.is_hidden),
+      );
+      const captured = Boolean(nextFrame.captured ?? capturedPiece !== null);
+      renderer.cancelAnimations();
+      renderer.animateMove({
+        from: move.from,
+        to: move.to,
+        side: movedPiece.side,
+        finalType: movedPiece.type,
+        revealed,
+        finalIsHidden: movedPiece.is_hidden,
+        captured,
+        capturedPiece,
+      });
+    } else {
+      renderer.cancelAnimations();
+    }
+  } else if (
+    animate &&
+    renderer &&
+    prevFrame &&
+    nextFrame &&
+    delta === -1 &&
+    prevFrame.move
+  ) {
+    const undoneMove = prevFrame.move;
+    const pieceBeforeUndo = prevFrame.pieces.find(
+      (p) => p.row === undoneMove.to.row && p.col === undoneMove.to.col,
+    );
+    const pieceAfterUndo = nextFrame.pieces.find(
+      (p) => p.row === undoneMove.from.row && p.col === undoneMove.from.col,
+    );
+    const revivedPiece = nextFrame.pieces.find(
+      (p) => p.row === undoneMove.to.row && p.col === undoneMove.to.col,
+    );
+    const undoMoves: UndoMoveItem[] = [];
+    const undoRevived: UndoReviveItem[] = [];
+    if (pieceBeforeUndo && pieceAfterUndo) {
+      undoMoves.push({
+        from: undoneMove.to,
+        to: undoneMove.from,
+        side: pieceAfterUndo.side,
+        beforeType: pieceBeforeUndo.type,
+        beforeIsHidden: pieceBeforeUndo.is_hidden,
+        afterType: pieceAfterUndo.type,
+        afterIsHidden: pieceAfterUndo.is_hidden,
+        rehide: !pieceBeforeUndo.is_hidden && pieceAfterUndo.is_hidden,
+      });
+    }
+    if (revivedPiece) {
+      undoRevived.push({ piece: { ...revivedPiece } });
+    }
+    if (undoMoves.length > 0 || undoRevived.length > 0) {
+      renderer.animateUndo({ moves: undoMoves, revived: undoRevived });
+    } else {
+      renderer.cancelAnimations();
+    }
+  } else {
+    renderer?.cancelAnimations();
+  }
+
   redrawBoard();
+}
+
+function triggerReplayImport(): void {
+  replayFileInputRef.value?.click();
+}
+
+async function handleReplayFileChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (input) {
+    input.value = '';
+  }
+  if (!file) return;
+  if (file.size > MAX_REPLAY_IMPORT_BYTES) {
+    showToast('棋谱文件过大（最大支持 2MB）');
+    return;
+  }
+  if (isInPlayingMatch.value) {
+    showToast('对局进行中，请先结束当前对局再导入复盘');
+    return;
+  }
+  try {
+    const rawText = await file.text();
+    if (unmounted) return;
+    if (isInPlayingMatch.value) {
+      showToast('对局进行中，请先结束当前对局再导入复盘');
+      return;
+    }
+    const result = parseImportedReplayJson(rawText, myUid.value, file.name);
+    if (!result.ok) {
+      showToast(result.error);
+      return;
+    }
+    if (myUid.value > 0) {
+      savedReplays.value = saveUserReplay(result.replay);
+    }
+    await enterReplay(result.replay);
+    if (!unmounted && activeReplay.value?.id === result.replay.id) {
+      showToast('棋谱导入成功');
+    }
+  } catch {
+    if (!unmounted) {
+      showToast('读取棋谱文件失败，请重试');
+    }
+  }
 }
 
 function handleDeleteReplay(replayId: string): void {
@@ -2506,41 +2597,6 @@ function requestStepAnalysis(
   });
 }
 
-async function analyzeCurrentReplayStep(): Promise<void> {
-  if (!activeReplay.value || isAnalyzingStep.value || isBatchAnalyzing.value) {
-    return;
-  }
-  if (!ensureLoggedIn()) return;
-  const replay = activeReplay.value;
-  const stepIdx = replayStepIndex.value;
-  if (stepIdx >= replay.frames.length - 1) {
-    showToast('当前已是终局局面，请选择之前的步数分析');
-    return;
-  }
-  const res = await requestStepAnalysis(replay, stepIdx);
-  if (unmounted || !activeReplay.value || activeReplay.value.id !== replay.id) {
-    return;
-  }
-  if (!res) {
-    showToast('局面分析超时或失败，请重试');
-    return;
-  }
-  activeReplay.value = {
-    ...activeReplay.value,
-    analysis: {
-      ...(activeReplay.value.analysis || {}),
-      [stepIdx]: res,
-    },
-  };
-  savedReplays.value = updateReplayStepAnalysis(
-    myUid.value,
-    replay.id,
-    stepIdx,
-    res,
-  );
-  redrawBoard();
-}
-
 async function analyzeWholeReplay(): Promise<void> {
   if (!activeReplay.value || isBatchAnalyzing.value) return;
   if (!ensureLoggedIn()) return;
@@ -2565,8 +2621,12 @@ async function analyzeWholeReplay(): Promise<void> {
       if (activeReplay.value.analysis?.[idx]) {
         continue;
       }
-      replayStepIndex.value = idx;
-      redrawBoard();
+      if (replayStepIndex.value !== idx) {
+        setReplayStep(idx, false);
+      } else {
+        renderer?.cancelAnimations();
+        redrawBoard();
+      }
       const res = await requestStepAnalysis(activeReplay.value, idx);
       if (
         batchAnalyzeCancelled ||
@@ -2890,8 +2950,8 @@ onBeforeUnmount(() => {
     :class="{ 'is-fullscreen': isFullscreen }"
     :data-theme="theme"
   >
-    <!-- Top navigation bar with 3 game modes & Match/PvE submenus -->
-    <header v-if="!isFullscreen" class="nav-bar" @mouseleave="openNavMode = null">
+    <!-- Top navigation bar with 3 direct game mode links -->
+    <header v-if="!isFullscreen" class="nav-bar">
       <div class="nav-left">
         <button
           class="brand brand-btn"
@@ -2902,125 +2962,31 @@ onBeforeUnmount(() => {
           Xiangqi Arena
         </button>
 
-        <nav ref="modeNavRef" class="mode-nav" aria-label="玩法导航">
-          <!-- 象棋（敬请期待） -->
-          <div
-            class="nav-mode-item"
-            :class="{ open: openNavMode === 'xiangqi' }"
-            @mouseenter="openNavMode = 'xiangqi'"
+        <nav class="mode-nav" aria-label="玩法导航">
+          <button
+            class="nav-btn"
+            :class="{ active: currentView === 'xiangqi' }"
+            type="button"
+            @click="goXiangqiLobby"
           >
-            <button
-              class="nav-btn mode-trigger"
-              type="button"
-              @click="toggleNavMode('xiangqi')"
-            >
-              <span>象棋</span>
-              <span class="nav-caret" aria-hidden="true">▾</span>
-            </button>
-            <div class="nav-dropdown" role="menu">
-              <button
-                class="nav-sub-item soon"
-                type="button"
-                role="menuitem"
-                @click="handleComingSoon('象棋', '匹配')"
-              >
-                <span>匹配</span>
-                <span class="soon-badge">敬请期待</span>
-              </button>
-              <button
-                class="nav-sub-item soon"
-                type="button"
-                role="menuitem"
-                @click="handleComingSoon('象棋', '人机')"
-              >
-                <span>人机</span>
-                <span class="soon-badge">敬请期待</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- 揭棋（当前主玩法） -->
-          <div
-            class="nav-mode-item"
-            :class="{ open: openNavMode === 'jieqi' }"
-            @mouseenter="openNavMode = 'jieqi'"
+            象棋
+          </button>
+          <button
+            class="nav-btn"
+            :class="{ active: currentView === 'jieqi' || currentView === 'game' }"
+            type="button"
+            @click="goJieqiLobby"
           >
-            <button
-              class="nav-btn mode-trigger"
-              :class="{ active: currentView === 'jieqi' || currentView === 'game' }"
-              type="button"
-              @click="goJieqiLobby"
-            >
-              <span>揭棋</span>
-              <span class="nav-caret" aria-hidden="true">▾</span>
-            </button>
-            <div class="nav-dropdown" role="menu">
-              <button
-                v-if="!isMatching"
-                class="nav-sub-item"
-                type="button"
-                role="menuitem"
-                :disabled="hasActiveRoom"
-                @click="handleStartMatch"
-              >
-                <span>匹配</span>
-              </button>
-              <button
-                v-else
-                class="nav-sub-item active"
-                type="button"
-                role="menuitem"
-                @click="handleCancelMatch"
-              >
-                <span>取消匹配 {{ matchElapsedSec }}s</span>
-              </button>
-              <button
-                class="nav-sub-item"
-                type="button"
-                role="menuitem"
-                :disabled="isMatching || isPreloadingAssets"
-                @click="handleEnterPvEReadyRoom"
-              >
-                <span>人机</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- 翻翻棋（敬请期待） -->
-          <div
-            class="nav-mode-item"
-            :class="{ open: openNavMode === 'banqi' }"
-            @mouseenter="openNavMode = 'banqi'"
+            揭棋
+          </button>
+          <button
+            class="nav-btn"
+            :class="{ active: currentView === 'banqi' }"
+            type="button"
+            @click="goBanqiLobby"
           >
-            <button
-              class="nav-btn mode-trigger"
-              type="button"
-              @click="toggleNavMode('banqi')"
-            >
-              <span>翻翻棋</span>
-              <span class="nav-caret" aria-hidden="true">▾</span>
-            </button>
-            <div class="nav-dropdown" role="menu">
-              <button
-                class="nav-sub-item soon"
-                type="button"
-                role="menuitem"
-                @click="handleComingSoon('翻翻棋', '匹配')"
-              >
-                <span>匹配</span>
-                <span class="soon-badge">敬请期待</span>
-              </button>
-              <button
-                class="nav-sub-item soon"
-                type="button"
-                role="menuitem"
-                @click="handleComingSoon('翻翻棋', '人机')"
-              >
-                <span>人机</span>
-                <span class="soon-badge">敬请期待</span>
-              </button>
-            </div>
-          </div>
+            翻翻棋
+          </button>
         </nav>
       </div>
 
@@ -3036,60 +3002,8 @@ onBeforeUnmount(() => {
         <span v-if="isMatching" class="nav-hint">
           预计 {{ matchEstimatedSec }}s
         </span>
-        <button
-          class="icon-btn"
-          :title="theme === 'dark' ? '切换浅色' : '切换深色'"
-          :aria-label="theme === 'dark' ? '切换浅色' : '切换深色'"
-          @click="toggleTheme"
-        >
-          <svg
-            v-if="theme === 'dark'"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <circle cx="12" cy="12" r="4" />
-            <path
-              d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
-            />
-          </svg>
-          <svg
-            v-else
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-          </svg>
-        </button>
 
-        <button
-          class="icon-btn"
-          :class="{ active: sidebarVisible }"
-          :title="sidebarVisible ? '隐藏侧栏' : '显示侧栏'"
-          :aria-label="sidebarVisible ? '隐藏侧栏' : '显示侧栏'"
-          @click="toggleSidebar"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <rect x="3" y="4" width="18" height="16" rx="2" />
-            <line x1="15" y1="4" x2="15" y2="20" />
-          </svg>
-        </button>
-
-        <!-- Top-right circular user avatar + Bilibili-style hover-zoom popover card -->
+        <!-- Circular user avatar + hover-zoom popover card (to the left of theme toggle) -->
         <div
           ref="accountWrapRef"
           class="nav-account-wrap"
@@ -3504,6 +3418,59 @@ onBeforeUnmount(() => {
             </div>
           </Transition>
         </div>
+
+        <button
+          class="icon-btn"
+          :title="theme === 'dark' ? '切换浅色' : '切换深色'"
+          :aria-label="theme === 'dark' ? '切换浅色' : '切换深色'"
+          @click="toggleTheme"
+        >
+          <svg
+            v-if="theme === 'dark'"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="12" r="4" />
+            <path
+              d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
+            />
+          </svg>
+          <svg
+            v-else
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </button>
+
+        <button
+          class="icon-btn"
+          :class="{ active: sidebarVisible }"
+          :title="sidebarVisible ? '隐藏侧栏' : '显示侧栏'"
+          :aria-label="sidebarVisible ? '隐藏侧栏' : '显示侧栏'"
+          @click="toggleSidebar"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <line x1="15" y1="4" x2="15" y2="20" />
+          </svg>
+        </button>
       </div>
     </header>
 
@@ -3561,52 +3528,123 @@ onBeforeUnmount(() => {
 
     <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
 
-    <!-- Flagship minimalist homepage (inspired by ref/5.png & ref/6.png) -->
+    <!-- Flagship minimalist homepage displaying all 3 game modes -->
     <section
       v-if="currentView === 'home' && !isFullscreen"
       class="home-stage"
-      @click.self="activeDrawer = null; openNavMode = null"
+      @click.self="activeDrawer = null"
     >
       <div class="home-aurora-ribs" aria-hidden="true" />
       <div class="home-flagship">
         <div class="home-center-hero">
-          <h1 class="home-flagship-title">楚汉揭棋</h1>
-          <p class="home-flagship-slogan">方寸之间，智胜千里</p>
+          <h1 class="home-flagship-title">Xiangqi Arena</h1>
+          <p class="home-flagship-slogan">多棋类在线对弈平台</p>
 
-          <button
-            class="home-pill-cta"
-            type="button"
-            @click="goJieqiLobby"
-          >
-            <span>进入揭棋</span>
-          </button>
+          <div class="home-modes-grid">
+            <!-- 象棋（敬请期待） -->
+            <button
+              type="button"
+              class="home-mode-card is-soon"
+              @click="goXiangqiLobby"
+            >
+              <div class="home-mode-head">
+                <span class="home-mode-name">象棋</span>
+                <span class="home-mode-badge soon">敬请期待</span>
+              </div>
+              <p class="home-mode-desc">经典楚河汉界，明子对弈</p>
+              <span class="home-mode-action">即将上线</span>
+            </button>
+
+            <!-- 揭棋（已开放） -->
+            <button
+              type="button"
+              class="home-mode-card is-active"
+              @click="goJieqiLobby"
+            >
+              <div class="home-mode-head">
+                <span class="home-mode-name">揭棋</span>
+                <span class="home-mode-badge live">已开放</span>
+              </div>
+              <p class="home-mode-desc">暗子藏锋，落子见真章</p>
+              <span class="home-mode-action primary">进入揭棋 ›</span>
+            </button>
+
+            <!-- 翻翻棋（敬请期待） -->
+            <button
+              type="button"
+              class="home-mode-card is-soon"
+              @click="goBanqiLobby"
+            >
+              <div class="home-mode-head">
+                <span class="home-mode-name">翻翻棋</span>
+                <span class="home-mode-badge soon">敬请期待</span>
+              </div>
+              <p class="home-mode-desc">半盘翻子，轻快节奏对局</p>
+              <span class="home-mode-action">即将上线</span>
+            </button>
+          </div>
 
           <div class="home-sub-meta">
-            <span>Xiangqi Arena</span>
-            <span class="home-meta-dot">·</span>
             <button
               class="home-quick-link"
               type="button"
               :disabled="isPreloadingAssets"
               @click="handleEnterPvEReadyRoom"
             >
-              快速人机对弈 ›
+              快速揭棋人机对弈 ›
             </button>
           </div>
         </div>
 
         <footer class="home-bottom-strip">
           <div class="home-pillars">
-            <span class="home-pillar">迷雾博弈</span>
-            <span class="home-pillar-sep">·</span>
-            <span class="home-pillar">揭棋引擎</span>
-            <span class="home-pillar-sep">·</span>
-            <span class="home-pillar">复盘分析</span>
+            <span class="home-pillar">人机切磋</span>
             <span class="home-pillar-sep">·</span>
             <span class="home-pillar">实时匹配</span>
+            <span class="home-pillar-sep">·</span>
+            <span class="home-pillar">好友约战</span>
+            <span class="home-pillar-sep">·</span>
+            <span class="home-pillar">复盘分析</span>
           </div>
-          <div class="home-footnote">东方传统棋艺 · 现代在线竞技平台</div>
+          <div class="home-footnote">传统棋艺 · 在线对弈</div>
         </footer>
+      </div>
+    </section>
+
+    <!-- Coming-soon mode intermediate lobby (象棋 / 翻翻棋) -->
+    <section
+      v-if="(currentView === 'xiangqi' || currentView === 'banqi') && !isFullscreen"
+      class="jieqi-lobby-stage"
+      @click.self="activeDrawer = null"
+    >
+      <div class="coming-soon-lobby">
+        <span class="coming-soon-pill">敬请期待</span>
+        <h1 class="jieqi-lobby-title">
+          {{ currentView === 'xiangqi' ? '中国象棋' : '翻翻棋' }}
+        </h1>
+        <p class="coming-soon-desc">
+          {{
+            currentView === 'xiangqi'
+              ? '传统明子象棋玩法正在打磨中，将支持在线排位、人机对弈与复盘分析。'
+              : '轻快翻翻棋玩法正在开发中，敬请期待后续版本开放。'
+          }}
+        </p>
+        <div class="coming-soon-actions">
+          <button
+            class="jieqi-card-cta primary"
+            type="button"
+            @click="goJieqiLobby"
+          >
+            前往揭棋大厅
+          </button>
+          <button
+            class="jieqi-card-cta"
+            type="button"
+            @click="goHome"
+          >
+            返回首页
+          </button>
+        </div>
       </div>
     </section>
 
@@ -3614,12 +3652,12 @@ onBeforeUnmount(() => {
     <section
       v-if="currentView === 'jieqi' && !isFullscreen"
       class="jieqi-lobby-stage"
-      @click.self="activeDrawer = null; openNavMode = null"
+      @click.self="activeDrawer = null"
     >
       <div class="jieqi-lobby-inner">
         <header class="jieqi-lobby-header">
           <h1 class="jieqi-lobby-title">揭棋大厅</h1>
-          <p class="jieqi-lobby-sub">迷雾暗子交锋，落子无悔</p>
+          <p class="jieqi-lobby-sub">暗子藏锋，落子见真章</p>
         </header>
 
         <div class="jieqi-mode-grid">
@@ -3684,7 +3722,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="jieqi-pill-btn"
                   :class="{ active: preferredPvESide === Side.RED }"
-                  @click="preferredPvESide = Side.RED"
+                  @click="selectPreferredSide(Side.RED)"
                 >
                   执红
                 </button>
@@ -3692,7 +3730,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="jieqi-pill-btn"
                   :class="{ active: preferredPvESide === Side.BLACK }"
-                  @click="preferredPvESide = Side.BLACK"
+                  @click="selectPreferredSide(Side.BLACK)"
                 >
                   执黑
                 </button>
@@ -3835,7 +3873,7 @@ onBeforeUnmount(() => {
     <main
       v-show="currentView === 'game' || isFullscreen"
       class="stage-wrap"
-      @click.self="activeDrawer = null; openNavMode = null"
+      @click.self="activeDrawer = null"
     >
       <div class="stage-play-area">
         <div class="board-column">
@@ -4067,7 +4105,7 @@ onBeforeUnmount(() => {
                 class="ghost-btn"
                 type="button"
                 :disabled="replayStepIndex <= 0"
-                @click="setReplayStep(0)"
+                @click="setReplayStep(0, false)"
               >
                 首步
               </button>
@@ -4075,7 +4113,7 @@ onBeforeUnmount(() => {
                 class="ghost-btn"
                 type="button"
                 :disabled="replayStepIndex <= 0"
-                @click="setReplayStep(replayStepIndex - 1)"
+                @click="setReplayStep(replayStepIndex - 1, true)"
               >
                 上一步
               </button>
@@ -4088,6 +4126,7 @@ onBeforeUnmount(() => {
                 @input="
                   setReplayStep(
                     Number(($event.target as HTMLInputElement).value),
+                    false,
                   )
                 "
               />
@@ -4095,7 +4134,7 @@ onBeforeUnmount(() => {
                 class="ghost-btn"
                 type="button"
                 :disabled="replayStepIndex >= activeReplay.frames.length - 1"
-                @click="setReplayStep(replayStepIndex + 1)"
+                @click="setReplayStep(replayStepIndex + 1, true)"
               >
                 下一步
               </button>
@@ -4103,7 +4142,7 @@ onBeforeUnmount(() => {
                 class="ghost-btn"
                 type="button"
                 :disabled="replayStepIndex >= activeReplay.frames.length - 1"
-                @click="setReplayStep(activeReplay.frames.length - 1)"
+                @click="setReplayStep(activeReplay.frames.length - 1, false)"
               >
                 末步
               </button>
@@ -4121,23 +4160,8 @@ onBeforeUnmount(() => {
                     胜率：<strong>{{ Math.round(currentReplayAnalysis.winrateEstimate * 100) }}%</strong>
                   </span>
                 </template>
-                <span v-else class="muted-text">
-                  点击右侧按钮由 AI 评估当前局面最优解（金色箭头标示）
-                </span>
               </div>
               <div class="replay-analysis-btns">
-                <button
-                  class="ghost-btn"
-                  type="button"
-                  :disabled="
-                    isAnalyzingStep ||
-                    isBatchAnalyzing ||
-                    replayStepIndex >= activeReplay.frames.length - 1
-                  "
-                  @click="analyzeCurrentReplayStep"
-                >
-                  {{ isAnalyzingStep ? '分析中…' : '分析当前步' }}
-                </button>
                 <button
                   v-if="!isBatchAnalyzing"
                   class="solid-btn compact"
@@ -4145,7 +4169,7 @@ onBeforeUnmount(() => {
                   :disabled="isAnalyzingStep"
                   @click="analyzeWholeReplay"
                 >
-                  逐手分析整局
+                  分析全局
                 </button>
                 <button
                   v-else
@@ -4177,10 +4201,34 @@ onBeforeUnmount(() => {
 
           <div class="toolbar-divider" />
 
+          <div class="difficulty-group" role="group" aria-label="执子选择">
+            <span class="toolbar-group-label">执子</span>
+            <button
+              class="diff-pill"
+              :class="{ active: preferredPvESide === Side.RED }"
+              type="button"
+              title="下次新对局执红先手"
+              @click="selectPreferredSide(Side.RED)"
+            >
+              执红
+            </button>
+            <button
+              class="diff-pill"
+              :class="{ active: preferredPvESide === Side.BLACK }"
+              type="button"
+              title="下次新对局执黑后手"
+              @click="selectPreferredSide(Side.BLACK)"
+            >
+              执黑
+            </button>
+          </div>
+
+          <div class="toolbar-divider" />
+
           <button
             class="tool-btn"
             :disabled="isMatching"
-            title="按当前难度开始新的人机对局"
+            title="按当前难度与执子设置开始新的人机对局"
             @click="handleNewPvEGame"
           >
             <svg
@@ -4216,31 +4264,6 @@ onBeforeUnmount(() => {
               <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
             </svg>
             <span>悔棋</span>
-          </button>
-
-          <button
-            class="tool-btn"
-            :class="{ active: preferredPvESide === Side.BLACK }"
-            :disabled="isMatching || isPreloadingAssets"
-            :title="
-              preferredPvESide === Side.RED
-                ? '切换先后手（当前：执红先手）'
-                : '切换先后手（当前：执黑后手）'
-            "
-            @click="handleTogglePreferredSide"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M7 16V4m0 0L3 8m4-4l4 4" />
-              <path d="M17 8v12m0 0l4-4m-4 4l-4-4" />
-            </svg>
-            <span>{{ preferredPvESide === Side.RED ? '执红' : '执黑' }}</span>
           </button>
 
           <div ref="aiSkinPickerRef" class="ai-skin-wrap">
@@ -4609,7 +4632,7 @@ onBeforeUnmount(() => {
                   : activeDrawer === 'chat'
                     ? '聊天'
                     : activeDrawer === 'replay'
-                      ? '复盘分析（近 10 局）'
+                      ? '复盘分析'
                       : '积分商城'
           }}
         </span>
@@ -4768,8 +4791,26 @@ onBeforeUnmount(() => {
 
       <!-- Replay analysis drawer -->
       <div v-else-if="activeDrawer === 'replay'" class="drawer-body">
+        <div class="drawer-toolbar">
+          <span class="muted-text">支持回放与导入 JSON 棋谱</span>
+          <button
+            class="ghost-btn"
+            type="button"
+            :disabled="isInPlayingMatch"
+            @click="triggerReplayImport"
+          >
+            导入棋谱
+          </button>
+          <input
+            ref="replayFileInputRef"
+            type="file"
+            accept=".json,application/json"
+            class="sr-only-input"
+            @change="handleReplayFileChange"
+          />
+        </div>
         <p class="drawer-desc">
-          系统自动保存您最近 10 局对局记录，点击任意对局即可在棋盘回放并调用 AI 逐手分析最优解。
+          系统自动保存您最近 10 局对局记录，点击任意对局或导入本地棋谱即可在棋盘回放并调用 AI 分析全局。
         </p>
         <div v-if="!savedReplays.length" class="empty-cell">
           暂无已保存的对局，完成一局后将自动归档
@@ -4873,7 +4914,7 @@ onBeforeUnmount(() => {
                 class="ghost-btn"
                 @click="handleEquipSkin(item.skin_id)"
               >
-                装备
+                使用
               </button>
               <button
                 v-else
@@ -5018,100 +5059,6 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
-.nav-mode-item {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
-.mode-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.nav-caret {
-  font-size: 10px;
-  opacity: 0.7;
-  line-height: 1;
-}
-
-.nav-dropdown {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  min-width: 132px;
-  padding: 5px;
-  border-radius: 8px;
-  background: var(--bg-drawer);
-  border: 1px solid var(--border-subtle);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
-  backdrop-filter: blur(12px);
-  display: none;
-  flex-direction: column;
-  gap: 2px;
-  z-index: 40;
-}
-
-.nav-mode-item.open .nav-dropdown {
-  display: flex;
-}
-
-.nav-dropdown::before {
-  content: '';
-  position: absolute;
-  top: -8px;
-  left: 0;
-  right: 0;
-  height: 8px;
-}
-
-.nav-sub-item {
-  width: 100%;
-  height: 30px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-primary);
-  font-size: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  cursor: pointer;
-  white-space: nowrap;
-  text-align: left;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-
-.nav-sub-item:hover:not(:disabled) {
-  background: var(--bg-hover);
-}
-
-.nav-sub-item.active {
-  background: var(--bg-active);
-  font-weight: 500;
-}
-
-.nav-sub-item.soon {
-  color: var(--text-secondary);
-}
-
-.nav-sub-item:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.soon-badge {
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--bg-hover);
-  color: var(--text-muted);
-  border: 1px solid var(--border-subtle);
-}
-
 .nav-btn {
   height: 30px;
   padding: 0 12px;
@@ -5181,7 +5128,7 @@ onBeforeUnmount(() => {
   color: var(--icon-hover);
 }
 
-/* Top-right circular user avatar + Bilibili-style hover-zoom popover */
+/* Circular user avatar + hover-zoom popover (left of theme toggle) */
 .nav-account-wrap {
   --popover-w: 296px;
   position: relative;
@@ -5190,7 +5137,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   width: 34px;
   height: 34px;
-  margin-left: 4px;
+  margin-right: 4px;
   z-index: 60;
 }
 
@@ -5725,38 +5672,168 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
-.home-pill-cta {
-  height: 52px;
-  min-width: 210px;
-  padding: 0 36px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(246, 247, 250, 0.94);
-  color: #12151c;
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: 0.1em;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.home-modes-grid {
+  width: min(760px, 100%);
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.home-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.045);
+  backdrop-filter: blur(10px);
+  color: var(--text-primary);
+  text-align: left;
   cursor: pointer;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.26);
   transition:
     transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.2s ease,
-    background-color 0.18s ease;
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    box-shadow 0.2s ease;
 }
 
-.app-root[data-theme='light'] .home-pill-cta {
-  background: #171b24;
-  color: #f7f8fa;
-  border-color: transparent;
-  box-shadow: 0 14px 32px rgba(20, 28, 44, 0.22);
+.app-root[data-theme='light'] .home-mode-card {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(15, 23, 42, 0.09);
 }
 
-.home-pill-cta:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.32);
+.home-mode-card.is-active {
+  border-color: rgba(214, 177, 112, 0.55);
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
+}
+
+.app-root[data-theme='light'] .home-mode-card.is-active {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(164, 118, 48, 0.45);
+  box-shadow: 0 14px 30px rgba(20, 28, 44, 0.1);
+}
+
+.home-mode-card.is-active:hover {
+  transform: translateY(-3px);
+  border-color: rgba(214, 177, 112, 0.85);
+}
+
+.home-mode-card.is-soon {
+  opacity: 0.76;
+}
+
+.home-mode-card.is-soon:hover {
+  opacity: 0.92;
+  transform: translateY(-1px);
+  border-color: var(--border-strong);
+}
+
+.home-mode-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.home-mode-name {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-primary);
+}
+
+.home-mode-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
+.home-mode-badge.live {
+  background: rgba(214, 177, 112, 0.18);
+  border-color: rgba(214, 177, 112, 0.5);
+  color: #e2c286;
+}
+
+.app-root[data-theme='light'] .home-mode-badge.live {
+  background: rgba(164, 118, 48, 0.12);
+  border-color: rgba(164, 118, 48, 0.35);
+  color: #8a5e1e;
+}
+
+.home-mode-badge.soon {
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.home-mode-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.home-mode-action {
+  margin-top: 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.home-mode-action.primary {
+  color: var(--text-primary);
+}
+
+.coming-soon-lobby {
+  width: min(460px, 100%);
+  padding: 36px 28px;
+  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.coming-soon-pill {
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.coming-soon-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+.coming-soon-actions {
+  margin-top: 8px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.coming-soon-actions .jieqi-card-cta {
+  width: auto;
+  min-width: 124px;
+  padding: 0 20px;
 }
 
 .home-sub-meta {
@@ -7116,8 +7193,56 @@ onBeforeUnmount(() => {
 .replay-slider {
   flex: 1;
   min-width: 60px;
-  accent-color: #c89f5c;
+  height: 18px;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
   cursor: pointer;
+}
+
+.replay-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.replay-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+.replay-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.42);
+}
+
+.replay-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.replay-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+.replay-slider::-moz-range-thumb:hover {
+  transform: scale(1.12);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.42);
 }
 
 .replay-bar-analysis {
@@ -7573,9 +7698,34 @@ onBeforeUnmount(() => {
   margin-top: 2px;
 }
 
+.shop-action {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  min-width: 56px;
+}
+
+.shop-action .ghost-btn,
+.shop-action .solid-btn.compact {
+  min-width: 52px;
+  height: 28px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .equipped-text {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 @media (max-width: 780px) {
@@ -7598,9 +7748,6 @@ onBeforeUnmount(() => {
     padding: 0 8px;
     font-size: 12px;
   }
-  .nav-dropdown {
-    max-width: calc(100vw - 24px);
-  }
   .nav-account-wrap {
     --popover-w: min(296px, calc(100vw - 20px));
   }
@@ -7615,6 +7762,10 @@ onBeforeUnmount(() => {
   }
   .home-stage {
     padding: 20px 16px 84px 16px;
+  }
+  .home-modes-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
   }
   .jieqi-lobby-stage {
     padding: 20px 14px 86px 14px;
