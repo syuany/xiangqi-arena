@@ -220,7 +220,7 @@ func (s *Server) runBotLoop(ctx context.Context, runner *botRunner, roomID strin
 		thinkStart := time.Now()
 		targetDelay := s.nextBotThinkDelay()
 
-		// 优先调用真实 C++ 揭棋 AI 引擎（严格仅接收脱敏快照），失败或未挂载时回退本地兜底策略。
+		// 优先调用揭棋 AI 引擎（如 PikaJieQi，严格仅接收脱敏快照），失败或未挂载时回退本地兜底策略。
 		var candidates []rpc.Move
 		if s.ai != nil {
 			budgetMs, workers := s.aiSearchParams(difficulty)

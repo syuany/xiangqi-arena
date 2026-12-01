@@ -17,7 +17,6 @@ readonly PROTO_FILES=(
   "client/battle.proto"
   "client/shop.proto"
   "internal/battle_service.proto"
-  "internal/ai_service.proto"
 )
 
 err() {

@@ -1,19 +1,16 @@
 package rpc
 
-import (
-	"context"
-	"errors"
-)
+import "context"
 
-// AIDifficulty represents the search strength tier of the C++ Jieqi AI engine.
+// AIDifficulty represents the search strength tier of the Jieqi AI engine.
 type AIDifficulty int32
 
 const (
-	// AIDifficultyEasy uses shallow search with mild top-K move randomization.
+	// AIDifficultyEasy uses shallow search with mild move randomization.
 	AIDifficultyEasy AIDifficulty = 1
-	// AIDifficultyMedium uses iterative-deepening Alpha-Beta with quiescence and TT.
+	// AIDifficultyMedium uses balanced search depth and time budget.
 	AIDifficultyMedium AIDifficulty = 2
-	// AIDifficultyMaster uses multi-threaded determinized information-set search.
+	// AIDifficultyMaster uses deep multi-threaded search.
 	AIDifficultyMaster AIDifficulty = 3
 )
 
@@ -36,52 +33,10 @@ type AIMoveResult struct {
 	ElapsedMs       int32   `json:"elapsed_ms"`
 }
 
-// AIBackend abstracts Go Gateway calls to the C++ Jieqi AI engine:
-// - SubprocessBattleClient routes via the local C++ battle_bridge process;
-// - GRPCAIClient routes via gRPC to the Linux C++ ai_server (:50052).
+// AIBackend abstracts Go Gateway calls to the Jieqi AI engine
+// (primarily PikafishAIClient backed by PikaJieQi over UCI).
 type AIBackend interface {
 	Target() string
 	ComputeAIMove(ctx context.Context, req AIMoveRequest) (*AIMoveResult, error)
 	Close() error
-}
-
-// ComputeAIMove invokes the C++ SearchEngine inside battle_bridge using the
-// room's sanitized FullSnapshotFor(0) view (never exposes hidden identities).
-func (c *SubprocessBattleClient) ComputeAIMove(ctx context.Context, req AIMoveRequest) (*AIMoveResult, error) {
-	if req.RoomID == "" {
-		return nil, errors.New("room_id is required for bridge ComputeAIMove")
-	}
-	diff := req.Difficulty
-	if diff < AIDifficultyEasy || diff > AIDifficultyMaster {
-		diff = AIDifficultyMedium
-	}
-	budget := req.TimeBudgetMs
-	if budget <= 0 {
-		budget = 800
-	}
-	payload := map[string]any{
-		"op":             "compute_ai_move",
-		"room_id":        req.RoomID,
-		"ai_side":        int32(req.AISide),
-		"difficulty":     int32(diff),
-		"time_budget_ms": budget,
-	}
-	if req.WorkerThreads > 0 {
-		payload["worker_threads"] = req.WorkerThreads
-	}
-
-	resp, err := c.call(ctx, payload)
-	if err != nil {
-		return nil, err
-	}
-	return &AIMoveResult{
-		BestMove: Move{
-			From: Position{Row: resp.FromRow, Col: resp.FromCol},
-			To:   Position{Row: resp.ToRow, Col: resp.ToCol},
-		},
-		WinrateEstimate: resp.WinrateEstimate,
-		SearchDepth:     resp.SearchDepth,
-		NodesSearched:   resp.NodesSearched,
-		ElapsedMs:       resp.ElapsedMs,
-	}, nil
 }

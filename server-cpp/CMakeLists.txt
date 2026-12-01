@@ -75,24 +75,7 @@ target_link_libraries(xiangqi_engine PUBLIC Threads::Threads)
 xiangqi_apply_warnings(xiangqi_engine)
 
 # ---------------------------------------------------------------------------
-# 2. Pure C++20 Imperfect-Information Jieqi AI Search Engine (跨平台静态库)
-# ---------------------------------------------------------------------------
-add_library(xiangqi_ai STATIC
-  ai/src/zobrist.cc
-  ai/src/search_engine.cc
-)
-target_include_directories(xiangqi_ai PUBLIC
-  common/include
-  ai/include
-)
-target_link_libraries(xiangqi_ai PUBLIC
-  xiangqi_engine
-  Threads::Threads
-)
-xiangqi_apply_warnings(xiangqi_ai)
-
-# ---------------------------------------------------------------------------
-# 3. Cross-Platform Battle Room State Machine & Std Timer Scheduler
+# 2. Cross-Platform Battle Room State Machine & Std Timer Scheduler
 # ---------------------------------------------------------------------------
 add_library(xiangqi_battle STATIC
   common/src/std_timer_scheduler.cc
@@ -114,7 +97,6 @@ add_executable(battle_bridge
   battle/src/bridge_main.cc
 )
 target_link_libraries(battle_bridge PRIVATE
-  xiangqi_ai
   xiangqi_battle
   xiangqi_engine
   nlohmann_json::nlohmann_json
@@ -122,7 +104,7 @@ target_link_libraries(battle_bridge PRIVATE
 xiangqi_apply_warnings(battle_bridge)
 
 # ---------------------------------------------------------------------------
-# 4. Optional Protobuf + gRPC Generated Library (由 `make proto` 生成到 gen/)
+# 3. Optional Protobuf + gRPC Generated Library (由 `make proto` 生成到 gen/)
 # ---------------------------------------------------------------------------
 set(XIANGQI_PROTO_TARGETS "")
 set(XIANGQI_HAS_GRPC_DEF OFF)
@@ -146,7 +128,7 @@ if(ENABLE_GRPC)
 endif()
 
 # ---------------------------------------------------------------------------
-# 5. Linux Battle Room Server (epoll + timerfd 时间轮 + 房间状态机 + gRPC)
+# 4. Linux Battle Room Server (epoll + timerfd 时间轮 + 房间状态机 + gRPC)
 # ---------------------------------------------------------------------------
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_library(xiangqi_linux_runtime STATIC
@@ -172,28 +154,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(battle_server PRIVATE XIANGQI_HAS_GRPC=1)
   endif()
   xiangqi_apply_warnings(battle_server)
-
-  add_executable(ai_server
-    ai/src/ai_service.cc
-    ai/src/main.cc
-  )
-  target_include_directories(ai_server PRIVATE ai/include)
-  target_link_libraries(ai_server PRIVATE
-    xiangqi_ai
-    xiangqi_engine
-    spdlog::spdlog_header_only
-    ${XIANGQI_PROTO_TARGETS}
-  )
-  if(XIANGQI_HAS_GRPC_DEF)
-    target_compile_definitions(ai_server PRIVATE XIANGQI_HAS_GRPC=1)
-  endif()
-  xiangqi_apply_warnings(ai_server)
 else()
-  message(STATUS "Non-Linux host detected: skipping Linux epoll/timerfd battle_server & ai_server targets. xiangqi_engine, xiangqi_battle, battle_bridge & tests remain enabled.")
+  message(STATUS "Non-Linux host detected: skipping Linux epoll/timerfd battle_server target. xiangqi_engine, xiangqi_battle, battle_bridge & tests remain enabled.")
 endif()
 
 # ---------------------------------------------------------------------------
-# 6. Unit Tests (GoogleTest)
+# 5. Unit Tests (GoogleTest)
 # ---------------------------------------------------------------------------
 if(BUILD_TESTING)
   add_executable(jieqi_logic_test tests/jieqi_logic_test.cc)
@@ -212,16 +178,6 @@ if(BUILD_TESTING)
   )
   xiangqi_apply_warnings(room_manager_test)
   add_test(NAME room_manager_test COMMAND room_manager_test)
-
-  add_executable(ai_engine_test tests/ai_engine_test.cc)
-  target_link_libraries(ai_engine_test PRIVATE
-    xiangqi_ai
-    xiangqi_battle
-    xiangqi_engine
-    GTest::gtest_main
-  )
-  xiangqi_apply_warnings(ai_engine_test)
-  add_test(NAME ai_engine_test COMMAND ai_engine_test)
 
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(timing_wheel_test tests/timing_wheel_test.cc)

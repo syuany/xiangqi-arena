@@ -6,7 +6,7 @@
 
 - **Go + C++ 工业级微服务分层**
   - **Go 接入与业务层**：Gateway（WebSocket 长连接 / 心跳 / 顶号踢人）、Match（ELO 动态扩圈 + AI 机器人兜底）、Lobby（鉴权 / Redis PubSub 聊天 / 排行榜 / 异步大模型复盘）、Shop（积分钱包 / 皮肤商城 / 分布式锁与幂等扣款）。
-  - **C++20 Linux 核心战斗与计算层**：Battle 房间服（gRPC + Linux `epoll`/`timerfd` 时间轮读秒 + 状态机 + 断线快照）、ChessAI 引擎（Alpha-Beta / ISMCTS + Zobrist 置换表 + 多线程搜索）。
+  - **C++20 Linux 核心战斗层**：Battle 房间服（gRPC + Linux `epoll`/`timerfd` 时间轮读秒 + 状态机 + 断线快照 + `GameLogic` 揭棋规则与防透视权威校验）；AI 后端对接开源 **PikaJieQi**（Pikafish 揭棋引擎，UCI 协议桥接）。
 - **揭棋服务端绝对权威 & 防透视（Fog of War）**：所有暗子真实身份仅驻留 C++ 房间服内存，下发快照统一脱敏为 `PIECE_HIDDEN`，仅在合法翻子/走子校验通过后广播翻开结果。
 - **Linux 工程化与可观测性**：`sysctl` 内核调优、systemd 守护、Docker Compose + Nginx（WS 反代）+ Prometheus/Grafana、Go 并发压测机器人、`perf` + FlameGraph / `pprof` / ASan 剖析指南。
 
@@ -20,7 +20,7 @@ xiangqi-arena/
 │   ├── client/            # H5 <-> Gateway WebSocket 协议
 │   └── internal/          # Go <-> C++ 内部 gRPC 服务协议
 ├── server-go/             # Go 业务与接入层 (gateway / match / lobby / shop / loadtest)
-├── server-cpp/            # C++20 核心战斗引擎、Linux 房间服与揭棋 AI 引擎
+├── server-cpp/            # C++20 核心规则引擎与 Linux Battle 房间服
 ├── web-client/            # H5 前端骨架 (Vue 3 + TypeScript + Vite + Canvas)
 ├── deploy/                # Docker Compose / MySQL DDL / Nginx / Prometheus / Linux 调优
 └── scripts/               # Linux 依赖安装与 Protobuf 代码生成脚本
@@ -66,7 +66,7 @@ xiangqi-arena/
 
 - **揭棋 AI 引擎 — PikaJieQi / Pikafish**
   - 来源：[Pikafish](https://github.com/official-pikafish/Pikafish) 及其揭棋分支 PikaJieQi（基于 Stockfish / NNUE 架构的中国象棋与揭棋开源引擎，GPL-3.0 许可）。
-  - 用途：作为高强度揭棋对弈与复盘分析的可选后端 AI 引擎（通过 UCI/管道桥接调用，未启用时自动回退至本项目自研 C++20 Alpha-Beta / ISMCTS 引擎）。
+  - 用途：作为高强度揭棋对弈与复盘分析的 AI 引擎后端（通过 UCI/管道桥接调用；开发测试环境未配置二进制时自动回退内置轻量兜底策略）。
 - **棋类实录音效 — Lichess (`lila`)**
   - 来源：[lichess-org/lila](https://github.com/lichess-org/lila/tree/master/public/sound)（`lisp` 与 `standard` 主题音效包）。
   - 用途：用于落子、吃子、选中、翻棋、将军提醒及终局胜负的实木质感音效。

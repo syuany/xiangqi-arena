@@ -239,7 +239,7 @@ func WithEstimatedWaitSec(sec int32) ServerOption {
 	}
 }
 
-// WithAIBackend 注入 C++ 揭棋 AI 后端（battle_bridge 或 Linux gRPC ai_server）。
+// WithAIBackend 注入揭棋 AI 后端（如 PikaJieQi / PikafishAIClient）。
 func WithAIBackend(ai rpc.AIBackend) ServerOption {
 	return func(s *Server) {
 		if ai != nil {
@@ -404,12 +404,6 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 	if s.replays == nil {
 		if rec, err := replay.NewRecorder(""); err == nil {
 			s.replays = rec
-		}
-	}
-	// 当 BattleBackend 本身同时实现 AIBackend（如 SubprocessBattleClient）时自动复用。
-	if s.ai == nil && battle != nil {
-		if aiBackend, ok := battle.(rpc.AIBackend); ok {
-			s.ai = aiBackend
 		}
 	}
 

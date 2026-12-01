@@ -37,15 +37,11 @@ func main() {
 
 	var (
 		battleBackend rpc.BattleBackend
-		fallbackAI    rpc.AIBackend
 		aiBackend     rpc.AIBackend
 		aiClosers     []func() error
 	)
 	if strings.EqualFold(cfg.BattleBackend, "grpc") {
 		battleBackend = rpc.NewGRPCBattleClient(cfg.BattleGRPC)
-		grpcAI := rpc.NewGRPCAIClient(cfg.AIGRPC)
-		fallbackAI = grpcAI
-		aiClosers = append(aiClosers, grpcAI.Close)
 	} else {
 		bridgeClient, err := rpc.NewSubprocessBattleClient(cfg.BattleBridgeBin)
 		if err != nil {
@@ -55,7 +51,6 @@ func main() {
 			)
 		}
 		battleBackend = bridgeClient
-		fallbackAI = bridgeClient
 	}
 	defer func() {
 		_ = battleBackend.Close()
@@ -73,33 +68,22 @@ func main() {
 		if pikafishBin != "" {
 			pikaClient, err := rpc.NewPikafishAIClient(pikafishBin)
 			if err != nil {
-				logger.Warn("failed to start Pikafish AI; falling back",
+				logger.Warn("failed to start Pikafish AI; falling back to built-in bot strategy",
 					zap.String("pikafish_bin", pikafishBin),
-					zap.String("fallback", fallbackAI.Target()),
 					zap.Error(err),
 				)
-				aiBackend = fallbackAI
 			} else {
 				logger.Info("AI engine enabled", zap.String("target", pikaClient.Target()))
 				aiBackend = pikaClient
 				aiClosers = append(aiClosers, pikaClient.Close)
 			}
 		} else {
-			logger.Info("PikaJieQi binary not found (set PIKAFISH_BIN or run scripts/build_pikafish_jieqi.sh); falling back",
-				zap.String("fallback", fallbackAI.Target()),
-			)
-			aiBackend = fallbackAI
-		}
-	case "grpc":
-		if strings.EqualFold(cfg.BattleBackend, "grpc") && fallbackAI != nil {
-			aiBackend = fallbackAI
-		} else {
-			grpcAI := rpc.NewGRPCAIClient(cfg.AIGRPC)
-			aiBackend = grpcAI
-			aiClosers = append(aiClosers, grpcAI.Close)
+			logger.Info("PikaJieQi binary not found (set PIKAFISH_BIN or run scripts/build_pikafish_jieqi.sh); using built-in fallback")
 		}
 	default:
-		aiBackend = fallbackAI
+		logger.Warn("unknown AI_BACKEND configured; using built-in fallback",
+			zap.String("ai_backend", cfg.AIBackend),
+		)
 	}
 
 	replayRecorder, err := replay.NewRecorder(cfg.ReplayDir)
@@ -215,11 +199,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	aiTarget := "builtin-fallback"
+	if aiBackend != nil {
+		aiTarget = aiBackend.Target()
+	}
+
 	go func() {
 		logger.Info("gateway listening",
 			zap.String("addr", cfg.GatewayAddr),
 			zap.String("battle", battleBackend.Target()),
-			zap.String("ai", aiBackend.Target()),
+			zap.String("ai", aiTarget),
 			zap.String("data_dir", cfg.DataDir),
 			zap.Strings("dev_accounts", cfg.DevAccounts),
 			zap.String("replay_dir", cfg.ReplayDir),

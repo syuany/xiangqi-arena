@@ -239,14 +239,6 @@ type bridgeRawLine struct {
 	Winner            Side           `json:"winner"`
 	Reason            GameOverReason `json:"reason"`
 	Snapshot          *RoomSnapshot  `json:"snapshot"`
-	FromRow           int32          `json:"from_row"`
-	FromCol           int32          `json:"from_col"`
-	ToRow             int32          `json:"to_row"`
-	ToCol             int32          `json:"to_col"`
-	WinrateEstimate   float32        `json:"winrate_estimate"`
-	SearchDepth       int32          `json:"search_depth"`
-	NodesSearched     int64          `json:"nodes_searched"`
-	ElapsedMs         int32          `json:"elapsed_ms"`
 }
 
 type SubprocessBattleClient struct {

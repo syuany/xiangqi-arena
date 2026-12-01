@@ -3,7 +3,7 @@
 BUILD_TYPE ?= Debug
 ENABLE_GRPC ?= ON
 
-CPP_FILES := $(shell find server-cpp/common server-cpp/engine server-cpp/battle server-cpp/ai server-cpp/tests -type f \( -name '*.h' -o -name '*.cc' \))
+CPP_FILES := $(shell find server-cpp/common server-cpp/engine server-cpp/battle server-cpp/tests -type f \( -name '*.h' -o -name '*.cc' \))
 
 help:
 	@echo "Xiangqi Arena - Build, Format & Dev Commands (Linux / WSL)"
@@ -11,7 +11,7 @@ help:
 	@echo "  make fmt          Auto-format C++ (clang-format -style=Google) & Go (gofmt -s)"
 	@echo "  make lint         Verify C++ format, Go format/vet, and TypeScript types"
 	@echo "  make build-go     Build all Go services & loadtest CLI"
-	@echo "  make build-cpp    Configure & build C++20 engine, battle & ai servers"
+	@echo "  make build-cpp    Configure & build C++20 engine & battle server"
 	@echo "  make test-cpp     Build & run C++ unit tests (with ASan in Debug)"
 	@echo "  make test-go      Run Go unit tests with race detector"
 	@echo "  make infra-up     Start MySQL, Redis, Prometheus, Grafana via Docker Compose"
