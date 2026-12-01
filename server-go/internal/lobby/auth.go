@@ -42,9 +42,13 @@ const (
 	// DefaultGuestInactiveTTL 是匿名游客档超过该时长未活跃后自动清理的默认期限（7 天）。
 	DefaultGuestInactiveTTL = 7 * 24 * time.Hour
 
-	initialUserUID int64 = 10001
-	jwtAlgorithm         = "HS256"
-	jwtType              = "JWT"
+	// CurrentUserStoreSchemaVersion 表示当前 users.json 持久化结构版本号。
+	CurrentUserStoreSchemaVersion = 1
+
+	guestNicknamePrefix       = "游客"
+	initialUserUID      int64 = 10001
+	jwtAlgorithm              = "HS256"
+	jwtType                   = "JWT"
 )
 
 var (
@@ -71,6 +75,12 @@ var (
 
 	// ErrUserNotFound 表示用户不存在。
 	ErrUserNotFound = errors.New("user not found")
+
+	// ErrNotGuestUser 表示目标账号已是正式账号，无需执行游客升级。
+	ErrNotGuestUser = errors.New("user is not a guest")
+
+	// ErrArchivedUserNotFound 表示在已删除游客归档日志中未找到目标 UID。
+	ErrArchivedUserNotFound = errors.New("archived guest user not found")
 
 	// ErrInvalidMatchID 表示对局结算时缺少有效的 match_id。
 	ErrInvalidMatchID = errors.New("invalid match id")
@@ -235,6 +245,7 @@ type PvEStats struct {
 type User struct {
 	UID              int64            `json:"uid"`
 	Nickname         string           `json:"nickname"`
+	IsGuest          bool             `json:"is_guest,omitempty"`
 	AvatarID         string           `json:"avatar_id,omitempty"`
 	ELO              int32            `json:"elo"`
 	Wins             int32            `json:"wins"`
@@ -245,6 +256,13 @@ type User struct {
 	LastActiveAt     int64            `json:"last_active_at,omitempty"`
 	RenameDate       string           `json:"rename_date,omitempty"`
 	RenameCountToday int              `json:"rename_count_today,omitempty"`
+}
+
+// DeletedGuestRecord 表示过期游客被清理前写入归档日志（JSONL）的完整用户快照。
+type DeletedGuestRecord struct {
+	DeletedAt int64  `json:"deleted_at"`
+	Reason    string `json:"reason"`
+	User      User   `json:"user"`
 }
 
 // Settlement 记录单场对局的幂等 ELO 结算结果。
@@ -266,6 +284,13 @@ type UserStoreOption func(*UserStore)
 func WithStateFile(path string) UserStoreOption {
 	return func(s *UserStore) {
 		s.stateFile = strings.TrimSpace(path)
+	}
+}
+
+// WithDeletedArchiveFile 配置过期游客清理前的 JSONL 归档日志路径。
+func WithDeletedArchiveFile(path string) UserStoreOption {
+	return func(s *UserStore) {
+		s.deletedArchiveFile = strings.TrimSpace(path)
 	}
 }
 
@@ -301,23 +326,25 @@ func WithProtectedNicknames(nicks ...string) UserStoreOption {
 }
 
 type persistedUserStore struct {
-	NextUID int64                 `json:"next_uid"`
-	Users   []User                `json:"users"`
-	Settled map[string]Settlement `json:"settled"`
+	SchemaVersion int                   `json:"schema_version,omitempty"`
+	NextUID       int64                 `json:"next_uid"`
+	Users         []User                `json:"users"`
+	Settled       map[string]Settlement `json:"settled"`
 }
 
 // UserStore 提供线程安全的玩家登录/注册、按 UID 查询与按 match_id 幂等结算能力。
 type UserStore struct {
-	mu             sync.RWMutex
-	stateFile      string
-	loadErr        error
-	nowFunc        func() time.Time
-	guestTTL       time.Duration
-	protectedNicks map[string]struct{}
-	nextUID        int64
-	byUID          map[int64]*User
-	byNickname     map[string]int64
-	settled        map[string]Settlement
+	mu                 sync.RWMutex
+	stateFile          string
+	deletedArchiveFile string
+	loadErr            error
+	nowFunc            func() time.Time
+	guestTTL           time.Duration
+	protectedNicks     map[string]struct{}
+	nextUID            int64
+	byUID              map[int64]*User
+	byNickname         map[string]int64
+	settled            map[string]Settlement
 }
 
 // NewUserStore 创建一个用户存储实例；配置 WithStateFile 时启动自动加载历史档案。
@@ -335,6 +362,9 @@ func NewUserStore(opts ...UserStoreOption) *UserStore {
 		if opt != nil {
 			opt(s)
 		}
+	}
+	if s.stateFile != "" && s.deletedArchiveFile == "" {
+		s.deletedArchiveFile = filepath.Join(filepath.Dir(s.stateFile), "deleted_guests.jsonl")
 	}
 	if s.stateFile != "" {
 		s.loadErr = s.loadFromDisk()
@@ -361,6 +391,11 @@ func (s *UserStore) AllUsers() []User {
 	return out
 }
 
+// IsGuestNickname 判断昵称是否以匿名游客前缀开头。
+func IsGuestNickname(nickname string) bool {
+	return strings.HasPrefix(strings.TrimSpace(nickname), guestNicknamePrefix)
+}
+
 func (s *UserStore) loadFromDisk() error {
 	raw, err := os.ReadFile(s.stateFile)
 	if err != nil {
@@ -379,6 +414,7 @@ func (s *UserStore) loadFromDisk() error {
 	if st.NextUID > s.nextUID {
 		s.nextUID = st.NextUID
 	}
+	migrated := st.SchemaVersion < CurrentUserStoreSchemaVersion
 	now := s.nowFunc()
 	nowMs := now.UnixMilli()
 	pruned := false
@@ -387,6 +423,9 @@ func (s *UserStore) loadFromDisk() error {
 			continue
 		}
 		cp := u
+		if migrated {
+			cp.IsGuest = IsGuestNickname(cp.Nickname) && !s.isProtectedNickLocked(cp.Nickname)
+		}
 		if cp.ELO <= 0 {
 			cp.ELO = match.DefaultELO
 		}
@@ -397,8 +436,10 @@ func (s *UserStore) loadFromDisk() error {
 			s.nextUID = cp.UID + 1
 		}
 		if s.isExpiredGuestLocked(&cp, now) {
-			pruned = true
-			continue
+			if err := s.archiveDeletedGuestLocked(cp, now, "inactive_ttl_load"); err == nil {
+				pruned = true
+				continue
+			}
 		}
 		s.byUID[cp.UID] = &cp
 		if cp.Nickname != "" {
@@ -412,7 +453,7 @@ func (s *UserStore) loadFromDisk() error {
 			s.settled[matchID] = settlement
 		}
 	}
-	if pruned {
+	if pruned || migrated {
 		_ = s.persistLocked()
 	}
 	return nil
@@ -427,13 +468,47 @@ func (s *UserStore) isProtectedNickLocked(nickname string) bool {
 }
 
 func (s *UserStore) isExpiredGuestLocked(u *User, now time.Time) bool {
-	if u == nil || s.guestTTL <= 0 || u.LastActiveAt <= 0 {
+	if u == nil || !u.IsGuest || s.guestTTL <= 0 || u.LastActiveAt <= 0 {
 		return false
 	}
 	if s.isProtectedNickLocked(u.Nickname) {
 		return false
 	}
 	return now.Sub(time.UnixMilli(u.LastActiveAt)) > s.guestTTL
+}
+
+func (s *UserStore) archiveDeletedGuestLocked(u User, now time.Time, reason string) error {
+	if s.deletedArchiveFile == "" {
+		return nil
+	}
+	dir := filepath.Dir(s.deletedArchiveFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create deleted archive dir %q: %w", dir, err)
+	}
+	line, err := json.Marshal(DeletedGuestRecord{
+		DeletedAt: now.UnixMilli(),
+		Reason:    reason,
+		User:      u,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal deleted guest record: %w", err)
+	}
+	f, err := os.OpenFile(s.deletedArchiveFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("open deleted archive file %q: %w", s.deletedArchiveFile, err)
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write deleted archive file %q: %w", s.deletedArchiveFile, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync deleted archive file %q: %w", s.deletedArchiveFile, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close deleted archive file %q: %w", s.deletedArchiveFile, err)
+	}
+	return nil
 }
 
 // CleanupInactiveGuests 清理超过不活跃期限（默认 7 天）的游客账号并返回清理数量。
@@ -453,6 +528,10 @@ func (s *UserStore) CleanupInactiveGuestsExcluding(skip func(uid int64) bool) in
 			continue
 		}
 		if s.isExpiredGuestLocked(u, now) {
+			if err := s.archiveDeletedGuestLocked(*u, now, "inactive_ttl_cleanup"); err != nil {
+				// 归档落盘失败时宁可跳过删除，绝不丢失用户数据。
+				continue
+			}
 			delete(s.byUID, uid)
 			if curUID, ok := s.byNickname[u.Nickname]; ok && curUID == uid {
 				delete(s.byNickname, u.Nickname)
@@ -464,6 +543,80 @@ func (s *UserStore) CleanupInactiveGuestsExcluding(skip func(uid int64) bool) in
 		_ = s.persistLocked()
 	}
 	return removed
+}
+
+// RestoreDeletedGuest 从已删除游客归档日志中查找指定 UID 的最新快照并恢复至用户存储。
+// 若原昵称已被其他玩家占用，则按 "<nick>_<uid>" 确定性加后缀以避免冲突。
+func (s *UserStore) RestoreDeletedGuest(uid int64) (User, error) {
+	if uid <= 0 {
+		return User{}, ErrArchivedUserNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.deletedArchiveFile == "" {
+		return User{}, ErrArchivedUserNotFound
+	}
+	raw, err := os.ReadFile(s.deletedArchiveFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return User{}, ErrArchivedUserNotFound
+		}
+		return User{}, fmt.Errorf("read deleted archive file %q: %w", s.deletedArchiveFile, err)
+	}
+
+	var (
+		latest DeletedGuestRecord
+		found  bool
+	)
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var rec DeletedGuestRecord
+		if err := json.Unmarshal(trimmed, &rec); err != nil {
+			continue
+		}
+		if rec.User.UID == uid {
+			latest = rec
+			found = true
+		}
+	}
+	if !found {
+		return User{}, ErrArchivedUserNotFound
+	}
+
+	restored := latest.User
+	if restored.ELO <= 0 {
+		restored.ELO = match.DefaultELO
+	}
+	if strings.TrimSpace(restored.Nickname) == "" {
+		restored.Nickname = fmt.Sprintf("棋友%d", restored.UID)
+	}
+	if takenUID, taken := s.byNickname[restored.Nickname]; taken && takenUID != restored.UID {
+		candidate := fmt.Sprintf("%s_%d", restored.Nickname, restored.UID)
+		for {
+			if cUID, cTaken := s.byNickname[candidate]; !cTaken || cUID == restored.UID {
+				break
+			}
+			candidate += "_r"
+		}
+		restored.Nickname = candidate
+	}
+	if prev, exists := s.byUID[restored.UID]; exists && prev != nil && prev.Nickname != restored.Nickname {
+		if curUID, ok := s.byNickname[prev.Nickname]; ok && curUID == restored.UID {
+			delete(s.byNickname, prev.Nickname)
+		}
+	}
+	restored.LastActiveAt = s.nowFunc().UnixMilli()
+	s.byUID[restored.UID] = &restored
+	s.byNickname[restored.Nickname] = restored.UID
+	if restored.UID >= s.nextUID {
+		s.nextUID = restored.UID + 1
+	}
+	_ = s.persistLocked()
+	return restored, nil
 }
 
 func (s *UserStore) persistLocked() error {
@@ -482,9 +635,10 @@ func (s *UserStore) persistLocked() error {
 	}
 
 	raw, err := json.MarshalIndent(persistedUserStore{
-		NextUID: s.nextUID,
-		Users:   users,
-		Settled: settled,
+		SchemaVersion: CurrentUserStoreSchemaVersion,
+		NextUID:       s.nextUID,
+		Users:         users,
+		Settled:       settled,
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal user state: %w", err)
@@ -545,10 +699,83 @@ func (s *UserStore) LoginOrRegister(nickname string) (User, error) {
 	u := &User{
 		UID:          uid,
 		Nickname:     trimmed,
+		IsGuest:      false,
 		ELO:          match.DefaultELO,
 		LastActiveAt: nowMs,
 	}
 	s.byUID[uid] = u
+	s.byNickname[trimmed] = uid
+	_ = s.persistLocked()
+	return *u, nil
+}
+
+// LoginAsGuest 创建或返回指定游客昵称的临时游客账号（IsGuest=true）。
+func (s *UserStore) LoginAsGuest(nickname string) (User, error) {
+	trimmed := strings.TrimSpace(nickname)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > MaxNicknameRunes {
+		return User{}, ErrInvalidNickname
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	nowMs := s.nowFunc().UnixMilli()
+	if uid, ok := s.byNickname[trimmed]; ok {
+		existing := s.byUID[uid]
+		existing.LastActiveAt = nowMs
+		_ = s.persistLocked()
+		return *existing, nil
+	}
+
+	uid := s.nextUID
+	s.nextUID++
+	u := &User{
+		UID:          uid,
+		Nickname:     trimmed,
+		IsGuest:      true,
+		ELO:          match.DefaultELO,
+		LastActiveAt: nowMs,
+	}
+	s.byUID[uid] = u
+	s.byNickname[trimmed] = uid
+	_ = s.persistLocked()
+	return *u, nil
+}
+
+// UpgradeGuest 将指定游客账号就地升级为正式账号，保留原 UID 与全部 ELO/战绩/积分/皮肤数据。
+func (s *UserStore) UpgradeGuest(uid int64, newNickname string) (User, error) {
+	if uid <= 0 {
+		return User{}, ErrUserNotFound
+	}
+	trimmed := strings.TrimSpace(newNickname)
+	runeLen := utf8.RuneCountInString(trimmed)
+	if runeLen < MinRenameRunes || runeLen > MaxRenameRunes {
+		return User{}, ErrInvalidNickname
+	}
+	if IsGuestNickname(trimmed) {
+		return User{}, fmt.Errorf("%w: formal nickname must not start with guest prefix", ErrInvalidNickname)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	u, ok := s.byUID[uid]
+	if !ok {
+		return User{}, ErrUserNotFound
+	}
+	if !u.IsGuest {
+		return User{}, ErrNotGuestUser
+	}
+	if existingUID, taken := s.byNickname[trimmed]; taken && existingUID != uid {
+		return User{}, ErrNicknameTaken
+	}
+
+	if curUID, exists := s.byNickname[u.Nickname]; exists && curUID == uid {
+		delete(s.byNickname, u.Nickname)
+	}
+	u.Nickname = trimmed
+	u.IsGuest = false
+	u.LastActiveAt = s.nowFunc().UnixMilli()
 	s.byNickname[trimmed] = uid
 	_ = s.persistLocked()
 	return *u, nil
@@ -594,6 +821,7 @@ func (s *UserStore) EnsureUser(uid int64, nickname string) User {
 	u := &User{
 		UID:          uid,
 		Nickname:     trimmed,
+		IsGuest:      IsGuestNickname(trimmed) && !s.isProtectedNickLocked(trimmed),
 		ELO:          match.DefaultELO,
 		LastActiveAt: nowMs,
 	}

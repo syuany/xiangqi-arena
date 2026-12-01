@@ -32,12 +32,13 @@ var (
 )
 
 const (
-	defaultReadTimeout  = 45 * time.Second
-	defaultWriteTimeout = 10 * time.Second
-	maxMessageBytes     = 128 * 1024
-	defaultJWTSecret    = "dev-change-me-in-prod"
-	defaultTopN         = 20
-	maxTopN             = 100
+	defaultReadTimeout       = 45 * time.Second
+	defaultWriteTimeout      = 10 * time.Second
+	maxMessageBytes          = 128 * 1024
+	defaultJWTSecret         = "dev-change-me-in-prod"
+	defaultTopN              = 20
+	maxTopN                  = 100
+	undoPenaltyPointsDivisor = 2
 )
 
 // wsSession 封装单个 gorilla/websocket 连接，采用单写协程 (writePump) 确保零并发写冲突。
@@ -157,6 +158,7 @@ type roomBinding struct {
 	replayStarted    bool
 	lastDrawOfferAt  time.Time
 	drawOfferPending bool
+	undoUsed         bool
 }
 
 // ServerOption 用于自定义 Gateway Server 的鉴权、匹配、聊天、排行榜与 Bot 参数。
@@ -629,7 +631,26 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	)
 
 	trimmedToken := strings.TrimSpace(req.Token)
-	if trimmedToken != "" {
+	if req.UpgradeGuest {
+		if sess.UID() == 0 {
+			s.sendError(sess, CmdLoginResp, seq, ErrUnauthorized, "please login first")
+			return nil
+		}
+		if s.isUserInPlayingMatch(ctx, sess.UID()) {
+			s.sendError(sess, CmdLoginResp, seq, ErrInvalidParam, "对局进行中暂不支持升级正式账号")
+			return nil
+		}
+		user, err = s.users.UpgradeGuest(sess.UID(), req.Nickname)
+		if err != nil {
+			s.sendError(sess, CmdLoginResp, seq, ErrInvalidParam, err.Error())
+			return nil
+		}
+		token, err = s.tokens.Sign(user.UID, user.Nickname)
+		if err != nil {
+			s.sendError(sess, CmdLoginResp, seq, ErrInternal, "failed to sign jwt token")
+			return nil
+		}
+	} else if trimmedToken != "" {
 		claims, verifyErr := s.tokens.Verify(trimmedToken)
 		if verifyErr != nil {
 			s.sendError(sess, CmdLoginResp, seq, ErrUnauthorized, verifyErr.Error())
@@ -651,7 +672,11 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 			s.sendError(sess, CmdLoginResp, seq, ErrInvalidParam, "nickname or token is required")
 			return nil
 		}
-		user, err = s.users.LoginOrRegister(nickname)
+		if req.IsGuest || lobby.IsGuestNickname(nickname) {
+			user, err = s.users.LoginAsGuest(nickname)
+		} else {
+			user, err = s.users.LoginOrRegister(nickname)
+		}
 		if err != nil {
 			s.sendError(sess, CmdLoginResp, seq, ErrInvalidParam, err.Error())
 			return nil
@@ -691,6 +716,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	frame, err := MarshalEnvelope(CmdLoginResp, seq, ErrOK, "", LoginResp{
 		UID:              user.UID,
 		Nickname:         user.Nickname,
+		IsGuest:          user.IsGuest,
 		AvatarID:         user.AvatarID,
 		RemainingRenames: s.users.RemainingRenamesToday(user.UID),
 		Token:            token,
@@ -736,9 +762,45 @@ func (s *Server) handleHeartbeat(_ context.Context, sess Session, seq uint64, _ 
 	return nil
 }
 
-func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+// requireRegisteredUser 校验当前会话已登录且为正式账号（非游客）；
+// 未登录或游客调用受限接口时自动下发 ErrUnauthorized 错误帧并返回 false。
+func (s *Server) requireRegisteredUser(sess Session, respCmd uint32, seq uint64) (lobby.User, bool) {
 	if sess.UID() == 0 {
-		s.sendError(sess, CmdUpdateProfileResp, seq, ErrUnauthorized, "please login first")
+		s.sendError(sess, respCmd, seq, ErrUnauthorized, "please login first")
+		return lobby.User{}, false
+	}
+	user, ok := s.users.GetByUID(sess.UID())
+	if !ok {
+		s.sendError(sess, respCmd, seq, ErrUnauthorized, "please login first")
+		return lobby.User{}, false
+	}
+	if user.IsGuest {
+		msg := "游客账号暂不支持此功能，请先注册正式账号"
+		if respCmd == CmdUpdateProfileResp {
+			msg = "游客账号不支持修改昵称和头像，请先注册正式账号"
+		}
+		s.sendError(sess, respCmd, seq, ErrUnauthorized, msg)
+		return lobby.User{}, false
+	}
+	return user, true
+}
+
+// isUserInPlayingMatch 判断指定玩家当前是否处于进行中的对局房间。
+func (s *Server) isUserInPlayingMatch(ctx context.Context, uid int64) bool {
+	roomID := s.roomOfUID(uid)
+	if roomID == "" {
+		return false
+	}
+	if s.battle != nil {
+		if snap, err := s.battle.GetSnapshot(ctx, roomID, uid); err == nil && snap != nil {
+			return snap.State == rpc.RoomStatePlaying
+		}
+	}
+	return true
+}
+
+func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if _, ok := s.requireRegisteredUser(sess, CmdUpdateProfileResp, seq); !ok {
 		return nil
 	}
 	var req UpdateProfileReq
@@ -752,17 +814,9 @@ func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint
 	// 对局进行中禁止修改昵称（仅更换头像不受限制）。
 	trimmedNick := strings.TrimSpace(req.Nickname)
 	if trimmedNick != "" && trimmedNick != sess.Nickname() {
-		if roomID := s.roomOfUID(sess.UID()); roomID != "" {
-			inPlayingMatch := true
-			if s.battle != nil {
-				if snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && snap != nil {
-					inPlayingMatch = snap.State == rpc.RoomStatePlaying
-				}
-			}
-			if inPlayingMatch {
-				s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, "对局进行中暂不支持修改昵称")
-				return nil
-			}
+		if s.isUserInPlayingMatch(ctx, sess.UID()) {
+			s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, "对局进行中暂不支持修改昵称")
+			return nil
 		}
 	}
 
@@ -1627,6 +1681,10 @@ func (s *Server) handleUndo(ctx context.Context, sess Session, seq uint64, paylo
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "仅人机模式支持悔棋")
 		return nil
 	}
+	if binding.aiDifficulty != rpc.AIDifficultyEasy {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "进阶与大师难度不支持悔棋")
+		return nil
+	}
 
 	unlockBot := s.beginBotUndo(roomID)
 	defer unlockBot()
@@ -1660,6 +1718,12 @@ func (s *Server) handleUndo(ctx context.Context, sess Session, seq uint64, paylo
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, err.Error())
 		return nil
 	}
+
+	s.roomMu.Lock()
+	if cur, ok := s.rooms[roomID]; ok && cur != nil {
+		cur.undoUsed = true
+	}
+	s.roomMu.Unlock()
 
 	undone := int(beforeSnap.MoveCount - afterSnap.MoveCount)
 	if undone < 0 {
@@ -1791,9 +1855,9 @@ func (s *Server) handleHint(ctx context.Context, sess Session, seq uint64, paylo
 }
 
 const (
-	drawOfferCooldown        = 5 * time.Second
-	aiAcceptDrawMaxWinrate   = 0.52
-	drawEvalDefaultBudgetMs  = int32(800)
+	drawOfferCooldown       = 5 * time.Second
+	aiAcceptDrawMaxWinrate  = 0.52
+	drawEvalDefaultBudgetMs = int32(800)
 )
 
 func (s *Server) handleDrawOffer(ctx context.Context, sess Session, seq uint64, payload []byte) error {
@@ -2225,11 +2289,18 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		blackPointsReward int64
 		redPoints         int64
 		blackPoints       int64
+		undoPenalty       bool
 	)
-	// 仅人机对局按难度分级发放积分（PVP 暂不发放人机积分）。
+	// 仅人机对局按难度分级发放积分（PVP 暂不发放人机积分）；使用悔棋的对局积分减半。
 	if s.shop != nil && info.MatchID != "" && meta != nil && meta.isPvE {
 		rewardCtx, rewardCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		rule := pveRewardRule(meta.aiDifficulty)
+		if meta.undoUsed {
+			rule.WinPoints /= undoPenaltyPointsDivisor
+			rule.DrawPoints /= undoPenaltyPointsDivisor
+			rule.LossPoints /= undoPenaltyPointsDivisor
+			undoPenalty = true
+		}
 		if reward, rErr := s.shop.RewardMatchWithRule(rewardCtx, info.MatchID, info.RedUID, info.BlackUID, int32(info.Winner), rule); rErr == nil {
 			redPointsReward = reward.RedReward
 			blackPointsReward = reward.BlackReward
@@ -2258,6 +2329,7 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		BlackPvEStats:     blackPvEStats,
 		RedPvPStats:       redPvPStats,
 		BlackPvPStats:     blackPvPStats,
+		UndoPenalty:       undoPenalty,
 	}
 
 	frame, err := MarshalEnvelope(CmdGameOverNotify, 0, ErrOK, "", notify)

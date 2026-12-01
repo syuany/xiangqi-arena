@@ -1617,7 +1617,7 @@ func TestGatewayPvEUndoAndNicknameAndCapturedHidden(t *testing.T) {
 		t.Fatalf("expected ErrInvalidParam for PvP undo, got %+v", pvpUndo)
 	}
 
-	// 2. PvE 房间校验精简 AI 昵称（进阶）、吃暗子透传 captured_was_hidden / red_captured_hidden 及 2 步悔棋 + 复盘弹出
+	// 2. PvE 入门房间校验精简 AI 昵称（入门）、吃暗子透传 captured_was_hidden / red_captured_hidden 及 2 步悔棋 + 复盘弹出
 	pveConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("dial pve: %v", err)
@@ -1628,13 +1628,13 @@ func TestGatewayPvEUndoAndNicknameAndCapturedHidden(t *testing.T) {
 	_ = wsSendAndRead(t, pveConn, CmdMatchStartReq, 2, MatchStartReq{
 		Mode:         rpc.GameModeJieqi,
 		MatchType:    MatchTypePvEAI,
-		AIDifficulty: rpc.AIDifficultyMedium,
+		AIDifficulty: rpc.AIDifficultyEasy,
 	})
 	foundEnv := wsReadEnv(t, pveConn)
 	var mf MatchFoundNotify
 	_ = json.Unmarshal(foundEnv.Payload, &mf)
-	if mf.Opponent.Nickname != "进阶" {
-		t.Fatalf("PvE medium AI nickname = %q, want %q", mf.Opponent.Nickname, "进阶")
+	if mf.Opponent.Nickname != "入门" {
+		t.Fatalf("PvE easy AI nickname = %q, want %q", mf.Opponent.Nickname, "入门")
 	}
 	_ = wsReadEnv(t, pveConn) // initial snapshot
 
@@ -2071,8 +2071,8 @@ func TestGatewayPvETieredRewardsAndHint(t *testing.T) {
 	}
 
 	cases := []struct {
-		diff         rpc.AIDifficulty
-		wantLossPts  int64
+		diff        rpc.AIDifficulty
+		wantLossPts int64
 	}{
 		{diff: rpc.AIDifficultyEasy, wantLossPts: shop.RewardEasyLossPoints},
 		{diff: rpc.AIDifficultyMedium, wantLossPts: shop.RewardMediumLossPoints},
@@ -2492,5 +2492,171 @@ func TestGatewayRenameBlockedDuringMatchAndPvPStatsSettled(t *testing.T) {
 	_ = json.Unmarshal(reloginEnv.Payload, &relogin)
 	if relogin.PvPStats.Wins != 1 || relogin.PvPStats.Losses != 0 {
 		t.Fatalf("relogin PvPStats = %+v, want Wins=1 Losses=0", relogin.PvPStats)
+	}
+}
+
+func TestGatewayGuestRestrictionsAndInPlaceUpgrade(t *testing.T) {
+	_, _, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial guest: %v", err)
+	}
+	defer conn.Close()
+
+	// 1. 游客登录必须返回 is_guest=true。
+	guestLoginEnv := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{
+		Nickname: "游客_3001",
+		IsGuest:  true,
+	})
+	if guestLoginEnv.Cmd != CmdLoginResp || guestLoginEnv.Code != ErrOK {
+		t.Fatalf("guest login = %+v, want ErrOK", guestLoginEnv)
+	}
+	var guestResp LoginResp
+	_ = json.Unmarshal(guestLoginEnv.Payload, &guestResp)
+	if !guestResp.IsGuest || guestResp.UID <= 0 {
+		t.Fatalf("guest LoginResp = %+v, want IsGuest=true UID>0", guestResp)
+	}
+
+	// 2. 游客修改头像或昵称必须被拦截。
+	updAvatar := wsSendAndRead(t, conn, CmdUpdateProfileReq, 2, UpdateProfileReq{AvatarID: "ink_jade"})
+	if updAvatar.Cmd != CmdUpdateProfileResp || updAvatar.Code != ErrUnauthorized ||
+		updAvatar.Message != "游客账号不支持修改昵称和头像，请先注册正式账号" {
+		t.Fatalf("guest update avatar = %+v, want ErrUnauthorized with guest message", updAvatar)
+	}
+	updNick := wsSendAndRead(t, conn, CmdUpdateProfileReq, 3, UpdateProfileReq{Nickname: "尝试改名"})
+	if updNick.Cmd != CmdUpdateProfileResp || updNick.Code != ErrUnauthorized {
+		t.Fatalf("guest update nickname = %+v, want ErrUnauthorized", updNick)
+	}
+
+	// 3. 对局进行中必须拒绝游客升级，终局后才允许升级。
+	_ = wsSendAndRead(t, conn, CmdMatchStartReq, 4, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyEasy,
+	})
+	foundEnv := wsReadEnv(t, conn)
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(foundEnv.Payload, &mf)
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	blockedUpgrade := wsSendAndRead(t, conn, CmdLoginReq, 5, LoginReq{
+		Nickname:     "对局中升级",
+		UpgradeGuest: true,
+	})
+	if blockedUpgrade.Cmd != CmdLoginResp || blockedUpgrade.Code != ErrInvalidParam ||
+		blockedUpgrade.Message != "对局进行中暂不支持升级正式账号" {
+		t.Fatalf("upgrade guest during match = %+v, want ErrInvalidParam '对局进行中暂不支持升级正式账号'", blockedUpgrade)
+	}
+
+	resignEnv := wsSendAndRead(t, conn, CmdResignReq, 6, ResignReq{RoomID: mf.RoomID})
+	if resignEnv.Cmd != CmdGameOverNotify || resignEnv.Code != ErrOK {
+		t.Fatalf("guest resign = %+v, want CmdGameOverNotify ErrOK", resignEnv)
+	}
+	var over GameOverNotify
+	_ = json.Unmarshal(resignEnv.Payload, &over)
+
+	// 4. 就地升级为正式账号：保留完全相同的 UID 与积分，返回 is_guest=false 与新 JWT。
+	upgradeEnv := wsSendAndRead(t, conn, CmdLoginReq, 7, LoginReq{
+		Nickname:     "升级正式号",
+		UpgradeGuest: true,
+	})
+	if upgradeEnv.Cmd != CmdLoginResp || upgradeEnv.Code != ErrOK {
+		t.Fatalf("upgrade guest = %+v, want ErrOK", upgradeEnv)
+	}
+	var upgraded LoginResp
+	_ = json.Unmarshal(upgradeEnv.Payload, &upgraded)
+	if upgraded.UID != guestResp.UID || upgraded.IsGuest || upgraded.Nickname != "升级正式号" ||
+		upgraded.Points != over.RedPoints || upgraded.Token == "" {
+		t.Fatalf("upgraded LoginResp = %+v, want same UID=%d IsGuest=false Nickname=升级正式号 Points=%d",
+			upgraded, guestResp.UID, over.RedPoints)
+	}
+
+	// 5. 升级完成后允许修改头像与昵称。
+	afterUpd := wsSendAndRead(t, conn, CmdUpdateProfileReq, 8, UpdateProfileReq{AvatarID: "ink_jade"})
+	if afterUpd.Cmd != CmdUpdateProfileResp || afterUpd.Code != ErrOK {
+		t.Fatalf("upgraded user update profile = %+v, want ErrOK", afterUpd)
+	}
+}
+
+func TestGatewayPvEUndoPolicyByDifficultyAndPointsPenalty(t *testing.T) {
+	_, _, wsURL, cleanup := dialTestGateway(t,
+		WithBotThinkDelay(5*time.Millisecond, 10*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial pve: %v", err)
+	}
+	defer conn.Close()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "悔棋策略测试员"})
+
+	// 1. 进阶与大师难度必须拒绝悔棋。
+	for idx, diff := range []rpc.AIDifficulty{rpc.AIDifficultyMedium, rpc.AIDifficultyMaster} {
+		seqBase := uint64((idx + 1) * 10)
+		_ = wsSendAndRead(t, conn, CmdMatchStartReq, seqBase, MatchStartReq{
+			Mode:         rpc.GameModeJieqi,
+			MatchType:    MatchTypePvEAI,
+			AIDifficulty: diff,
+		})
+		foundEnv := wsReadEnv(t, conn)
+		var mf MatchFoundNotify
+		_ = json.Unmarshal(foundEnv.Payload, &mf)
+		_ = wsReadEnv(t, conn) // initial snapshot
+
+		mvEnv := wsSendAndRead(t, conn, CmdMoveReq, seqBase+1, MoveReq{
+			RoomID: mf.RoomID,
+			From:   rpc.Position{Row: 6, Col: 0},
+			To:     rpc.Position{Row: 5, Col: 0},
+		})
+		if mvEnv.Code != ErrOK {
+			t.Fatalf("move in diff %d failed: %+v", diff, mvEnv)
+		}
+		_ = wsReadEnv(t, conn) // AI move broadcast
+
+		undoEnv := wsSendAndRead(t, conn, CmdUndoReq, seqBase+2, UndoReq{RoomID: mf.RoomID})
+		if undoEnv.Code != ErrInvalidParam || undoEnv.Message != "进阶与大师难度不支持悔棋" {
+			t.Fatalf("undo in diff %d = %+v, want ErrInvalidParam '进阶与大师难度不支持悔棋'", diff, undoEnv)
+		}
+	}
+
+	// 2. 入门难度允许悔棋，且本局终局结算积分减半并携带 undo_penalty=true。
+	_ = wsSendAndRead(t, conn, CmdMatchStartReq, 40, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyEasy,
+	})
+	foundEnv := wsReadEnv(t, conn)
+	var easyMF MatchFoundNotify
+	_ = json.Unmarshal(foundEnv.Payload, &easyMF)
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	mvEnv := wsSendAndRead(t, conn, CmdMoveReq, 41, MoveReq{
+		RoomID: easyMF.RoomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	if mvEnv.Code != ErrOK {
+		t.Fatalf("easy move failed: %+v", mvEnv)
+	}
+	_ = wsReadEnv(t, conn) // AI move broadcast
+
+	undoEnv := wsSendAndRead(t, conn, CmdUndoReq, 42, UndoReq{RoomID: easyMF.RoomID})
+	if undoEnv.Cmd != CmdRoomSnapshotNotify || undoEnv.Code != ErrOK {
+		t.Fatalf("easy undo = %+v, want ErrOK", undoEnv)
+	}
+
+	resignEnv := wsSendAndRead(t, conn, CmdResignReq, 43, ResignReq{RoomID: easyMF.RoomID})
+	if resignEnv.Cmd != CmdGameOverNotify || resignEnv.Code != ErrOK {
+		t.Fatalf("easy resign = %+v, want CmdGameOverNotify ErrOK", resignEnv)
+	}
+	var over GameOverNotify
+	_ = json.Unmarshal(resignEnv.Payload, &over)
+	wantHalfLoss := shop.RewardEasyLossPoints / 2
+	if !over.UndoPenalty || over.RedPointsReward != wantHalfLoss {
+		t.Fatalf("easy game over after undo = %+v, want UndoPenalty=true RedPointsReward=%d", over, wantHalfLoss)
 	}
 }

@@ -79,10 +79,20 @@ import { type ConnectionStatus, WsClient } from './net/wsClient';
 
 type ThemeMode = 'dark' | 'light';
 type DrawerTab = 'create' | 'join' | 'rank' | 'chat' | 'shop' | 'replay';
-type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename' | 'switch';
+type AccountSubPanel =
+  | null
+  | 'ai-stats'
+  | 'pvp-stats'
+  | 'rename'
+  | 'upgrade'
+  | 'switch';
 type AppView = 'home' | 'xiangqi' | 'jieqi' | 'banqi' | 'game';
 type PveReadyStage = 'none' | 'waiting' | 'stamped';
 type LobbyFriendMode = null | 'create' | 'join';
+
+const GUEST_NICKNAME_PREFIX = '游客';
+const MIN_RENAME_RUNES = 2;
+const MAX_RENAME_RUNES = 16;
 
 const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
@@ -202,7 +212,10 @@ let toastTimer: number | null = null;
 
 const nicknameInput = ref('');
 const renameInput = ref('');
+const upgradeNicknameInput = ref('');
 const loggedIn = ref(false);
+const isGuest = ref(false);
+const isUpgradingGuest = ref(false);
 const myUid = ref<number>(0);
 const myNickname = ref<string>('');
 const myAvatarId = ref<string>('');
@@ -561,11 +574,31 @@ const isPvERoom = computed(() => {
   );
 });
 
+const activePvEDifficulty = computed<AiDifficultyValue>(() => {
+  if (!snapshot.value || !isPvERoom.value) {
+    return selectedAiDifficulty.value;
+  }
+  const botNick =
+    snapshot.value.red_player.uid < 0
+      ? snapshot.value.red_player.nickname
+      : snapshot.value.black_player.uid < 0
+        ? snapshot.value.black_player.nickname
+        : '';
+  if (botNick.includes('入门')) return AiDifficulty.EASY;
+  if (botNick.includes('大师')) return AiDifficulty.MASTER;
+  if (botNick.includes('进阶')) return AiDifficulty.MEDIUM;
+  return selectedAiDifficulty.value;
+});
+
+const isUndoSupportedForRoom = computed(
+  () => isPvERoom.value && activePvEDifficulty.value === AiDifficulty.EASY,
+);
+
 const canUndo = computed(
   () =>
     snapshot.value !== null &&
     snapshot.value.state === RoomState.PLAYING &&
-    isPvERoom.value &&
+    isUndoSupportedForRoom.value &&
     snapshot.value.move_count > 0,
 );
 
@@ -916,7 +949,9 @@ const settlementSummary = computed(() => {
       : myUid.value === over.black_uid
         ? over.black_points_reward ?? 0
         : 0;
-  const rewardPart = myReward > 0 ? ` · 积分 +${myReward}` : '';
+  const undoPart = over.undo_penalty ? '（含悔棋积分减半）' : '';
+  const rewardPart =
+    myReward > 0 ? ` · 积分 +${myReward}${undoPart}` : undoPart;
   return `${winText} · 棋力 ${formatSignedDelta(myDelta)}${rewardPart}`;
 });
 
@@ -1103,10 +1138,12 @@ function handleSaveReplay(): void {
 function handleEnvelope(env: WsEnvelope): void {
   if (env.code !== ErrorCode.OK && env.cmd !== CmdId.KICK_OUT_NOTIFY) {
     if (env.cmd === CmdId.LOGIN_RESP) {
+      isUpgradingGuest.value = false;
       if (env.code === ErrorCode.UNAUTHORIZED) {
         myToken.value = '';
         sessionStorage.removeItem(STORAGE_JWT_KEY);
         loggedIn.value = false;
+        isGuest.value = false;
       }
       settlePendingAuthLogin(false);
     }
@@ -1177,6 +1214,8 @@ function handleEnvelope(env: WsEnvelope): void {
       }
       myUid.value = data.uid;
       myNickname.value = data.nickname;
+      isGuest.value =
+        data.is_guest ?? data.nickname.startsWith(GUEST_NICKNAME_PREFIX);
       myAvatarId.value = data.avatar_id || '';
       remainingRenames.value = data.remaining_renames ?? 5;
       renameInput.value = data.nickname;
@@ -1207,6 +1246,12 @@ function handleEnvelope(env: WsEnvelope): void {
       nicknameInput.value = data.nickname;
       loggedIn.value = true;
       tabTakenOver.value = false;
+      if (isUpgradingGuest.value && !isGuest.value) {
+        upgradeNicknameInput.value = '';
+        accountSubPanel.value = null;
+        showToast('正式账号注册成功，战绩与积分已保留');
+      }
+      isUpgradingGuest.value = false;
       try {
         sessionChannel?.postMessage({
           type: 'tab_takeover',
@@ -1424,7 +1469,7 @@ function handleEnvelope(env: WsEnvelope): void {
           renderer?.cancelAnimations();
         }
         soundEngine.playSelect();
-        showToast('已悔棋');
+        showToast('已悔棋（本局结算积分将减半）');
       }
       if (snap.state !== RoomState.PLAYING) {
         isCheck.value = false;
@@ -1748,6 +1793,8 @@ function handleEnvelope(env: WsEnvelope): void {
       clearPveReadyTimer();
       pveReadyStage.value = 'none';
       loggedIn.value = false;
+      isGuest.value = false;
+      isUpgradingGuest.value = false;
       isMatching.value = false;
       pendingOptimisticMove.value = null;
       hintMove.value = null;
@@ -1766,6 +1813,7 @@ const wsClient = new WsClient({
     connStatus.value = status;
     connNotice.value = status === 'connected' ? '' : detail || '';
     if (status === 'disconnected') {
+      isUpgradingGuest.value = false;
       isMatching.value = false;
       pendingOptimisticMove.value = null;
       hintMove.value = null;
@@ -1779,7 +1827,10 @@ const wsClient = new WsClient({
       if (myToken.value) {
         wsClient.send(CmdId.LOGIN_REQ, { token: myToken.value });
       } else if (myNickname.value) {
-        wsClient.send(CmdId.LOGIN_REQ, { nickname: myNickname.value });
+        wsClient.send(CmdId.LOGIN_REQ, {
+          nickname: myNickname.value,
+          is_guest: myNickname.value.startsWith(GUEST_NICKNAME_PREFIX),
+        });
       }
     }
   },
@@ -1852,16 +1903,49 @@ function handleLogin(): void {
     wsClient.connect(defaultWsUrl);
     return;
   }
-  wsClient.send(CmdId.LOGIN_REQ, { nickname: nick });
+  wsClient.send(CmdId.LOGIN_REQ, {
+    nickname: nick,
+    is_guest: nick.startsWith(GUEST_NICKNAME_PREFIX),
+  });
+}
+
+function handleUpgradeGuest(): void {
+  if (!loggedIn.value || !isGuest.value || isUpgradingGuest.value) return;
+  if (isInPlayingMatch.value) {
+    showToast('对局进行中暂不支持升级正式账号');
+    return;
+  }
+  const nextNick = upgradeNicknameInput.value.trim();
+  const runeLen = Array.from(nextNick).length;
+  if (runeLen < MIN_RENAME_RUNES || runeLen > MAX_RENAME_RUNES) {
+    showToast(`昵称长度需在 ${MIN_RENAME_RUNES}~${MAX_RENAME_RUNES} 个字符之间`);
+    return;
+  }
+  if (nextNick.startsWith(GUEST_NICKNAME_PREFIX)) {
+    showToast('正式账号昵称不能以「游客」开头');
+    return;
+  }
+  if (!wsClient.isOpen()) {
+    showToast('连接已断开，请稍后重试');
+    return;
+  }
+  isUpgradingGuest.value = true;
+  wsClient.send(CmdId.LOGIN_REQ, {
+    nickname: nextNick,
+    upgrade_guest: true,
+  });
 }
 
 function handleLogout(): void {
   settlePendingAuthLogin(false);
   loggedIn.value = false;
+  isGuest.value = false;
+  isUpgradingGuest.value = false;
   myUid.value = 0;
   myNickname.value = '';
   nicknameInput.value = '';
   renameInput.value = '';
+  upgradeNicknameInput.value = '';
   myToken.value = '';
   myAvatarId.value = '';
   myElo.value = DEFAULT_ELO;
@@ -1910,7 +1994,7 @@ function ensureAuthenticatedSession(): Promise<boolean> {
     if (!wsClient.isOpen()) {
       wsClient.connect(defaultWsUrl);
     } else {
-      wsClient.send(CmdId.LOGIN_REQ, { nickname: guestNick });
+      wsClient.send(CmdId.LOGIN_REQ, { nickname: guestNick, is_guest: true });
     }
   });
 }
@@ -2265,6 +2349,10 @@ function isBotChatSender(msg: ChatBroadcast): boolean {
 
 function triggerAvatarUpload(): void {
   if (!loggedIn.value || isUpdatingProfile.value) return;
+  if (isGuest.value) {
+    showToast('游客账号不支持修改昵称和头像，请先注册正式账号');
+    return;
+  }
   isPickingAvatarFile.value = true;
   clearAccountHoverTimer();
   window.addEventListener(
@@ -2368,6 +2456,10 @@ function handleAvatarFileChange(ev: Event): void {
 
 function handleRename(): void {
   if (!loggedIn.value || isUpdatingProfile.value) return;
+  if (isGuest.value) {
+    showToast('游客账号不支持修改昵称和头像，请先注册正式账号');
+    return;
+  }
   if (isInPlayingMatch.value) {
     showToast('对局进行中暂不支持修改昵称');
     return;
@@ -3050,7 +3142,10 @@ onBeforeUnmount(() => {
             >
               <template v-if="loggedIn">
                 <div class="account-header">
-                  <div class="account-nickname">{{ myNickname }}</div>
+                  <div class="account-nickname">
+                    <span>{{ myNickname }}</span>
+                    <span v-if="isGuest" class="account-guest-badge">游客</span>
+                  </div>
                   <div class="account-meta-line">
                     <span>棋力：<strong>{{ myElo }}</strong></span>
                     <span class="meta-sep">·</span>
@@ -3173,96 +3268,155 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
 
-                  <button
-                    class="account-menu-row"
-                    type="button"
-                    :disabled="isUpdatingProfile"
-                    @click="triggerAvatarUpload"
-                  >
-                    <span class="account-menu-left">
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <rect x="3" y="3" width="18" height="18" rx="3" />
-                        <circle cx="8.5" cy="8.5" r="1.5" />
-                        <path d="M21 15l-5-5L5 21" />
-                      </svg>
-                      <span>修改头像</span>
-                    </span>
-                    <span class="account-menu-chevron" aria-hidden="true">›</span>
-                  </button>
-
-                  <button
-                    class="account-menu-row"
-                    type="button"
-                    :class="{ expanded: accountSubPanel === 'rename' }"
-                    @click="toggleAccountSubPanel('rename')"
-                  >
-                    <span class="account-menu-left">
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <path d="M12 20h9" />
-                        <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-                      </svg>
-                      <span>修改昵称</span>
-                    </span>
-                    <span class="account-menu-right">
-                      <span class="account-menu-hint">
-                        {{
-                          isInPlayingMatch
-                            ? '对局中不可改'
-                            : `剩余 ${remainingRenames}/5`
-                        }}
+                  <template v-if="isGuest">
+                    <button
+                      class="account-menu-row account-upgrade-cta"
+                      type="button"
+                      :class="{ expanded: accountSubPanel === 'upgrade' }"
+                      @click="toggleAccountSubPanel('upgrade')"
+                    >
+                      <span class="account-menu-left">
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.7"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                          <circle cx="9" cy="7" r="4" />
+                          <line x1="19" y1="8" x2="19" y2="14" />
+                          <line x1="22" y1="11" x2="16" y2="11" />
+                        </svg>
+                        <span>注册正式账号（保留战绩与积分）</span>
                       </span>
                       <span class="account-menu-chevron" aria-hidden="true">›</span>
-                    </span>
-                  </button>
+                    </button>
 
-                  <div
-                    v-if="accountSubPanel === 'rename'"
-                    class="account-sub-panel"
-                  >
-                    <div class="rename-row">
-                      <input
-                        v-model="renameInput"
-                        class="field-input"
-                        maxlength="16"
-                        placeholder="2~16 个字符"
-                        :disabled="
-                          isInPlayingMatch ||
-                          isUpdatingProfile ||
-                          remainingRenames <= 0
-                        "
-                        @keyup.enter="handleRename"
-                      />
-                      <button
-                        class="ghost-btn"
-                        type="button"
-                        :disabled="
-                          isInPlayingMatch ||
-                          isUpdatingProfile ||
-                          remainingRenames <= 0
-                        "
-                        @click="handleRename"
-                      >
-                        保存
-                      </button>
+                    <div
+                      v-if="accountSubPanel === 'upgrade'"
+                      class="account-sub-panel"
+                    >
+                      <div class="rename-row">
+                        <input
+                          v-model="upgradeNicknameInput"
+                          class="field-input"
+                          maxlength="16"
+                          placeholder="输入 2~16 字正式昵称"
+                          :disabled="isInPlayingMatch || isUpgradingGuest"
+                          @keyup.enter="handleUpgradeGuest"
+                        />
+                        <button
+                          class="solid-btn compact"
+                          type="button"
+                          :disabled="isInPlayingMatch || isUpgradingGuest"
+                          @click="handleUpgradeGuest"
+                        >
+                          {{ isUpgradingGuest ? '注册中' : '确认' }}
+                        </button>
+                      </div>
+                      <p v-if="isInPlayingMatch" class="account-rename-lock">
+                        对局进行中暂不支持升级正式账号
+                      </p>
+                      <p v-else class="dev-hint">
+                        升级后永久保留当前棋力、战绩、积分与皮肤
+                      </p>
                     </div>
-                    <p v-if="isInPlayingMatch" class="account-rename-lock">
-                      对局进行中暂不可改名
-                    </p>
-                  </div>
+                  </template>
+
+                  <template v-else>
+                    <button
+                      class="account-menu-row"
+                      type="button"
+                      :disabled="isUpdatingProfile"
+                      @click="triggerAvatarUpload"
+                    >
+                      <span class="account-menu-left">
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.7"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <rect x="3" y="3" width="18" height="18" rx="3" />
+                          <circle cx="8.5" cy="8.5" r="1.5" />
+                          <path d="M21 15l-5-5L5 21" />
+                        </svg>
+                        <span>修改头像</span>
+                      </span>
+                      <span class="account-menu-chevron" aria-hidden="true">›</span>
+                    </button>
+
+                    <button
+                      class="account-menu-row"
+                      type="button"
+                      :class="{ expanded: accountSubPanel === 'rename' }"
+                      @click="toggleAccountSubPanel('rename')"
+                    >
+                      <span class="account-menu-left">
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.7"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        >
+                          <path d="M12 20h9" />
+                          <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                        </svg>
+                        <span>修改昵称</span>
+                      </span>
+                      <span class="account-menu-right">
+                        <span class="account-menu-hint">
+                          {{
+                            isInPlayingMatch
+                              ? '对局中不可改'
+                              : `剩余 ${remainingRenames}/5`
+                          }}
+                        </span>
+                        <span class="account-menu-chevron" aria-hidden="true">›</span>
+                      </span>
+                    </button>
+
+                    <div
+                      v-if="accountSubPanel === 'rename'"
+                      class="account-sub-panel"
+                    >
+                      <div class="rename-row">
+                        <input
+                          v-model="renameInput"
+                          class="field-input"
+                          maxlength="16"
+                          placeholder="2~16 个字符"
+                          :disabled="
+                            isInPlayingMatch ||
+                            isUpdatingProfile ||
+                            remainingRenames <= 0
+                          "
+                          @keyup.enter="handleRename"
+                        />
+                        <button
+                          class="ghost-btn"
+                          type="button"
+                          :disabled="
+                            isInPlayingMatch ||
+                            isUpdatingProfile ||
+                            remainingRenames <= 0
+                          "
+                          @click="handleRename"
+                        >
+                          保存
+                        </button>
+                      </div>
+                      <p v-if="isInPlayingMatch" class="account-rename-lock">
+                        对局进行中暂不可改名
+                      </p>
+                    </div>
+                  </template>
 
                   <button
                     class="account-menu-row"
@@ -4249,7 +4403,11 @@ onBeforeUnmount(() => {
           <button
             class="tool-btn"
             :disabled="!canUndo"
-            title="人机悔棋"
+            :title="
+              isPvERoom && !isUndoSupportedForRoom
+                ? '进阶与大师难度不支持悔棋'
+                : '人机悔棋（本局结算积分减半）'
+            "
             @click="handleUndo"
           >
             <svg
@@ -5276,6 +5434,10 @@ onBeforeUnmount(() => {
 }
 
 .account-nickname {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   font-size: 16px;
   font-weight: 600;
   color: var(--text-primary);
@@ -5284,6 +5446,24 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.account-guest-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  flex-shrink: 0;
+}
+
+.account-upgrade-cta {
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .account-meta-line {

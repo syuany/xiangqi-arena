@@ -3,8 +3,10 @@ package lobby
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -381,9 +383,16 @@ func TestUserStoreGuestCleanupAndDailyRenameQuota(t *testing.T) {
 		WithProtectedNicknames("dev"),
 	)
 
-	guest, err := store.LoginOrRegister("过客甲")
+	regUser, err := store.LoginOrRegister("过客甲")
 	if err != nil {
-		t.Fatalf("LoginOrRegister(guest) error = %v", err)
+		t.Fatalf("LoginOrRegister(regUser) error = %v", err)
+	}
+	guest, err := store.LoginAsGuest("游客_1001")
+	if err != nil {
+		t.Fatalf("LoginAsGuest(guest) error = %v", err)
+	}
+	if !guest.IsGuest {
+		t.Fatalf("LoginAsGuest IsGuest = false, want true")
 	}
 	devUser, err := store.LoginOrRegister("dev")
 	if err != nil {
@@ -391,7 +400,7 @@ func TestUserStoreGuestCleanupAndDailyRenameQuota(t *testing.T) {
 	}
 
 	// 1. 仅更换头像不消耗改名次数
-	updated, rem, err := store.UpdateProfile(guest.UID, "", "ink_jade")
+	updated, rem, err := store.UpdateProfile(regUser.UID, "", "ink_jade")
 	if err != nil || updated.AvatarID != "ink_jade" || rem != MaxDailyRenames {
 		t.Fatalf("avatar-only update = (%+v, rem=%d, err=%v), want avatar=ink_jade rem=%d", updated, rem, err, MaxDailyRenames)
 	}
@@ -399,25 +408,25 @@ func TestUserStoreGuestCleanupAndDailyRenameQuota(t *testing.T) {
 	// 2. 同日连续改名 5 次应成功，第 6 次触发每日限额
 	for i := 1; i <= MaxDailyRenames; i++ {
 		nick := fmt.Sprintf("棋客%d号", i)
-		u, r, uErr := store.UpdateProfile(guest.UID, nick, "")
+		u, r, uErr := store.UpdateProfile(regUser.UID, nick, "")
 		if uErr != nil || u.Nickname != nick || r != MaxDailyRenames-i {
 			t.Fatalf("rename #%d = (%+v, rem=%d, err=%v)", i, u, r, uErr)
 		}
 	}
-	if _, _, err := store.UpdateProfile(guest.UID, "棋客6号", ""); !errors.Is(err, ErrRenameLimitExceeded) {
+	if _, _, err := store.UpdateProfile(regUser.UID, "棋客6号", ""); !errors.Is(err, ErrRenameLimitExceeded) {
 		t.Fatalf("6th rename error = %v, want %v", err, ErrRenameLimitExceeded)
 	}
 
 	// 3. 跨天后改名次数自动重置
 	now = now.Add(25 * time.Hour)
-	if rem := store.RemainingRenamesToday(guest.UID); rem != MaxDailyRenames {
+	if rem := store.RemainingRenamesToday(regUser.UID); rem != MaxDailyRenames {
 		t.Fatalf("next-day remaining renames = %d, want %d", rem, MaxDailyRenames)
 	}
-	if _, rem, err := store.UpdateProfile(guest.UID, "次日棋客", ""); err != nil || rem != MaxDailyRenames-1 {
+	if _, rem, err := store.UpdateProfile(regUser.UID, "次日棋客", ""); err != nil || rem != MaxDailyRenames-1 {
 		t.Fatalf("next-day rename = (rem=%d, err=%v), want (%d, nil)", rem, err, MaxDailyRenames-1)
 	}
 
-	// 4. 超过 7 天未活跃：游客被清理，受保护的 dev 账号保留
+	// 4. 超过 7 天未活跃：仅游客被清理，正式账号与受保护的 dev 账号均永不过期
 	now = now.Add(8 * 24 * time.Hour)
 	removed := store.CleanupInactiveGuests()
 	if removed != 1 {
@@ -425,6 +434,9 @@ func TestUserStoreGuestCleanupAndDailyRenameQuota(t *testing.T) {
 	}
 	if _, exists := store.GetByUID(guest.UID); exists {
 		t.Fatalf("expired guest UID %d should have been removed", guest.UID)
+	}
+	if _, exists := store.GetByUID(regUser.UID); !exists {
+		t.Fatalf("registered user UID %d must NEVER expire", regUser.UID)
 	}
 	if _, exists := store.GetByUID(devUser.UID); !exists {
 		t.Fatalf("protected dev UID %d should be preserved", devUser.UID)
@@ -537,5 +549,145 @@ func TestUserStorePvPStatsPersistence(t *testing.T) {
 	got, exists := reloaded.GetByUID(u.UID)
 	if !exists || got.PvPStats != (DifficultyRecord{Wins: 1, Losses: 1, Draws: 1}) {
 		t.Fatalf("reloaded PvPStats = %+v (exists=%v), want 1/1/1", got.PvPStats, exists)
+	}
+}
+
+func TestUserStoreLegacyMigrationArchiveAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "users.json")
+	archivePath := filepath.Join(dir, "deleted_guests.jsonl")
+
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	thirtyDaysAgo := now.Add(-30 * 24 * time.Hour).UnixMilli()
+	oneDayAgo := now.Add(-24 * time.Hour).UnixMilli()
+
+	// 写入不含 schema_version 与 is_guest 的旧版 users.json。
+	legacyJSON := fmt.Sprintf(`{
+  "next_uid": 10005,
+  "users": [
+    {"uid": 10001, "nickname": "正式棋友", "elo": 1420, "wins": 10, "last_active_at": %d},
+    {"uid": 10002, "nickname": "游客_8888", "elo": 1350, "wins": 4, "last_active_at": %d},
+    {"uid": 10003, "nickname": "游客_9999", "elo": 1200, "wins": 1, "last_active_at": %d}
+  ],
+  "settled": {}
+}`, thirtyDaysAgo, thirtyDaysAgo, oneDayAgo)
+	if err := os.WriteFile(statePath, []byte(legacyJSON), 0o644); err != nil {
+		t.Fatalf("write legacy users.json: %v", err)
+	}
+
+	store := NewUserStore(
+		WithStateFile(statePath),
+		WithDeletedArchiveFile(archivePath),
+		WithUserStoreNowFunc(func() time.Time { return now }),
+		WithGuestInactiveTTL(7*24*time.Hour),
+	)
+	if err := store.LoadErr(); err != nil {
+		t.Fatalf("LoadErr = %v, want nil", err)
+	}
+
+	// 正式棋友即使 30 天未活跃也绝不被清理且 IsGuest=false。
+	reg, ok := store.GetByUID(10001)
+	if !ok || reg.IsGuest || reg.ELO != 1420 {
+		t.Fatalf("migrated registered user = (%+v, ok=%v), want IsGuest=false ELO=1420", reg, ok)
+	}
+	// 活跃游客被迁移为 IsGuest=true 且保留。
+	activeGuest, ok := store.GetByUID(10003)
+	if !ok || !activeGuest.IsGuest {
+		t.Fatalf("migrated active guest = (%+v, ok=%v), want IsGuest=true", activeGuest, ok)
+	}
+	// 过期游客被清理并写入归档日志。
+	if _, ok := store.GetByUID(10002); ok {
+		t.Fatalf("expired legacy guest 10002 should have been pruned on load")
+	}
+
+	// 校验 users.json 已升级 schema_version=1。
+	persistedRaw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read migrated users.json: %v", err)
+	}
+	var st persistedUserStore
+	if err := json.Unmarshal(persistedRaw, &st); err != nil {
+		t.Fatalf("unmarshal migrated users.json: %v", err)
+	}
+	if st.SchemaVersion != CurrentUserStoreSchemaVersion {
+		t.Fatalf("migrated schema_version = %d, want %d", st.SchemaVersion, CurrentUserStoreSchemaVersion)
+	}
+
+	// 校验 deleted_guests.jsonl 已归档过期游客完整数据。
+	archiveRaw, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatalf("read archive file: %v", err)
+	}
+	if !strings.Contains(string(archiveRaw), `"游客_8888"`) {
+		t.Fatalf("archive file missing deleted guest record: %s", string(archiveRaw))
+	}
+
+	// 占用原昵称后恢复，验证确定性后缀与完整数据还原。
+	if _, err := store.LoginAsGuest("游客_8888"); err != nil {
+		t.Fatalf("LoginAsGuest collision setup: %v", err)
+	}
+	restored, err := store.RestoreDeletedGuest(10002)
+	if err != nil {
+		t.Fatalf("RestoreDeletedGuest(10002) error = %v", err)
+	}
+	if restored.UID != 10002 || restored.ELO != 1350 || restored.Wins != 4 || restored.Nickname != "游客_8888_10002" {
+		t.Fatalf("restored guest = %+v, want UID=10002 ELO=1350 Wins=4 Nickname=游客_8888_10002", restored)
+	}
+	if _, err := store.RestoreDeletedGuest(99999); !errors.Is(err, ErrArchivedUserNotFound) {
+		t.Fatalf("RestoreDeletedGuest(missing) = %v, want %v", err, ErrArchivedUserNotFound)
+	}
+}
+
+func TestUserStoreGuestUpgradePreservesUIDAndPreventsExpiry(t *testing.T) {
+	now := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	statePath := filepath.Join(t.TempDir(), "users.json")
+	store := NewUserStore(
+		WithStateFile(statePath),
+		WithUserStoreNowFunc(func() time.Time { return now }),
+		WithGuestInactiveTTL(7*24*time.Hour),
+	)
+
+	existing, err := store.LoginOrRegister("已占昵称")
+	if err != nil {
+		t.Fatalf("LoginOrRegister existing: %v", err)
+	}
+	guest, err := store.LoginAsGuest("游客_2026")
+	if err != nil {
+		t.Fatalf("LoginAsGuest: %v", err)
+	}
+	store.RecordPvEResult(guest.UID, 1, 1)
+	store.RecordPvPResult(guest.UID, 1)
+
+	if _, err := store.UpgradeGuest(guest.UID, "a"); !errors.Is(err, ErrInvalidNickname) {
+		t.Fatalf("UpgradeGuest(short) = %v, want %v", err, ErrInvalidNickname)
+	}
+	if _, err := store.UpgradeGuest(guest.UID, "游客_9999"); !errors.Is(err, ErrInvalidNickname) {
+		t.Fatalf("UpgradeGuest(guest prefix) = %v, want %v", err, ErrInvalidNickname)
+	}
+	if _, err := store.UpgradeGuest(guest.UID, existing.Nickname); !errors.Is(err, ErrNicknameTaken) {
+		t.Fatalf("UpgradeGuest(taken) = %v, want %v", err, ErrNicknameTaken)
+	}
+
+	upgraded, err := store.UpgradeGuest(guest.UID, "正式棋王")
+	if err != nil {
+		t.Fatalf("UpgradeGuest valid error = %v", err)
+	}
+	if upgraded.UID != guest.UID || upgraded.IsGuest || upgraded.Nickname != "正式棋王" {
+		t.Fatalf("upgraded user = %+v, want UID=%d IsGuest=false Nickname=正式棋王", upgraded, guest.UID)
+	}
+	if upgraded.PvEStats.Easy.Wins != 1 || upgraded.PvPStats.Wins != 1 {
+		t.Fatalf("upgraded stats lost: PvE=%+v PvP=%+v", upgraded.PvEStats, upgraded.PvPStats)
+	}
+	if _, err := store.UpgradeGuest(guest.UID, "再次升级"); !errors.Is(err, ErrNotGuestUser) {
+		t.Fatalf("second UpgradeGuest = %v, want %v", err, ErrNotGuestUser)
+	}
+
+	// 30 天不活跃后升级后的正式账号绝不被清理。
+	now = now.Add(30 * 24 * time.Hour)
+	if removed := store.CleanupInactiveGuests(); removed != 0 {
+		t.Fatalf("CleanupInactiveGuests removed = %d, want 0", removed)
+	}
+	if _, ok := store.GetByUID(guest.UID); !ok {
+		t.Fatalf("upgraded user UID %d must NEVER expire", guest.UID)
 	}
 }

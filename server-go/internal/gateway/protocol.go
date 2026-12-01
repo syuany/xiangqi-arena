@@ -166,30 +166,33 @@ func MarshalEnvelope(cmd uint32, seq uint64, code int32, msg string, payload any
 	return json.Marshal(env)
 }
 
-// LoginReq 表示登录或 JWT 令牌恢复请求。
+// LoginReq 表示登录、游客登录、游客就地升级或 JWT 令牌恢复请求。
 type LoginReq struct {
-	Token    string `json:"token,omitempty"`
-	UID      int64  `json:"uid,omitempty"`
-	Nickname string `json:"nickname,omitempty"`
+	Token        string `json:"token,omitempty"`
+	UID          int64  `json:"uid,omitempty"`
+	Nickname     string `json:"nickname,omitempty"`
+	IsGuest      bool   `json:"is_guest,omitempty"`
+	UpgradeGuest bool   `json:"upgrade_guest,omitempty"`
 }
 
-// LoginResp 表示登录成功响应，返回身份、JWT 令牌、ELO 战绩、分难度人机战绩、积分、皮肤装扮与活跃房间号。
+// LoginResp 表示登录成功响应，返回身份、游客标识、JWT 令牌、ELO 战绩、分难度人机战绩、积分、皮肤装扮与活跃房间号。
 type LoginResp struct {
-	UID              int64           `json:"uid"`
-	Nickname         string          `json:"nickname"`
-	AvatarID         string          `json:"avatar_id,omitempty"`
-	RemainingRenames int             `json:"remaining_renames"`
-	Token            string          `json:"token"`
-	ELO              int32           `json:"elo"`
-	RankTitle        string          `json:"rank_title"`
+	UID              int64                  `json:"uid"`
+	Nickname         string                 `json:"nickname"`
+	IsGuest          bool                   `json:"is_guest"`
+	AvatarID         string                 `json:"avatar_id,omitempty"`
+	RemainingRenames int                    `json:"remaining_renames"`
+	Token            string                 `json:"token"`
+	ELO              int32                  `json:"elo"`
+	RankTitle        string                 `json:"rank_title"`
 	Wins             int32                  `json:"wins"`
 	Losses           int32                  `json:"losses"`
 	Draws            int32                  `json:"draws"`
 	PvEStats         lobby.PvEStats         `json:"pve_stats"`
 	PvPStats         lobby.DifficultyRecord `json:"pvp_stats"`
 	Points           int64                  `json:"points"`
-	Skins            rpc.SkinLoadout `json:"skins"`
-	RoomID           string          `json:"room_id,omitempty"`
+	Skins            rpc.SkinLoadout        `json:"skins"`
+	RoomID           string                 `json:"room_id,omitempty"`
 }
 
 // UpdateProfileReq 表示修改昵称和/或预设头像请求。
@@ -367,24 +370,25 @@ type AnalyzeResp struct {
 
 // GameOverNotify 表示终局推送载荷，包含胜负原因、双方 ELO 增减量、人机分难度战绩与幂等积分奖励。
 type GameOverNotify struct {
-	RoomID            string             `json:"room_id"`
-	MatchID           string             `json:"match_id"`
-	RedUID            int64              `json:"red_uid"`
-	BlackUID          int64              `json:"black_uid"`
-	Winner            rpc.Side           `json:"winner"`
-	Reason            rpc.GameOverReason `json:"reason"`
-	RedELODelta       int32              `json:"red_elo_delta"`
-	BlackELODelta     int32              `json:"black_elo_delta"`
-	RedELO            int32              `json:"red_elo,omitempty"`
-	BlackELO          int32              `json:"black_elo,omitempty"`
-	RedPointsReward   int64              `json:"red_points_reward,omitempty"`
-	BlackPointsReward int64              `json:"black_points_reward,omitempty"`
-	RedPoints         int64              `json:"red_points,omitempty"`
-	BlackPoints       int64              `json:"black_points,omitempty"`
+	RoomID            string                  `json:"room_id"`
+	MatchID           string                  `json:"match_id"`
+	RedUID            int64                   `json:"red_uid"`
+	BlackUID          int64                   `json:"black_uid"`
+	Winner            rpc.Side                `json:"winner"`
+	Reason            rpc.GameOverReason      `json:"reason"`
+	RedELODelta       int32                   `json:"red_elo_delta"`
+	BlackELODelta     int32                   `json:"black_elo_delta"`
+	RedELO            int32                   `json:"red_elo,omitempty"`
+	BlackELO          int32                   `json:"black_elo,omitempty"`
+	RedPointsReward   int64                   `json:"red_points_reward,omitempty"`
+	BlackPointsReward int64                   `json:"black_points_reward,omitempty"`
+	RedPoints         int64                   `json:"red_points,omitempty"`
+	BlackPoints       int64                   `json:"black_points,omitempty"`
 	RedPvEStats       *lobby.PvEStats         `json:"red_pve_stats,omitempty"`
 	BlackPvEStats     *lobby.PvEStats         `json:"black_pve_stats,omitempty"`
 	RedPvPStats       *lobby.DifficultyRecord `json:"red_pvp_stats,omitempty"`
 	BlackPvPStats     *lobby.DifficultyRecord `json:"black_pvp_stats,omitempty"`
+	UndoPenalty       bool                    `json:"undo_penalty,omitempty"`
 }
 
 // ShopListReq 表示积分商城列表查询请求。

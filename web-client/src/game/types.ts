@@ -265,12 +265,23 @@ export interface GameOverNotify {
   black_pve_stats?: PvEStats;
   red_pvp_stats?: DifficultyRecord;
   black_pvp_stats?: DifficultyRecord;
+  undo_penalty?: boolean;
 }
 
-/** Login response payload carrying identity, JWT token, ELO, points, skins, and active room. */
+/** Login, guest login, or in-place guest-to-registered upgrade request payload. */
+export interface LoginReq {
+  token?: string;
+  uid?: number;
+  nickname?: string;
+  is_guest?: boolean;
+  upgrade_guest?: boolean;
+}
+
+/** Login response payload carrying identity, guest flag, JWT token, ELO, points, skins, and active room. */
 export interface LoginResp {
   uid: number;
   nickname: string;
+  is_guest?: boolean;
   avatar_id?: string;
   remaining_renames?: number;
   token: string;
