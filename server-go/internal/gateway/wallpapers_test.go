@@ -354,3 +354,182 @@ func TestIsPrivateOrSpecialIP(t *testing.T) {
 		}
 	}
 }
+
+func TestWallpaperImageProxyCacheHitAndHeaders(t *testing.T) {
+	fakePNG := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}
+	var upstreamHits atomic.Int32
+
+	h := NewWallpaperHandler(WithWallpaperDownloadClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			upstreamHits.Add(1)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(fakePNG)),
+				Header:        http.Header{"Content-Type": []string{"image/png"}},
+				Body:          io.NopCloser(bytes.NewReader(fakePNG)),
+			}, nil
+		}),
+	}))
+
+	target := "/api/wallpapers/image?url=" + url.QueryEscape("https://w.wallhaven.cc/full/aa/wallhaven-aa11bb.png")
+
+	rec1 := httptest.NewRecorder()
+	h.ServeWallpaperImage(rec1, httptest.NewRequest(http.MethodGet, target, nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first image request: expected 200, got %d (%s)", rec1.Code, rec1.Body.String())
+	}
+	if got := rec1.Header().Get("Content-Type"); got != "image/png" {
+		t.Errorf("expected Content-Type image/png, got %q", got)
+	}
+	if got := rec1.Header().Get("Cache-Control"); got != "public, max-age=86400, immutable" {
+		t.Errorf("unexpected Cache-Control: %q", got)
+	}
+	if got := rec1.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("expected X-Content-Type-Options nosniff, got %q", got)
+	}
+	if !bytes.Equal(rec1.Body.Bytes(), fakePNG) {
+		t.Errorf("first response body mismatch")
+	}
+
+	// Second request must be served from the in-memory LRU cache without hitting upstream.
+	rec2 := httptest.NewRecorder()
+	h.ServeWallpaperImage(rec2, httptest.NewRequest(http.MethodGet, target, nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second image request: expected 200, got %d", rec2.Code)
+	}
+	if !bytes.Equal(rec2.Body.Bytes(), fakePNG) {
+		t.Errorf("cached response body mismatch")
+	}
+	if hits := upstreamHits.Load(); hits != 1 {
+		t.Fatalf("expected upstream to be called once, got %d", hits)
+	}
+}
+
+func TestWallpaperImageProxyLRUEviction(t *testing.T) {
+	payloads := map[string][]byte{
+		"/a.jpg":   []byte("AAAA"),     // 4 bytes
+		"/b.jpg":   []byte("BBBB"),     // 4 bytes
+		"/c.jpg":   []byte("CCCC"),     // 4 bytes
+		"/big.jpg": []byte("12345678"), // 8 bytes -> forces byte-budget eviction
+	}
+	hits := make(map[string]int)
+
+	// Entry limit = 2, byte budget = 10.
+	h := NewWallpaperHandler(
+		WithWallpaperImageCacheLimits(2, 10),
+		WithWallpaperDownloadClient(&http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hits[r.URL.Path]++
+				body := payloads[r.URL.Path]
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: int64(len(body)),
+					Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
+					Body:          io.NopCloser(bytes.NewReader(body)),
+				}, nil
+			}),
+		}),
+	)
+
+	fetch := func(path string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/api/wallpapers/image?url="+url.QueryEscape("https://cn.bing.com"+path),
+			nil,
+		)
+		h.ServeWallpaperImage(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: expected 200, got %d", path, rec.Code)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), payloads[path]) {
+			t.Fatalf("GET %s: payload mismatch", path)
+		}
+	}
+
+	// Fill cache with A and B, then access A so B becomes least recently used.
+	fetch("/a.jpg")
+	fetch("/b.jpg")
+	fetch("/a.jpg") // cache hit, promotes A
+
+	// Adding C exceeds maxEntries=2 and must evict B while keeping A.
+	fetch("/c.jpg")
+	fetch("/a.jpg") // still cached
+	if hits["/a.jpg"] != 1 {
+		t.Fatalf("expected /a.jpg to stay cached (1 hit), got %d", hits["/a.jpg"])
+	}
+	fetch("/b.jpg") // evicted -> must re-fetch from upstream
+	if hits["/b.jpg"] != 2 {
+		t.Fatalf("expected /b.jpg to be evicted and re-fetched (2 hits), got %d", hits["/b.jpg"])
+	}
+
+	// Now cache holds [B (4B), A (4B)] = 8B. Fetching /big.jpg (8B) exceeds maxBytes=10
+	// so both A and B must be evicted until totalBytes <= 10.
+	fetch("/big.jpg")
+	fetch("/a.jpg")
+	if hits["/a.jpg"] != 2 {
+		t.Fatalf("expected /a.jpg to be evicted by byte budget (2 hits), got %d", hits["/a.jpg"])
+	}
+}
+
+func TestWallpaperImageProxySSRFAndSVGRejection(t *testing.T) {
+	h := NewWallpaperHandler(WithWallpaperDownloadClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/redirect-evil":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"https://evil.example.com/a.jpg"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			case "/svg":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"image/svg+xml"}},
+					Body:       io.NopCloser(strings.NewReader(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)),
+				}, nil
+			case "/html":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/html"}},
+					Body:       io.NopCloser(strings.NewReader("<html>nope</html>")),
+				}, nil
+			default:
+				t.Fatalf("unexpected upstream request: %s", r.URL.String())
+				return nil, nil
+			}
+		}),
+	}))
+
+	disallowed := []string{
+		"",
+		"http://cn.bing.com/a.jpg",
+		"https://127.0.0.1/a.jpg",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://evil.example.com/a.jpg",
+		"https://cn.bing.com:8443/a.jpg",
+		"https://cn.bing.com/redirect-evil",
+	}
+	for _, raw := range disallowed {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/wallpapers/image?url="+url.QueryEscape(raw), nil)
+		h.ServeWallpaperImage(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("image proxy %q: expected 400, got %d", raw, rec.Code)
+		}
+	}
+
+	for _, path := range []string{"/svg", "/html"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/api/wallpapers/image?url="+url.QueryEscape("https://cn.bing.com"+path),
+			nil,
+		)
+		h.ServeWallpaperImage(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Errorf("image proxy %s: expected 502, got %d", path, rec.Code)
+		}
+	}
+}

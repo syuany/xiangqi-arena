@@ -87,11 +87,13 @@ import {
   type WallpaperItem,
   type WallpaperSource,
   buildWallpaperDownloadUrl,
+  buildWallpaperImageUrl,
   clearSavedWallpaper,
   fetchRemoteWallpapers,
-  formatSafeCssImageUrl,
+  formatProxiedCssImageUrl,
   loadSavedWallpaper,
   pickRandomWallpaper,
+  preloadWallpaperImage,
   saveWallpaper,
 } from './game/wallpapers';
 
@@ -448,8 +450,14 @@ const WALLPAPER_MENU_WIDTH_PX = 236;
 const WALLPAPER_MENU_HEIGHT_PX = 148;
 const WALLPAPER_MENU_PADDING_PX = 12;
 const WALLPAPER_SKELETON_COUNT = 8;
+const WALLPAPER_FADE_MS = 380;
+const RELOAD_AFTER_LEAVE_TIMEOUT_MS = 600;
 
 const activeWallpaper = ref<WallpaperItem | null>(loadSavedWallpaper());
+const displayedWallpaper = ref<WallpaperItem | null>(null);
+const previousWallpaper = ref<WallpaperItem | null>(null);
+const wallpaperLayerOpacity = ref(1);
+const isWallpaperImageLoading = ref(false);
 const wallpaperGalleryOpen = ref(false);
 const wallpaperTab = ref<WallpaperSource>('wallhaven');
 const wallhavenCategory = ref<WallhavenCategory>('all');
@@ -460,6 +468,7 @@ const bingItems = ref<WallpaperItem[]>([]);
 const wallpaperLoading = ref(false);
 const wallpaperError = ref('');
 const isSwitchingRandomWallpaper = ref(false);
+const leaveRoomConfirmOpen = ref(false);
 const wallpaperContextMenu = ref<{ open: boolean; x: number; y: number }>({
   open: false,
   x: 0,
@@ -467,27 +476,54 @@ const wallpaperContextMenu = ref<{ open: boolean; x: number; y: number }>({
 });
 const wallpaperContextMenuRef = ref<HTMLElement | null>(null);
 let wallpaperFetchController: AbortController | null = null;
+let wallpaperLoadSeq = 0;
+let wallpaperFadeCleanupTimer: number | null = null;
+let pendingReloadAfterLeave = false;
+let reloadAfterLeaveTimer: number | null = null;
 
-const isBattleView = computed(
-  () => currentView.value === 'game' || isFullscreen.value,
-);
-const showBattleWallpaper = computed(
-  () => isBattleView.value && activeWallpaper.value !== null,
-);
-const battleWallpaperStyle = computed<Record<string, string>>(() => {
+function clearWallpaperFadeTimer(): void {
+  if (wallpaperFadeCleanupTimer !== null) {
+    window.clearTimeout(wallpaperFadeCleanupTimer);
+    wallpaperFadeCleanupTimer = null;
+  }
+}
+
+function clearReloadAfterLeaveTimer(): void {
+  if (reloadAfterLeaveTimer !== null) {
+    window.clearTimeout(reloadAfterLeaveTimer);
+    reloadAfterLeaveTimer = null;
+  }
+}
+
+function buildWallpaperCssStyle(wp: WallpaperItem | null): Record<string, string> {
   const style: Record<string, string> = {};
-  const wp = activeWallpaper.value;
   if (!wp) return style;
   if (wp.fullUrl) {
-    const safeCssUrl = formatSafeCssImageUrl(wp.fullUrl);
-    if (safeCssUrl) {
-      style.backgroundImage = safeCssUrl;
+    const proxiedCssUrl = formatProxiedCssImageUrl(wp.fullUrl);
+    if (proxiedCssUrl) {
+      style.backgroundImage = proxiedCssUrl;
     }
   } else if (wp.cssBackground) {
     style.background = wp.cssBackground;
   }
   return style;
-});
+}
+
+const isBattleView = computed(
+  () => currentView.value === 'game' || isFullscreen.value,
+);
+const showBattleWallpaper = computed(
+  () =>
+    isBattleView.value &&
+    (displayedWallpaper.value !== null || previousWallpaper.value !== null),
+);
+const battleWallpaperStyle = computed<Record<string, string>>(() => ({
+  ...buildWallpaperCssStyle(displayedWallpaper.value),
+  opacity: String(wallpaperLayerOpacity.value),
+}));
+const previousWallpaperStyle = computed<Record<string, string>>(() =>
+  buildWallpaperCssStyle(previousWallpaper.value),
+);
 const activeWallpaperDownloadUrl = computed(() =>
   buildWallpaperDownloadUrl(activeWallpaper.value),
 );
@@ -497,13 +533,75 @@ const galleryItems = computed<readonly WallpaperItem[]>(() => {
   return SOLID_WALLPAPERS;
 });
 
-function applyWallpaper(item: WallpaperItem): void {
-  activeWallpaper.value = item;
-  saveWallpaper(item);
+function swapDisplayedWallpaper(item: WallpaperItem | null): void {
+  clearWallpaperFadeTimer();
+  previousWallpaper.value = displayedWallpaper.value;
+  displayedWallpaper.value = item;
+  wallpaperLayerOpacity.value = 0;
+  window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
+      if (unmounted) return;
+      wallpaperLayerOpacity.value = 1;
+    });
+  });
+  wallpaperFadeCleanupTimer = window.setTimeout(() => {
+    previousWallpaper.value = null;
+    wallpaperFadeCleanupTimer = null;
+  }, WALLPAPER_FADE_MS);
+}
+
+async function applyWallpaper(
+  item: WallpaperItem,
+  persist = true,
+): Promise<void> {
+  const seq = ++wallpaperLoadSeq;
+
+  if (!item.fullUrl) {
+    isWallpaperImageLoading.value = false;
+    activeWallpaper.value = item;
+    if (persist) {
+      saveWallpaper(item);
+    }
+    swapDisplayedWallpaper(item);
+    return;
+  }
+
+  const proxiedUrl = buildWallpaperImageUrl(item.fullUrl);
+  if (!proxiedUrl) {
+    showToast('壁纸地址无效');
+    return;
+  }
+
+  isWallpaperImageLoading.value = true;
+  try {
+    await preloadWallpaperImage(proxiedUrl);
+    if (seq !== wallpaperLoadSeq || unmounted) {
+      return;
+    }
+    activeWallpaper.value = item;
+    if (persist) {
+      saveWallpaper(item);
+    }
+    swapDisplayedWallpaper(item);
+  } catch {
+    if (seq === wallpaperLoadSeq && !unmounted) {
+      showToast('壁纸加载失败，已保留当前背景');
+    }
+  } finally {
+    if (seq === wallpaperLoadSeq) {
+      isWallpaperImageLoading.value = false;
+    }
+  }
 }
 
 function resetBattleWallpaper(): void {
+  wallpaperLoadSeq += 1;
+  isWallpaperImageLoading.value = false;
+  clearWallpaperFadeTimer();
   activeWallpaper.value = null;
+  displayedWallpaper.value = null;
+  previousWallpaper.value = null;
+  wallpaperLayerOpacity.value = 1;
   clearSavedWallpaper();
   wallpaperContextMenu.value.open = false;
   showToast('已恢复默认背景');
@@ -636,7 +734,7 @@ async function handleRandomSwitchWallpaper(): Promise<void> {
       pickRandomWallpaper(pool, activeWallpaper.value?.id ?? null) ??
       pickRandomWallpaper(SOLID_WALLPAPERS, activeWallpaper.value?.id ?? null);
     if (picked) {
-      applyWallpaper(picked);
+      await applyWallpaper(picked);
       if (pool.length === 0) {
         showToast('在线壁纸暂不可用，已切换至纯色背景');
       }
@@ -831,6 +929,9 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
   }
   if (ev.key === 'Escape') {
+    if (leaveRoomConfirmOpen.value) {
+      leaveRoomConfirmOpen.value = false;
+    }
     if (wallpaperContextMenu.value.open) {
       wallpaperContextMenu.value.open = false;
     }
@@ -1071,7 +1172,7 @@ function buildSeatBar(side: SideValue): SeatBarData {
     const isBot = !isMySeat;
     const nickname = isMySeat
       ? myNickname.value.trim() || '棋友'
-      : `揭棋 AI（${aiDifficultyLabel.value}）`;
+      : aiDifficultyLabel.value;
     const capturedSide: SideValue = isRed ? Side.BLACK : Side.RED;
     const capturedSkinId =
       capturedSide === Side.RED ? redPieceSkinId.value : blackPieceSkinId.value;
@@ -1533,6 +1634,14 @@ function handleEnvelope(env: WsEnvelope): void {
     if (env.cmd === CmdId.UPDATE_PROFILE_REQ || env.cmd === CmdId.UPDATE_PROFILE_RESP) {
       isUpdatingProfile.value = false;
     }
+    if (env.cmd === CmdId.LEAVE_ROOM_REQ || env.cmd === CmdId.LEAVE_ROOM_RESP) {
+      if (pendingReloadAfterLeave) {
+        pendingReloadAfterLeave = false;
+        clearReloadAfterLeaveTimer();
+        window.location.reload();
+        return;
+      }
+    }
     if (env.cmd === CmdId.ANALYZE_REQ || env.cmd === CmdId.ANALYZE_RESP) {
       isAnalyzingStep.value = false;
       if (pendingAnalyzeWaiter) {
@@ -1896,6 +2005,15 @@ function handleEnvelope(env: WsEnvelope): void {
         const waiter = pendingAnalyzeWaiter;
         pendingAnalyzeWaiter = null;
         waiter.resolve(analysis);
+      }
+      break;
+    }
+
+    case CmdId.LEAVE_ROOM_RESP: {
+      if (pendingReloadAfterLeave) {
+        pendingReloadAfterLeave = false;
+        clearReloadAfterLeaveTimer();
+        window.location.reload();
       }
       break;
     }
@@ -2542,19 +2660,8 @@ async function handlePvEEntryWithPreload(): Promise<void> {
   handleStartPvE();
 }
 
-async function handleStartMatch(): Promise<void> {
-  if (isMatching.value || hasActiveRoom.value) return;
-  const [authed] = await Promise.all([
-    ensureAuthenticatedSession(),
-    ensureAssetsPreloaded(),
-  ]);
-  if (unmounted || !authed) return;
-  enterGameLobby();
-  if (isMatching.value || hasActiveRoom.value) return;
-  wsClient.send(CmdId.MATCH_START_REQ, {
-    mode: GameMode.JIEQI,
-    match_type: MatchType.RANKED_PVP,
-  });
+function handleStartMatch(): void {
+  showToast('PVP 在线匹配敬请期待');
 }
 
 function handleStartPvE(): void {
@@ -2589,8 +2696,76 @@ function selectPreferredSide(side: SideValue): void {
   }
 }
 
+function scheduleReloadAfterLeave(roomId: string): void {
+  pendingReloadAfterLeave = true;
+  clearReloadAfterLeaveTimer();
+  wsClient.send(CmdId.LEAVE_ROOM_REQ, { room_id: roomId });
+  reloadAfterLeaveTimer = window.setTimeout(() => {
+    if (pendingReloadAfterLeave) {
+      pendingReloadAfterLeave = false;
+      reloadAfterLeaveTimer = null;
+      window.location.reload();
+    }
+  }, RELOAD_AFTER_LEAVE_TIMEOUT_MS);
+}
+
 function handleNewPvEGame(): void {
+  if (updateAvailable.value) {
+    if (
+      snapshot.value &&
+      hasActiveRoom.value &&
+      isPvERoom.value &&
+      wsClient.isOpen()
+    ) {
+      scheduleReloadAfterLeave(snapshot.value.room_id);
+      return;
+    }
+    window.location.reload();
+    return;
+  }
   void handlePvEEntryWithPreload();
+}
+
+function executeLeaveRoom(): void {
+  leaveRoomConfirmOpen.value = false;
+  const activeRoomId =
+    snapshot.value && hasActiveRoom.value ? snapshot.value.room_id : '';
+
+  if (updateAvailable.value) {
+    if (activeRoomId && wsClient.isOpen()) {
+      scheduleReloadAfterLeave(activeRoomId);
+      return;
+    }
+    window.location.reload();
+    return;
+  }
+
+  if (activeRoomId && wsClient.isOpen()) {
+    wsClient.send(CmdId.LEAVE_ROOM_REQ, { room_id: activeRoomId });
+  }
+  resetBoardAndMatchState();
+  redrawBoard();
+  goJieqiLobby();
+}
+
+function handleLeaveRoomClick(): void {
+  if (snapshot.value && snapshot.value.state === RoomState.PLAYING) {
+    if (isPvERoom.value) {
+      leaveRoomConfirmOpen.value = true;
+      return;
+    }
+    showToast('在线对战进行中，请先认输或等待对局结束');
+    return;
+  }
+  executeLeaveRoom();
+}
+
+function cancelLeaveRoom(): void {
+  leaveRoomConfirmOpen.value = false;
+}
+
+function confirmLeaveRoom(): void {
+  executeLeaveRoom();
 }
 
 function handleUndo(): void {
@@ -3275,6 +3450,14 @@ onMounted(() => {
   }
   applyTheme(initialTheme);
 
+  if (activeWallpaper.value) {
+    if (activeWallpaper.value.fullUrl) {
+      void applyWallpaper(activeWallpaper.value, false);
+    } else {
+      displayedWallpaper.value = activeWallpaper.value;
+    }
+  }
+
   const savedToken = sessionStorage.getItem(STORAGE_JWT_KEY) || '';
   const savedNick = sessionStorage.getItem(STORAGE_NICKNAME_KEY) || '';
   if (savedNick) {
@@ -3364,6 +3547,8 @@ onBeforeUnmount(() => {
   clearAccountHoverTimer();
   clearPreloadOverlayTimer();
   clearPveReadyTimer();
+  clearWallpaperFadeTimer();
+  clearReloadAfterLeaveTimer();
   if (wallpaperFetchController) {
     wallpaperFetchController.abort();
     wallpaperFetchController = null;
@@ -3408,15 +3593,37 @@ onBeforeUnmount(() => {
     }"
     :data-theme="theme"
   >
-    <!-- Full-bleed battle room wallpaper layer (extends behind transparent navbar) -->
+    <!-- Full-bleed battle room wallpaper layers (underlay + opacity crossfade foreground) -->
     <div
       v-if="showBattleWallpaper"
-      class="battle-wallpaper-layer"
-      :style="battleWallpaperStyle"
+      class="battle-wallpaper-stack"
       aria-hidden="true"
     >
+      <div
+        v-if="previousWallpaper"
+        class="battle-wallpaper-layer battle-wallpaper-underlay"
+        :style="previousWallpaperStyle"
+      />
+      <div
+        v-if="displayedWallpaper"
+        class="battle-wallpaper-layer battle-wallpaper-foreground"
+        :style="battleWallpaperStyle"
+      />
       <div class="battle-wallpaper-scrim" />
     </div>
+
+    <!-- Subtle non-intrusive wallpaper preload indicator -->
+    <Transition name="ctx-fade">
+      <div
+        v-if="isBattleView && isWallpaperImageLoading"
+        class="wallpaper-loading-pill"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="wallpaper-loading-spinner" aria-hidden="true" />
+        <span>壁纸加载中…</span>
+      </div>
+    </Transition>
 
     <!-- Top navigation bar with 3 direct game mode links -->
     <header
@@ -4281,8 +4488,8 @@ onBeforeUnmount(() => {
             </button>
           </article>
 
-          <!-- Mode Card 2: Ranked Online Match -->
-          <article class="jieqi-mode-card">
+          <!-- Mode Card 2: Ranked Online Match (Coming Soon) -->
+          <article class="jieqi-mode-card is-soon">
             <div class="jieqi-card-top">
               <div class="jieqi-card-icon">
                 <svg
@@ -4299,8 +4506,11 @@ onBeforeUnmount(() => {
                   <path d="M16 3.13a4 4 0 0 1 0 7.75" />
                 </svg>
               </div>
-              <div>
-                <h2 class="jieqi-card-title">在线匹配</h2>
+              <div class="jieqi-card-heading">
+                <div class="jieqi-card-title-row">
+                  <h2 class="jieqi-card-title">在线匹配</h2>
+                  <span class="home-mode-badge soon">敬请期待</span>
+                </div>
                 <p class="jieqi-card-desc">实时棋力排位撮合，实力相当</p>
               </div>
             </div>
@@ -4310,30 +4520,16 @@ onBeforeUnmount(() => {
               <strong class="jieqi-elo-value">{{ myElo }}</strong>
             </div>
 
-            <div v-if="isMatching" class="jieqi-matching-status">
-              <span class="matching-pulse-dot" />
-              <span>正在寻找对手 · {{ matchElapsedSec }}s（预计 {{ matchEstimatedSec }}s）</span>
-            </div>
-            <p v-else class="jieqi-match-note">
-              系统将按棋力动态扩圈匹配在线棋友，撮合成功后自动进入对局。
+            <p class="jieqi-match-note">
+              在线排位匹配功能正在打磨中，敬请期待后续版本开放；目前可体验人机对弈或好友房约战。
             </p>
 
             <button
-              v-if="!isMatching"
-              class="jieqi-card-cta"
+              class="jieqi-card-cta is-coming-soon"
               type="button"
-              :disabled="hasActiveRoom || isPreloadingAssets"
               @click="handleStartMatch"
             >
-              <span>开始匹配</span>
-            </button>
-            <button
-              v-else
-              class="jieqi-card-cta danger"
-              type="button"
-              @click="handleCancelMatch"
-            >
-              <span>取消匹配（{{ matchElapsedSec }}s）</span>
+              <span>敬请期待</span>
             </button>
           </article>
         </div>
@@ -4438,9 +4634,8 @@ onBeforeUnmount(() => {
               <div class="player-info">
                 <div class="player-name-row">
                   <span class="player-name">{{ topSeat.nickname }}</span>
-                  <span v-if="topSeat.isReady" class="seat-ready-pill">已准备</span>
                   <span
-                    v-else-if="topSeat.seated"
+                    v-if="topSeat.seated"
                     class="presence-dot"
                     :class="{ online: topSeat.online }"
                   />
@@ -4499,6 +4694,12 @@ onBeforeUnmount(() => {
                 role="dialog"
                 aria-label="对局准备"
               >
+                <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
+                  <div class="pve-ready-stamp" aria-label="AI 已准备">
+                    <span>已准备</span>
+                  </div>
+                </div>
+
                 <div class="pve-ready-card">
                   <div class="pve-ready-title-wrap">
                     <span class="pve-ready-title-diamond" aria-hidden="true" />
@@ -5025,6 +5226,26 @@ onBeforeUnmount(() => {
               <line x1="17" y1="9" x2="23" y2="15" />
             </svg>
             <span>{{ isMuted ? '静音' : '音效' }}</span>
+          </button>
+
+          <button
+            class="tool-btn"
+            title="退出房间并返回揭棋大厅"
+            @click="handleLeaveRoomClick"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+            <span>退出房间</span>
           </button>
         </aside>
       </div>
@@ -5576,19 +5797,6 @@ onBeforeUnmount(() => {
                 <path d="M4 19h16" stroke-linecap="round" />
               </svg>
             </button>
-            <button
-              class="wp-ctx-icon-btn"
-              type="button"
-              title="使用快捷键 Ctrl+G 快速打开壁纸库"
-              aria-label="打开壁纸库"
-              @click.stop="openWallpaperGallery"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="3" y="4" width="18" height="16" rx="2.5" />
-                <circle cx="8.5" cy="9.5" r="1.5" />
-                <path d="M21 15l-5-5-6 6-2-2-5 5" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </button>
           </span>
         </div>
 
@@ -5815,6 +6023,41 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </section>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- Leave active PvE room confirmation dialog -->
+    <Transition name="modal-fade">
+      <div
+        v-if="leaveRoomConfirmOpen"
+        class="leave-confirm-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="确认退出房间"
+        @click.self="cancelLeaveRoom"
+      >
+        <div class="leave-confirm-dialog">
+          <h3 class="leave-confirm-title">退出房间</h3>
+          <p class="leave-confirm-text">
+            人机对局进行中，退出将放弃本局且不计入战绩，确定退出房间？
+          </p>
+          <div class="leave-confirm-actions">
+            <button
+              class="ghost-btn"
+              type="button"
+              @click="cancelLeaveRoom"
+            >
+              取消
+            </button>
+            <button
+              class="solid-btn compact"
+              type="button"
+              @click="confirmLeaveRoom"
+            >
+              确认退出
+            </button>
+          </div>
         </div>
       </div>
     </Transition>
@@ -6879,6 +7122,28 @@ onBeforeUnmount(() => {
 .jieqi-mode-card:hover {
   border-color: var(--border-strong);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+
+.jieqi-mode-card.is-soon {
+  opacity: 0.78;
+}
+
+.jieqi-card-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.jieqi-card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.jieqi-card-cta.is-coming-soon {
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+  background: transparent;
 }
 
 .jieqi-card-top {
@@ -8614,26 +8879,23 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: flex-end;
   flex-shrink: 0;
-  min-width: 56px;
+  width: 72px;
 }
 
 .shop-action .ghost-btn,
-.shop-action .solid-btn.compact {
-  min-width: 52px;
+.shop-action .solid-btn.compact,
+.shop-action .equipped-text {
+  width: 72px;
   height: 28px;
-  padding: 0 10px;
+  padding: 0;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  text-align: center;
 }
 
 .equipped-text {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 52px;
-  height: 28px;
-  padding: 0 8px;
   font-size: 12px;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -8819,15 +9081,104 @@ onBeforeUnmount(() => {
   position: relative;
 }
 
-.battle-wallpaper-layer {
+.battle-wallpaper-stack {
   position: fixed;
   inset: 0;
   z-index: 0;
   pointer-events: none;
+}
+
+.battle-wallpaper-layer {
+  position: absolute;
+  inset: 0;
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
-  transition: background-image 0.35s ease, background 0.35s ease;
+}
+
+.battle-wallpaper-foreground {
+  transition: opacity 0.35s ease;
+}
+
+.wallpaper-loading-pill {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 115;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: rgba(20, 22, 27, 0.82);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #eef0f4;
+  font-size: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  pointer-events: none;
+}
+
+.wallpaper-loading-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: #eef0f4;
+  animation: wp-spin 0.75s linear infinite;
+}
+
+@keyframes wp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.leave-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 135;
+  background: rgba(8, 10, 14, 0.56);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.leave-confirm-dialog {
+  width: min(380px, 92vw);
+  padding: 20px 22px;
+  border-radius: 14px;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.44);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.leave-confirm-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.leave-confirm-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.leave-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 4px;
 }
 
 .battle-wallpaper-scrim {

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,14 +20,16 @@ import (
 )
 
 const (
-	defaultBingBaseURL      = "https://cn.bing.com"
-	defaultWallhavenBaseURL = "https://wallhaven.cc"
-	defaultWallpaperTTL     = 15 * time.Minute
-	defaultUpstreamTimeout  = 8 * time.Second
-	maxUpstreamJSONBytes    = 2 << 20  // 2 MiB
-	maxDownloadImageBytes   = 15 << 20 // 15 MiB
-	maxWallhavenPage        = 20
-	maxDownloadRedirects    = 3
+	defaultBingBaseURL          = "https://cn.bing.com"
+	defaultWallhavenBaseURL     = "https://wallhaven.cc"
+	defaultWallpaperTTL         = 15 * time.Minute
+	defaultUpstreamTimeout      = 8 * time.Second
+	maxUpstreamJSONBytes        = 2 << 20  // 2 MiB
+	maxDownloadImageBytes       = 15 << 20 // 15 MiB
+	maxWallhavenPage            = 20
+	maxDownloadRedirects        = 3
+	defaultImageCacheMaxEntries = 12
+	defaultImageCacheMaxBytes   = 32 << 20 // 32 MiB
 )
 
 var (
@@ -113,13 +116,102 @@ func WithWallpaperCacheTTL(ttl time.Duration) WallpaperOption {
 	}
 }
 
+// WithWallpaperImageCacheLimits overrides the bounded in-memory LRU image cache
+// entry count and byte budget (primarily for tuning and unit tests).
+func WithWallpaperImageCacheLimits(maxEntries int, maxBytes int64) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if maxEntries > 0 && maxBytes > 0 {
+			h.imageCache = newWallpaperImageLRU(maxEntries, maxBytes)
+		}
+	}
+}
+
 type wallpaperCacheEntry struct {
 	items     []WallpaperItem
 	expiresAt time.Time
 }
 
+type cachedWallpaperImage struct {
+	key         string
+	contentType string
+	data        []byte
+}
+
+type wallpaperImageLRU struct {
+	mu         sync.Mutex
+	maxEntries int
+	maxBytes   int64
+	totalBytes int64
+	order      *list.List
+	entries    map[string]*list.Element
+}
+
+func newWallpaperImageLRU(maxEntries int, maxBytes int64) *wallpaperImageLRU {
+	return &wallpaperImageLRU{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		order:      list.New(),
+		entries:    make(map[string]*list.Element, maxEntries),
+	}
+}
+
+func (c *wallpaperImageLRU) get(key string) (string, []byte, bool) {
+	if c == nil {
+		return "", nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.entries[key]
+	if !ok {
+		return "", nil, false
+	}
+	c.order.MoveToFront(elem)
+	entry := elem.Value.(*cachedWallpaperImage)
+	return entry.contentType, entry.data, true
+}
+
+func (c *wallpaperImageLRU) put(key, contentType string, data []byte) {
+	if c == nil || len(data) == 0 || int64(len(data)) > c.maxBytes {
+		return
+	}
+	copied := make([]byte, len(data))
+	copy(copied, data)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if elem, ok := c.entries[key]; ok {
+		entry := elem.Value.(*cachedWallpaperImage)
+		c.totalBytes -= int64(len(entry.data))
+		entry.contentType = contentType
+		entry.data = copied
+		c.totalBytes += int64(len(copied))
+		c.order.MoveToFront(elem)
+	} else {
+		elem := c.order.PushFront(&cachedWallpaperImage{
+			key:         key,
+			contentType: contentType,
+			data:        copied,
+		})
+		c.entries[key] = elem
+		c.totalBytes += int64(len(copied))
+	}
+
+	for c.order.Len() > c.maxEntries || c.totalBytes > c.maxBytes {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		entry := oldest.Value.(*cachedWallpaperImage)
+		c.order.Remove(oldest)
+		delete(c.entries, entry.key)
+		c.totalBytes -= int64(len(entry.data))
+	}
+}
+
 // WallpaperHandler serves the in-memory wallpaper catalog proxy
-// (GET /api/wallpapers) and SSRF-hardened streaming download endpoint
+// (GET /api/wallpapers), memory-LRU cached image proxy
+// (GET /api/wallpapers/image), and SSRF-hardened streaming download endpoint
 // (GET /api/wallpapers/download).
 type WallpaperHandler struct {
 	bingBaseURL      string
@@ -130,8 +222,9 @@ type WallpaperHandler struct {
 	logger           *zap.Logger
 	nowFn            func() time.Time
 
-	mu    sync.RWMutex
-	cache map[string]wallpaperCacheEntry
+	mu         sync.RWMutex
+	cache      map[string]wallpaperCacheEntry
+	imageCache *wallpaperImageLRU
 }
 
 // NewWallpaperHandler creates a WallpaperHandler with safe production defaults.
@@ -147,6 +240,7 @@ func NewWallpaperHandler(opts ...WallpaperOption) *WallpaperHandler {
 		logger:         zap.NewNop(),
 		nowFn:          time.Now,
 		cache:          make(map[string]wallpaperCacheEntry),
+		imageCache:     newWallpaperImageLRU(defaultImageCacheMaxEntries, defaultImageCacheMaxBytes),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -401,6 +495,92 @@ func (h *WallpaperHandler) ServeWallpaperDownload(w http.ResponseWriter, r *http
 	if _, copyErr := io.Copy(w, limited); copyErr != nil {
 		h.logger.Debug("wallpaper download stream interrupted", zap.Error(copyErr))
 	}
+}
+
+// ServeWallpaperImage serves a remote wallpaper image through an SSRF-hardened,
+// bounded in-memory LRU cache (zero disk writes) with immutable browser caching.
+func (h *WallpaperHandler) ServeWallpaperImage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	targetURL, err := validateDownloadURL(r.URL.Query().Get("url"))
+	if err != nil {
+		writeWallpaperError(w, http.StatusBadRequest, "disallowed wallpaper url")
+		return
+	}
+
+	cacheKey := targetURL.String()
+	if contentType, cachedData, ok := h.imageCache.get(cacheKey); ok {
+		writeCachedWallpaperImage(w, contentType, cachedData)
+		return
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cacheKey, nil)
+	if err != nil {
+		writeWallpaperError(w, http.StatusBadRequest, "invalid image request")
+		return
+	}
+	req.Header.Set("User-Agent", "XiangqiArena-Gateway/1.0")
+	req.Header.Set("Accept", "image/*")
+
+	resp, err := h.downloadClient.Do(req)
+	if err != nil {
+		if errors.Is(err, errDisallowedRedirectTarget) || errors.Is(err, errInvalidDownloadURL) || errors.Is(err, errDisallowedIPAddress) {
+			writeWallpaperError(w, http.StatusBadRequest, "disallowed image target")
+			return
+		}
+		h.logger.Warn("wallpaper image upstream error",
+			zap.String("host", targetURL.Hostname()),
+			zap.Error(err),
+		)
+		writeWallpaperError(w, http.StatusBadGateway, "failed to fetch wallpaper")
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		writeWallpaperError(w, http.StatusBadGateway, "upstream returned non-200 status")
+		return
+	}
+
+	if resp.ContentLength > maxDownloadImageBytes {
+		writeWallpaperError(w, http.StatusRequestEntityTooLarge, "wallpaper exceeds size limit")
+		return
+	}
+
+	contentType, _, err := parseImageContentType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		writeWallpaperError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadImageBytes+1))
+	if err != nil {
+		h.logger.Warn("wallpaper image read error",
+			zap.String("host", targetURL.Hostname()),
+			zap.Error(err),
+		)
+		writeWallpaperError(w, http.StatusBadGateway, "failed to read wallpaper")
+		return
+	}
+	if len(data) > maxDownloadImageBytes {
+		writeWallpaperError(w, http.StatusRequestEntityTooLarge, "wallpaper exceeds size limit")
+		return
+	}
+
+	h.imageCache.put(cacheKey, contentType, data)
+	writeCachedWallpaperImage(w, contentType, data)
+}
+
+func writeCachedWallpaperImage(w http.ResponseWriter, contentType string, data []byte) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (h *WallpaperHandler) getCached(key string) ([]WallpaperItem, bool) {

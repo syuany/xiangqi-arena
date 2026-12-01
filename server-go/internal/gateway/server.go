@@ -550,6 +550,7 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdHintReq, s.handleHint)
 	s.router.Handle(CmdDrawOfferReq, s.handleDrawOffer)
 	s.router.Handle(CmdAnalyzeReq, s.handleAnalyze)
+	s.router.Handle(CmdLeaveRoomReq, s.handleLeaveRoom)
 	s.router.Handle(CmdShopListReq, s.handleShopList)
 	s.router.Handle(CmdShopBuyReq, s.handleShopBuy)
 	s.router.Handle(CmdSkinEquipReq, s.handleSkinEquip)
@@ -1019,6 +1020,81 @@ func (s *Server) abandonPvERoom(roomID string) {
 	}
 	s.stopBotForRoom(roomID)
 	s.unbindRoom(roomID)
+}
+
+func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdLeaveRoomResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+
+	var req LeaveRoomReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "invalid leave room payload")
+			return nil
+		}
+	}
+
+	roomID := strings.TrimSpace(req.RoomID)
+	if roomID == "" {
+		roomID = s.roomOfUID(sess.UID())
+	}
+	if roomID == "" {
+		frame, err := MarshalEnvelope(CmdLeaveRoomResp, seq, ErrOK, "", LeaveRoomResp{
+			Left: false,
+		})
+		if err != nil {
+			return err
+		}
+		_ = sess.Send(frame)
+		return nil
+	}
+
+	binding := s.getRoomBinding(roomID)
+	if binding == nil {
+		// 若房间绑定已不存在，顺手清理残留的 uidRoom 映射以保持幂等。
+		s.roomMu.Lock()
+		if s.uidRoom[sess.UID()] == roomID {
+			delete(s.uidRoom, sess.UID())
+		}
+		s.roomMu.Unlock()
+		frame, err := MarshalEnvelope(CmdLeaveRoomResp, seq, ErrOK, "", LeaveRoomResp{
+			RoomID: roomID,
+			Left:   true,
+		})
+		if err != nil {
+			return err
+		}
+		_ = sess.Send(frame)
+		return nil
+	}
+
+	if sess.UID() != binding.redUID && sess.UID() != binding.blackUID {
+		s.sendError(sess, CmdLeaveRoomResp, seq, ErrUnauthorized, "not a member of the room")
+		return nil
+	}
+
+	if binding.isPvE {
+		// 人机对局允许随时放弃并退出房间，不结算胜负、不计入战绩、不扣棋力或积分。
+		s.abandonPvERoom(roomID)
+	} else {
+		if s.isUserInPlayingMatch(ctx, sess.UID()) {
+			s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
+			return nil
+		}
+		s.unbindRoom(roomID)
+	}
+
+	frame, err := MarshalEnvelope(CmdLeaveRoomResp, seq, ErrOK, "", LeaveRoomResp{
+		RoomID: roomID,
+		Left:   true,
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+	return nil
 }
 
 func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, user lobby.User, mode rpc.GameMode, diff rpc.AIDifficulty, preferredSide rpc.Side) error {

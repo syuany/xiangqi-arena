@@ -77,6 +77,10 @@ const (
 	CmdAnalyzeReq uint32 = 315
 	// CmdAnalyzeResp 返回复盘局面 AI 推荐走法与胜率估计。
 	CmdAnalyzeResp uint32 = 316
+	// CmdLeaveRoomReq 请求主动退出当前房间（人机进行中放弃不计入战绩）。
+	CmdLeaveRoomReq uint32 = 317
+	// CmdLeaveRoomResp 返回退出房间结果。
+	CmdLeaveRoomResp uint32 = 318
 
 	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
 	CmdShopListReq uint32 = 401
@@ -366,6 +370,17 @@ type AnalyzeResp struct {
 	From            rpc.Position `json:"from"`
 	To              rpc.Position `json:"to"`
 	WinrateEstimate float64      `json:"winrate_estimate"`
+}
+
+// LeaveRoomReq 表示主动退出房间请求。
+type LeaveRoomReq struct {
+	RoomID string `json:"room_id,omitempty"`
+}
+
+// LeaveRoomResp 表示主动退出房间响应。
+type LeaveRoomResp struct {
+	RoomID string `json:"room_id,omitempty"`
+	Left   bool   `json:"left"`
 }
 
 // GameOverNotify 表示终局推送载荷，包含胜负原因、双方 ELO 增减量、人机分难度战绩与幂等积分奖励。

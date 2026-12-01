@@ -39,6 +39,8 @@ export const CmdId = {
   DRAW_OFFER_RESP: 314,
   ANALYZE_REQ: 315,
   ANALYZE_RESP: 316,
+  LEAVE_ROOM_REQ: 317,
+  LEAVE_ROOM_RESP: 318,
   SHOP_LIST_REQ: 401,
   SHOP_LIST_RESP: 402,
   SHOP_BUY_REQ: 403,
@@ -415,6 +417,12 @@ export interface AnalyzeResp {
   from: Position;
   to: Position;
   winrate_estimate: number;
+}
+
+/** Response confirming the player has left the room. */
+export interface LeaveRoomResp {
+  room_id?: string;
+  left: boolean;
 }
 
 /** Unified WebSocket JSON envelope. */

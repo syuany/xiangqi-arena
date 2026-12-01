@@ -173,6 +173,7 @@ func main() {
 	mux.HandleFunc("/api/replays", gwServer.ServeReplays)
 	mux.HandleFunc("/api/replays/", gwServer.ServeReplays)
 	mux.HandleFunc("/api/wallpapers", wallpaperHandler.ServeWallpapers)
+	mux.HandleFunc("/api/wallpapers/image", wallpaperHandler.ServeWallpaperImage)
 	mux.HandleFunc("/api/wallpapers/download", wallpaperHandler.ServeWallpaperDownload)
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {

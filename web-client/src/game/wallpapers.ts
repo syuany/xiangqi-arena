@@ -332,6 +332,64 @@ export async function fetchRemoteWallpapers(
 }
 
 /**
+ * Builds the safe gateway memory-cached image proxy URL for a validated
+ * remote wallpaper URL, or returns null if the URL is rejected.
+ */
+export function buildWallpaperImageUrl(rawUrl: string): string | null {
+  if (!isSafeWallpaperUrl(rawUrl)) return null;
+  const params = new URLSearchParams({ url: rawUrl });
+  return `/api/wallpapers/image?${params.toString()}`;
+}
+
+/**
+ * Formats a validated wallpaper URL into a safe CSS `url("...")` pointing to
+ * the gateway memory-LRU image proxy endpoint. Returns null if rejected.
+ */
+export function formatProxiedCssImageUrl(rawUrl: string): string | null {
+  const proxiedUrl = buildWallpaperImageUrl(rawUrl);
+  if (!proxiedUrl) return null;
+  const escaped = proxiedUrl
+    .replace(/\\/g, '%5C')
+    .replace(/"/g, '%22')
+    .replace(/\)/g, '%29');
+  return `url("${escaped}")`;
+}
+
+/**
+ * Loads and decodes a wallpaper image offscreen so it can be atomically
+ * swapped into the background without progressive line-by-line painting.
+ */
+export function preloadWallpaperImage(url: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const img = new Image();
+    img.decoding = 'async';
+    let settled = false;
+    const finishOk = (): void => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const handleLoad = (): void => {
+      if (typeof img.decode === 'function') {
+        void img.decode().then(finishOk, finishOk);
+      } else {
+        finishOk();
+      }
+    };
+    img.onload = handleLoad;
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('壁纸图片加载失败'));
+    };
+    img.src = url;
+    if (img.complete && img.naturalWidth > 0) {
+      handleLoad();
+    }
+  });
+}
+
+/**
  * Builds the safe gateway streaming download URL for an image wallpaper, or
  * returns null for non-downloadable solid/gradient presets or unsafe URLs.
  */

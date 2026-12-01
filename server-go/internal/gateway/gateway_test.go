@@ -2660,3 +2660,90 @@ func TestGatewayPvEUndoPolicyByDifficultyAndPointsPenalty(t *testing.T) {
 		t.Fatalf("easy game over after undo = %+v, want UndoPenalty=true RedPointsReward=%d", over, wantHalfLoss)
 	}
 }
+
+func TestGatewayLeavePvERoomDoesNotAffectStats(t *testing.T) {
+	mockAI := &mockAIBackend{}
+	srv, _, wsURL, cleanup := dialTestGateway(t,
+		WithAIBackend(mockAI),
+		WithBotThinkDelay(15*time.Millisecond, 25*time.Millisecond),
+	)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial leave pve room test: %v", err)
+	}
+	defer conn.Close()
+
+	loginEnv := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "退房测试棋手"})
+	if loginEnv.Code != ErrOK {
+		t.Fatalf("login failed: %+v", loginEnv)
+	}
+	var loginResp LoginResp
+	_ = json.Unmarshal(loginEnv.Payload, &loginResp)
+	initialELO := loginResp.ELO
+	initialWins := loginResp.Wins
+	initialLosses := loginResp.Losses
+	initialDraws := loginResp.Draws
+	initialPvEStats := loginResp.PvEStats
+
+	// Start an active PvE match and make one move so it is actively playing.
+	startEnv := wsSendAndRead(t, conn, CmdMatchStartReq, 2, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyMedium,
+	})
+	if startEnv.Code != ErrOK {
+		t.Fatalf("start PvE failed: %+v", startEnv)
+	}
+	mfEnv := wsReadEnv(t, conn)
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(mfEnv.Payload, &mf)
+	_ = wsReadEnv(t, conn) // initial snapshot
+
+	mvEnv := wsSendAndRead(t, conn, CmdMoveReq, 3, MoveReq{
+		RoomID: mf.RoomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	if mvEnv.Code != ErrOK {
+		t.Fatalf("move failed: %+v", mvEnv)
+	}
+	_ = wsReadEnv(t, conn) // AI reply move
+
+	// Leave the active PvE room via CmdLeaveRoomReq.
+	leaveEnv := wsSendAndRead(t, conn, CmdLeaveRoomReq, 4, LeaveRoomReq{RoomID: mf.RoomID})
+	if leaveEnv.Cmd != CmdLeaveRoomResp || leaveEnv.Code != ErrOK {
+		t.Fatalf("leave room failed: %+v", leaveEnv)
+	}
+	var leaveResp LeaveRoomResp
+	_ = json.Unmarshal(leaveEnv.Payload, &leaveResp)
+	if !leaveResp.Left || leaveResp.RoomID != mf.RoomID {
+		t.Fatalf("leave resp = %+v, want Left=true RoomID=%q", leaveResp, mf.RoomID)
+	}
+
+	// Verify room binding, uidRoom, and bot are cleanly removed.
+	if srv.getRoomBinding(mf.RoomID) != nil {
+		t.Fatalf("room binding %q should be removed after leave", mf.RoomID)
+	}
+	if curRoom := srv.roomOfUID(loginResp.UID); curRoom != "" {
+		t.Fatalf("uidRoom(%d) = %q, want empty", loginResp.UID, curRoom)
+	}
+	srv.botMu.Lock()
+	_, botExists := srv.bots[mf.RoomID]
+	srv.botMu.Unlock()
+	if botExists {
+		t.Fatalf("bot for room %q should be stopped and removed", mf.RoomID)
+	}
+
+	// Verify user stats and ELO are completely untouched.
+	u, ok := srv.users.GetByUID(loginResp.UID)
+	if !ok {
+		t.Fatalf("user %d not found", loginResp.UID)
+	}
+	if u.ELO != initialELO || u.Wins != initialWins || u.Losses != initialLosses || u.Draws != initialDraws || u.PvEStats != initialPvEStats {
+		t.Fatalf("leaving PvE room altered user stats: got (elo=%d,w=%d,l=%d,d=%d,pve=%+v), want (%d,%d,%d,%d,%+v)",
+			u.ELO, u.Wins, u.Losses, u.Draws, u.PvEStats,
+			initialELO, initialWins, initialLosses, initialDraws, initialPvEStats)
+	}
+}
