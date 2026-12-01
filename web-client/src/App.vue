@@ -76,6 +76,24 @@ import {
   pieceLabel,
 } from './game/types';
 import { type ConnectionStatus, WsClient } from './net/wsClient';
+import {
+  SOLID_WALLPAPERS,
+  WALLHAVEN_CATEGORIES,
+  WALLHAVEN_MAX_PAGE,
+  WALLHAVEN_MIN_PAGE,
+  WALLHAVEN_SORTS,
+  type WallhavenCategory,
+  type WallhavenSort,
+  type WallpaperItem,
+  type WallpaperSource,
+  buildWallpaperDownloadUrl,
+  clearSavedWallpaper,
+  fetchRemoteWallpapers,
+  formatSafeCssImageUrl,
+  loadSavedWallpaper,
+  pickRandomWallpaper,
+  saveWallpaper,
+} from './game/wallpapers';
 
 type ThemeMode = 'dark' | 'light';
 type DrawerTab = 'create' | 'join' | 'rank' | 'chat' | 'shop' | 'replay';
@@ -398,7 +416,298 @@ const manualFlip = ref(false);
 const lastSettlement = ref<GameOverNotify | null>(null);
 
 const chatInput = ref('');
+const chatInputRef = ref<HTMLInputElement | null>(null);
 const roomMessages = ref<ChatBroadcast[]>([]);
+
+type EmojiPickerTab = 'emoji' | 'phrases';
+const MAX_CHAT_INPUT_LENGTH = 200;
+const CHAT_EMOJIS: readonly string[] = [
+  '😊', '😂', '🤣', '😅', '😉', '😎', '🤔',
+  '😮', '😱', '😭', '😤', '🥳', '🤝', '👏',
+  '👍', '🙏', '💪', '🔥', '⚔️', '🏆', '🎯',
+  '🍵', '☕', '🎉', '💯', '❤️', '✨', '👀',
+];
+const CHAT_QUICK_PHRASES: readonly string[] = [
+  '好棋！👏',
+  '手滑了 😅',
+  '请多指教 🙏',
+  '喝杯茶冷静一下 🍵',
+  '将军！⚔️',
+  '承让承让 🤝',
+  '思考中… 🤔',
+  '绝妙一手 🔥',
+  '再来一局！🏆',
+  '棋逢对手 😎',
+];
+
+const emojiPickerOpen = ref(false);
+const emojiPickerTab = ref<EmojiPickerTab>('emoji');
+const emojiPickerWrapRef = ref<HTMLElement | null>(null);
+
+const WALLPAPER_MENU_WIDTH_PX = 236;
+const WALLPAPER_MENU_HEIGHT_PX = 148;
+const WALLPAPER_MENU_PADDING_PX = 12;
+const WALLPAPER_SKELETON_COUNT = 8;
+
+const activeWallpaper = ref<WallpaperItem | null>(loadSavedWallpaper());
+const wallpaperGalleryOpen = ref(false);
+const wallpaperTab = ref<WallpaperSource>('wallhaven');
+const wallhavenCategory = ref<WallhavenCategory>('all');
+const wallhavenSort = ref<WallhavenSort>('toplist');
+const wallhavenPage = ref<number>(WALLHAVEN_MIN_PAGE);
+const wallhavenItems = ref<WallpaperItem[]>([]);
+const bingItems = ref<WallpaperItem[]>([]);
+const wallpaperLoading = ref(false);
+const wallpaperError = ref('');
+const isSwitchingRandomWallpaper = ref(false);
+const wallpaperContextMenu = ref<{ open: boolean; x: number; y: number }>({
+  open: false,
+  x: 0,
+  y: 0,
+});
+const wallpaperContextMenuRef = ref<HTMLElement | null>(null);
+let wallpaperFetchController: AbortController | null = null;
+
+const isBattleView = computed(
+  () => currentView.value === 'game' || isFullscreen.value,
+);
+const showBattleWallpaper = computed(
+  () => isBattleView.value && activeWallpaper.value !== null,
+);
+const battleWallpaperStyle = computed<Record<string, string>>(() => {
+  const style: Record<string, string> = {};
+  const wp = activeWallpaper.value;
+  if (!wp) return style;
+  if (wp.fullUrl) {
+    const safeCssUrl = formatSafeCssImageUrl(wp.fullUrl);
+    if (safeCssUrl) {
+      style.backgroundImage = safeCssUrl;
+    }
+  } else if (wp.cssBackground) {
+    style.background = wp.cssBackground;
+  }
+  return style;
+});
+const activeWallpaperDownloadUrl = computed(() =>
+  buildWallpaperDownloadUrl(activeWallpaper.value),
+);
+const galleryItems = computed<readonly WallpaperItem[]>(() => {
+  if (wallpaperTab.value === 'wallhaven') return wallhavenItems.value;
+  if (wallpaperTab.value === 'bing') return bingItems.value;
+  return SOLID_WALLPAPERS;
+});
+
+function applyWallpaper(item: WallpaperItem): void {
+  activeWallpaper.value = item;
+  saveWallpaper(item);
+}
+
+function resetBattleWallpaper(): void {
+  activeWallpaper.value = null;
+  clearSavedWallpaper();
+  wallpaperContextMenu.value.open = false;
+  showToast('已恢复默认背景');
+}
+
+interface WallpaperLoadResult {
+  readonly items: readonly WallpaperItem[];
+  readonly aborted: boolean;
+}
+
+async function loadWallpaperSource(
+  source: 'wallhaven' | 'bing',
+  forceRefresh = false,
+): Promise<WallpaperLoadResult> {
+  if (!forceRefresh) {
+    if (source === 'bing' && bingItems.value.length > 0) {
+      return { items: bingItems.value, aborted: false };
+    }
+    if (source === 'wallhaven' && wallhavenItems.value.length > 0) {
+      return { items: wallhavenItems.value, aborted: false };
+    }
+  }
+  if (wallpaperFetchController) {
+    wallpaperFetchController.abort();
+  }
+  const controller = new AbortController();
+  wallpaperFetchController = controller;
+  wallpaperLoading.value = true;
+  wallpaperError.value = '';
+  try {
+    const items = await fetchRemoteWallpapers(
+      source,
+      source === 'wallhaven'
+        ? {
+            category: wallhavenCategory.value,
+            sort: wallhavenSort.value,
+            page: wallhavenPage.value,
+          }
+        : {},
+      controller.signal,
+    );
+    if (source === 'wallhaven') {
+      wallhavenItems.value = items;
+    } else {
+      bingItems.value = items;
+    }
+    if (items.length === 0) {
+      wallpaperError.value = '暂无可用壁纸，请稍后重试或切换分类';
+    }
+    return { items, aborted: false };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return { items: [], aborted: true };
+    }
+    wallpaperError.value =
+      err instanceof Error ? err.message : '加载壁纸失败，请稍后重试';
+    return { items: [], aborted: false };
+  } finally {
+    if (wallpaperFetchController === controller) {
+      wallpaperFetchController = null;
+      wallpaperLoading.value = false;
+    }
+  }
+}
+
+function openWallpaperGallery(): void {
+  wallpaperContextMenu.value.open = false;
+  wallpaperGalleryOpen.value = true;
+  if (wallpaperTab.value === 'wallhaven' && wallhavenItems.value.length === 0) {
+    void loadWallpaperSource('wallhaven');
+  } else if (wallpaperTab.value === 'bing' && bingItems.value.length === 0) {
+    void loadWallpaperSource('bing');
+  }
+}
+
+function closeWallpaperGallery(): void {
+  wallpaperGalleryOpen.value = false;
+}
+
+function selectWallpaperTab(tab: WallpaperSource): void {
+  wallpaperTab.value = tab;
+  wallpaperError.value = '';
+  if (tab === 'wallhaven' && wallhavenItems.value.length === 0) {
+    void loadWallpaperSource('wallhaven');
+  } else if (tab === 'bing' && bingItems.value.length === 0) {
+    void loadWallpaperSource('bing');
+  }
+}
+
+function selectWallhavenCategory(category: WallhavenCategory): void {
+  if (wallhavenCategory.value === category && wallhavenItems.value.length > 0) {
+    return;
+  }
+  wallhavenCategory.value = category;
+  wallhavenPage.value = WALLHAVEN_MIN_PAGE;
+  void loadWallpaperSource('wallhaven', true);
+}
+
+function selectWallhavenSort(sort: WallhavenSort): void {
+  if (wallhavenSort.value === sort && wallhavenItems.value.length > 0) {
+    return;
+  }
+  wallhavenSort.value = sort;
+  wallhavenPage.value = WALLHAVEN_MIN_PAGE;
+  void loadWallpaperSource('wallhaven', true);
+}
+
+function handleWallhavenNextBatch(): void {
+  wallhavenPage.value =
+    wallhavenPage.value >= WALLHAVEN_MAX_PAGE
+      ? WALLHAVEN_MIN_PAGE
+      : wallhavenPage.value + 1;
+  void loadWallpaperSource('wallhaven', true);
+}
+
+async function handleRandomSwitchWallpaper(): Promise<void> {
+  wallpaperContextMenu.value.open = false;
+  if (isSwitchingRandomWallpaper.value) return;
+  isSwitchingRandomWallpaper.value = true;
+  try {
+    let pool: WallpaperItem[] = [...wallhavenItems.value, ...bingItems.value];
+    if (pool.length < 2) {
+      const result = await loadWallpaperSource('wallhaven', pool.length === 0);
+      if (result.aborted) {
+        return;
+      }
+      pool = [...result.items, ...bingItems.value];
+    }
+    const picked =
+      pickRandomWallpaper(pool, activeWallpaper.value?.id ?? null) ??
+      pickRandomWallpaper(SOLID_WALLPAPERS, activeWallpaper.value?.id ?? null);
+    if (picked) {
+      applyWallpaper(picked);
+      if (pool.length === 0) {
+        showToast('在线壁纸暂不可用，已切换至纯色背景');
+      }
+    }
+  } finally {
+    isSwitchingRandomWallpaper.value = false;
+  }
+}
+
+function triggerWallpaperDownload(item: WallpaperItem | null): void {
+  const url = buildWallpaperDownloadUrl(item);
+  if (!url || !item) {
+    showToast('当前背景为纯色渐变，暂不支持下载');
+    return;
+  }
+  wallpaperContextMenu.value.open = false;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${item.id}.jpg`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+function handleStageContextMenu(ev: MouseEvent): void {
+  if (!isBattleView.value) return;
+  const target = ev.target as HTMLElement | null;
+  if (
+    target &&
+    target.closest(
+      'canvas, button, input, textarea, select, a, .side-drawer, .wallpaper-modal-backdrop, .wallpaper-context-menu, .emoji-popover, .account-popover, .ai-skin-picker',
+    )
+  ) {
+    return;
+  }
+  ev.preventDefault();
+  const maxX = Math.max(
+    WALLPAPER_MENU_PADDING_PX,
+    window.innerWidth - WALLPAPER_MENU_WIDTH_PX - WALLPAPER_MENU_PADDING_PX,
+  );
+  const maxY = Math.max(
+    WALLPAPER_MENU_PADDING_PX,
+    window.innerHeight - WALLPAPER_MENU_HEIGHT_PX - WALLPAPER_MENU_PADDING_PX,
+  );
+  wallpaperContextMenu.value = {
+    open: true,
+    x: Math.min(Math.max(WALLPAPER_MENU_PADDING_PX, ev.clientX), maxX),
+    y: Math.min(Math.max(WALLPAPER_MENU_PADDING_PX, ev.clientY), maxY),
+  };
+}
+
+function toggleEmojiPicker(): void {
+  if (!loggedIn.value || !hasActiveRoom.value) return;
+  emojiPickerOpen.value = !emojiPickerOpen.value;
+}
+
+function insertChatEmoji(token: string, closeAfter: boolean): void {
+  if (!loggedIn.value || !hasActiveRoom.value) return;
+  const nextValue = `${chatInput.value}${token}`;
+  if (nextValue.length > MAX_CHAT_INPUT_LENGTH) {
+    showToast(`消息长度不能超过 ${MAX_CHAT_INPUT_LENGTH} 字`);
+    return;
+  }
+  chatInput.value = nextValue;
+  if (closeAfter) {
+    emojiPickerOpen.value = false;
+  }
+  void nextTick(() => {
+    chatInputRef.value?.focus();
+  });
+}
 
 const leaderboardEntries = ref<LeaderboardEntry[]>([]);
 const selfRank = ref<number>(0);
@@ -498,7 +807,39 @@ function handleFullscreenChange(): void {
 }
 
 function handleWindowKeyDown(ev: KeyboardEvent): void {
+  if (
+    (ev.ctrlKey || ev.metaKey) &&
+    !ev.altKey &&
+    !ev.shiftKey &&
+    ev.key.toLowerCase() === 'g'
+  ) {
+    const activeEl = document.activeElement as HTMLElement | null;
+    const isTyping =
+      activeEl !== null &&
+      (activeEl.tagName === 'INPUT' ||
+        activeEl.tagName === 'TEXTAREA' ||
+        activeEl.tagName === 'SELECT' ||
+        activeEl.isContentEditable);
+    if (isBattleView.value && !isTyping) {
+      ev.preventDefault();
+      if (wallpaperGalleryOpen.value) {
+        closeWallpaperGallery();
+      } else {
+        openWallpaperGallery();
+      }
+      return;
+    }
+  }
   if (ev.key === 'Escape') {
+    if (wallpaperContextMenu.value.open) {
+      wallpaperContextMenu.value.open = false;
+    }
+    if (wallpaperGalleryOpen.value) {
+      closeWallpaperGallery();
+    }
+    if (emojiPickerOpen.value) {
+      emojiPickerOpen.value = false;
+    }
     if (accountPopoverOpen.value) {
       closeAccountPopover();
     }
@@ -514,6 +855,24 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
 function handleDocumentPointerDown(ev: PointerEvent): void {
   soundEngine.preload();
   const target = ev.target as Node | null;
+  if (wallpaperContextMenu.value.open) {
+    if (
+      !wallpaperContextMenuRef.value ||
+      !target ||
+      !wallpaperContextMenuRef.value.contains(target)
+    ) {
+      wallpaperContextMenu.value.open = false;
+    }
+  }
+  if (emojiPickerOpen.value) {
+    if (
+      !emojiPickerWrapRef.value ||
+      !target ||
+      !emojiPickerWrapRef.value.contains(target)
+    ) {
+      emojiPickerOpen.value = false;
+    }
+  }
   if (accountPopoverOpen.value) {
     if (
       !accountWrapRef.value ||
@@ -3005,6 +3364,10 @@ onBeforeUnmount(() => {
   clearAccountHoverTimer();
   clearPreloadOverlayTimer();
   clearPveReadyTimer();
+  if (wallpaperFetchController) {
+    wallpaperFetchController.abort();
+    wallpaperFetchController = null;
+  }
   settlePendingRoomRestore();
   settlePendingAuthLogin(false);
   if (sessionChannel) {
@@ -3039,11 +3402,28 @@ onBeforeUnmount(() => {
 <template>
   <div
     class="app-root"
-    :class="{ 'is-fullscreen': isFullscreen }"
+    :class="{
+      'is-fullscreen': isFullscreen,
+      'has-battle-wallpaper': showBattleWallpaper,
+    }"
     :data-theme="theme"
   >
+    <!-- Full-bleed battle room wallpaper layer (extends behind transparent navbar) -->
+    <div
+      v-if="showBattleWallpaper"
+      class="battle-wallpaper-layer"
+      :style="battleWallpaperStyle"
+      aria-hidden="true"
+    >
+      <div class="battle-wallpaper-scrim" />
+    </div>
+
     <!-- Top navigation bar with 3 direct game mode links -->
-    <header v-if="!isFullscreen" class="nav-bar">
+    <header
+      v-if="!isFullscreen"
+      class="nav-bar"
+      :class="{ 'is-battle-nav': currentView === 'game' }"
+    >
       <div class="nav-left">
         <button
           class="brand brand-btn"
@@ -4028,6 +4408,7 @@ onBeforeUnmount(() => {
       v-show="currentView === 'game' || isFullscreen"
       class="stage-wrap"
       @click.self="activeDrawer = null"
+      @contextmenu="handleStageContextMenu"
     >
       <div class="stage-play-area">
         <div class="board-column">
@@ -4929,10 +5310,78 @@ onBeforeUnmount(() => {
           </li>
         </ul>
 
-        <div class="chat-compose">
+        <div ref="emojiPickerWrapRef" class="chat-compose">
+          <Transition name="emoji-pop">
+            <div
+              v-if="emojiPickerOpen"
+              class="emoji-popover"
+              role="dialog"
+              aria-label="聊天表情与快捷短语"
+            >
+              <div class="emoji-tabs" role="tablist">
+                <button
+                  class="emoji-tab-btn"
+                  :class="{ active: emojiPickerTab === 'emoji' }"
+                  type="button"
+                  role="tab"
+                  :aria-selected="emojiPickerTab === 'emoji'"
+                  @click="emojiPickerTab = 'emoji'"
+                >
+                  常用表情
+                </button>
+                <button
+                  class="emoji-tab-btn"
+                  :class="{ active: emojiPickerTab === 'phrases' }"
+                  type="button"
+                  role="tab"
+                  :aria-selected="emojiPickerTab === 'phrases'"
+                  @click="emojiPickerTab = 'phrases'"
+                >
+                  棋局快捷
+                </button>
+              </div>
+              <div v-if="emojiPickerTab === 'emoji'" class="emoji-grid">
+                <button
+                  v-for="emoji in CHAT_EMOJIS"
+                  :key="emoji"
+                  class="emoji-cell-btn"
+                  type="button"
+                  @click="insertChatEmoji(emoji, false)"
+                >
+                  {{ emoji }}
+                </button>
+              </div>
+              <div v-else class="emoji-phrase-list">
+                <button
+                  v-for="phrase in CHAT_QUICK_PHRASES"
+                  :key="phrase"
+                  class="emoji-phrase-btn"
+                  type="button"
+                  @click="insertChatEmoji(phrase, true)"
+                >
+                  {{ phrase }}
+                </button>
+              </div>
+            </div>
+          </Transition>
+
+          <button
+            class="emoji-trigger-btn"
+            :class="{ active: emojiPickerOpen }"
+            type="button"
+            title="表情与快捷短语"
+            aria-label="打开表情与快捷短语"
+            :aria-expanded="emojiPickerOpen"
+            :disabled="!loggedIn || !hasActiveRoom"
+            @click="toggleEmojiPicker"
+          >
+            😊
+          </button>
           <input
+            ref="chatInputRef"
             v-model="chatInput"
             class="field-input"
+            :maxlength="MAX_CHAT_INPUT_LENGTH"
             :disabled="!loggedIn || !hasActiveRoom"
             :placeholder="hasActiveRoom ? '输入消息...' : '进入房间后可发送消息'"
             @keyup.enter="handleSendChat"
@@ -5087,6 +5536,288 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </aside>
+
+    <!-- iTab-style battle room right-click context menu -->
+    <Transition name="ctx-fade">
+      <div
+        v-if="wallpaperContextMenu.open && isBattleView"
+        ref="wallpaperContextMenuRef"
+        class="wallpaper-context-menu"
+        :style="{
+          left: `${wallpaperContextMenu.x}px`,
+          top: `${wallpaperContextMenu.y}px`,
+        }"
+        role="menu"
+        aria-label="对局背景菜单"
+        @contextmenu.prevent
+      >
+        <div
+          class="wp-ctx-row wp-ctx-row-split"
+          role="menuitem"
+          tabindex="0"
+          @click="handleRandomSwitchWallpaper"
+          @keydown.enter.prevent="handleRandomSwitchWallpaper"
+        >
+          <span class="wp-ctx-label">
+            {{ isSwitchingRandomWallpaper ? '切换中…' : '换壁纸' }}
+          </span>
+          <span class="wp-ctx-inline-actions">
+            <button
+              class="wp-ctx-icon-btn"
+              type="button"
+              title="下载当前壁纸"
+              aria-label="下载当前壁纸"
+              :disabled="!activeWallpaperDownloadUrl"
+              @click.stop="triggerWallpaperDownload(activeWallpaper)"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 3v12" stroke-linecap="round" />
+                <path d="M7 11l5 5 5-5" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M4 19h16" stroke-linecap="round" />
+              </svg>
+            </button>
+            <button
+              class="wp-ctx-icon-btn"
+              type="button"
+              title="使用快捷键 Ctrl+G 快速打开壁纸库"
+              aria-label="打开壁纸库"
+              @click.stop="openWallpaperGallery"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="4" width="18" height="16" rx="2.5" />
+                <circle cx="8.5" cy="9.5" r="1.5" />
+                <path d="M21 15l-5-5-6 6-2-2-5 5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </span>
+        </div>
+
+        <button
+          class="wp-ctx-row"
+          type="button"
+          role="menuitem"
+          @click="openWallpaperGallery"
+        >
+          <span class="wp-ctx-label">壁纸库</span>
+          <span class="wp-ctx-kbd">Ctrl+G</span>
+        </button>
+
+        <button
+          class="wp-ctx-row"
+          type="button"
+          role="menuitem"
+          :disabled="!activeWallpaper"
+          @click="resetBattleWallpaper"
+        >
+          <span class="wp-ctx-label">恢复默认背景</span>
+          <svg class="wp-ctx-trailing-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 3v5h5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
+    </Transition>
+
+    <!-- iTab-style Wallpaper Gallery modal -->
+    <Transition name="modal-fade">
+      <div
+        v-if="wallpaperGalleryOpen"
+        class="wallpaper-modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="壁纸库"
+        @click.self="closeWallpaperGallery"
+        @contextmenu.prevent
+      >
+        <div class="wallpaper-modal">
+          <aside class="wp-sidebar">
+            <div class="wp-sidebar-title">壁纸库</div>
+            <nav class="wp-tab-list" aria-label="壁纸来源分类">
+              <button
+                class="wp-tab-btn"
+                :class="{ active: wallpaperTab === 'wallhaven' }"
+                type="button"
+                @click="selectWallpaperTab('wallhaven')"
+              >
+                <span class="wp-tab-icon wp-tab-letter">W</span>
+                <span>Wallhaven</span>
+              </button>
+              <button
+                class="wp-tab-btn"
+                :class="{ active: wallpaperTab === 'bing' }"
+                type="button"
+                @click="selectWallpaperTab('bing')"
+              >
+                <svg class="wp-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path d="M6 3v14l5.5 3.2L18 16.5v-4.2l-6.2-2.2 1.8 4.4-3.6 2V5.3L6 3z" stroke-linejoin="round" />
+                </svg>
+                <span>必应壁纸</span>
+              </button>
+              <button
+                class="wp-tab-btn"
+                :class="{ active: wallpaperTab === 'solid' }"
+                type="button"
+                @click="selectWallpaperTab('solid')"
+              >
+                <svg class="wp-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <circle cx="12" cy="12" r="9" />
+                  <circle cx="9.5" cy="9.5" r="1.2" fill="currentColor" stroke="none" />
+                  <circle cx="14.5" cy="9.5" r="1.2" fill="currentColor" stroke="none" />
+                  <circle cx="15.5" cy="14" r="1.2" fill="currentColor" stroke="none" />
+                </svg>
+                <span>纯色</span>
+              </button>
+            </nav>
+
+            <div class="wp-sidebar-footer">
+              <button
+                class="wp-reset-btn"
+                type="button"
+                :disabled="!activeWallpaper"
+                @click="resetBattleWallpaper"
+              >
+                恢复默认背景
+              </button>
+            </div>
+          </aside>
+
+          <section class="wp-content">
+            <div class="wp-topbar">
+              <div v-if="wallpaperTab === 'wallhaven'" class="wp-filters">
+                <div class="wp-pill-group">
+                  <button
+                    v-for="cat in WALLHAVEN_CATEGORIES"
+                    :key="cat.value"
+                    class="wp-pill-btn"
+                    :class="{ active: wallhavenCategory === cat.value }"
+                    type="button"
+                    @click="selectWallhavenCategory(cat.value)"
+                  >
+                    {{ cat.label }}
+                  </button>
+                </div>
+
+                <div class="wp-sort-group">
+                  <button
+                    v-for="opt in WALLHAVEN_SORTS"
+                    :key="opt.value"
+                    class="wp-sort-btn"
+                    :class="{ active: wallhavenSort === opt.value }"
+                    type="button"
+                    @click="selectWallhavenSort(opt.value)"
+                  >
+                    {{ opt.label }}
+                  </button>
+                  <button
+                    class="wp-sort-btn wp-batch-btn"
+                    type="button"
+                    :disabled="wallpaperLoading"
+                    @click="handleWallhavenNextBatch"
+                  >
+                    换一批
+                  </button>
+                </div>
+              </div>
+
+              <div v-else class="wp-topbar-hint">
+                {{
+                  wallpaperTab === 'bing'
+                    ? '必应每日高清精选壁纸（直连官方 CDN）'
+                    : '低饱和度宣纸与墨韵纯色渐变，专注对弈体验'
+                }}
+              </div>
+
+              <button
+                class="wp-close-btn"
+                type="button"
+                title="关闭 (Esc)"
+                aria-label="关闭壁纸库"
+                @click="closeWallpaperGallery"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M6 6l12 12M18 6L6 18" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="wp-grid-scroll">
+              <div v-if="wallpaperLoading" class="wp-grid">
+                <div
+                  v-for="idx in WALLPAPER_SKELETON_COUNT"
+                  :key="`wp-skel-${idx}`"
+                  class="wp-card wp-skeleton-card"
+                />
+              </div>
+
+              <div v-else-if="wallpaperError" class="wp-error-state">
+                <p class="wp-error-text">{{ wallpaperError }}</p>
+                <button
+                  v-if="wallpaperTab !== 'solid'"
+                  class="wp-retry-btn"
+                  type="button"
+                  @click="loadWallpaperSource(wallpaperTab, true)"
+                >
+                  重新加载
+                </button>
+              </div>
+
+              <div v-else class="wp-grid">
+                <div
+                  v-for="item in galleryItems"
+                  :key="item.id"
+                  class="wp-card"
+                  :class="{ active: activeWallpaper?.id === item.id }"
+                  role="button"
+                  tabindex="0"
+                  :title="item.title"
+                  @click="applyWallpaper(item)"
+                  @keydown.enter.prevent="applyWallpaper(item)"
+                >
+                  <img
+                    v-if="item.thumbUrl"
+                    :src="item.thumbUrl"
+                    :alt="item.title"
+                    class="wp-card-img"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                  <div
+                    v-else
+                    class="wp-card-solid"
+                    :style="{ background: item.cssBackground }"
+                  />
+
+                  <span
+                    v-if="activeWallpaper?.id === item.id"
+                    class="wp-active-badge"
+                  >
+                    使用中
+                  </span>
+
+                  <div class="wp-card-overlay">
+                    <span class="wp-card-title">{{ item.title }}</span>
+                    <button
+                      v-if="item.fullUrl"
+                      class="wp-card-dl-btn"
+                      type="button"
+                      title="下载原图"
+                      aria-label="下载原图"
+                      @click.stop="triggerWallpaperDownload(item)"
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M12 3v12" stroke-linecap="round" />
+                        <path d="M7 11l5 5 5-5" stroke-linecap="round" stroke-linejoin="round" />
+                        <path d="M4 19h16" stroke-linecap="round" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </Transition>
 
     <!-- Full-screen ultra-minimalist frosted-glass asset preloader overlay -->
     <Transition name="preload-fade">
@@ -8080,6 +8811,717 @@ onBeforeUnmount(() => {
 @media (max-height: 700px) and (min-width: 781px) {
   .board-column {
     width: min(630px, calc((100vh - 180px) * 0.9), calc(100vw - 170px));
+  }
+}
+
+/* Full-bleed battle room wallpaper layer & transparent frosted navbar */
+.app-root.has-battle-wallpaper {
+  position: relative;
+}
+
+.battle-wallpaper-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  transition: background-image 0.35s ease, background 0.35s ease;
+}
+
+.battle-wallpaper-scrim {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(10, 12, 16, 0.24) 0%,
+    rgba(10, 12, 16, 0.52) 100%
+  );
+}
+
+.app-root[data-theme='light'] .battle-wallpaper-scrim {
+  background: radial-gradient(
+    ellipse at center,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(16, 18, 22, 0.28) 100%
+  );
+}
+
+.app-root.has-battle-wallpaper .stage-wrap {
+  position: relative;
+  z-index: 1;
+}
+
+.nav-bar.is-battle-nav {
+  background: rgba(16, 18, 22, 0.34);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+}
+
+.app-root[data-theme='light'] .nav-bar.is-battle-nav {
+  background: rgba(248, 247, 243, 0.42);
+  border-bottom-color: rgba(0, 0, 0, 0.08);
+}
+
+/* iTab-style right-click context menu */
+.wallpaper-context-menu {
+  position: fixed;
+  z-index: 120;
+  width: 232px;
+  padding: 6px;
+  border-radius: 12px;
+  background: rgba(20, 22, 27, 0.9);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  color: #eef0f4;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  user-select: none;
+}
+
+.wp-ctx-row {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s ease;
+}
+
+.wp-ctx-row:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.wp-ctx-row:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.wp-ctx-label {
+  font-weight: 500;
+}
+
+.wp-ctx-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wp-ctx-icon-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #eef0f4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, transform 0.12s ease;
+}
+
+.wp-ctx-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.wp-ctx-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.wp-ctx-icon-btn svg,
+.wp-ctx-trailing-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.wp-ctx-kbd {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #b7bcc6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.ctx-fade-enter-active,
+.ctx-fade-leave-active {
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.ctx-fade-enter-from,
+.ctx-fade-leave-to {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+/* iTab-style Wallpaper Gallery modal */
+.wallpaper-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  background: rgba(8, 10, 14, 0.62);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.wallpaper-modal {
+  width: min(940px, 94vw);
+  height: min(620px, 86vh);
+  border-radius: 16px;
+  overflow: hidden;
+  display: flex;
+  background: rgba(21, 23, 28, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.58);
+  color: #eceff4;
+}
+
+.wp-sidebar {
+  width: 172px;
+  flex-shrink: 0;
+  padding: 18px 12px 14px;
+  background: rgba(13, 15, 19, 0.72);
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+}
+
+.wp-sidebar-title {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 2px 10px 16px;
+  color: #f4f6fa;
+}
+
+.wp-tab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.wp-tab-btn {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: #b0b6c2;
+  font-size: 13.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.wp-tab-btn:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: #f3f5f9;
+}
+
+.wp-tab-btn.active {
+  background: rgba(255, 255, 255, 0.13);
+  color: #ffffff;
+}
+
+.wp-tab-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wp-tab-letter {
+  font-size: 13px;
+  font-weight: 800;
+  font-family: system-ui, sans-serif;
+}
+
+.wp-sidebar-footer {
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.wp-reset-btn {
+  width: 100%;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #d6dbe4;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.wp-reset-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.wp-reset-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.wp-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.wp-topbar {
+  padding: 14px 16px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.wp-filters {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.wp-pill-group,
+.wp-sort-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wp-pill-btn,
+.wp-sort-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.06);
+  color: #c8cdd8;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.wp-pill-btn:hover,
+.wp-sort-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  color: #ffffff;
+}
+
+.wp-pill-btn.active,
+.wp-sort-btn.active {
+  background: #2f7df6;
+  border-color: #2f7df6;
+  color: #ffffff;
+}
+
+.wp-batch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wp-topbar-hint {
+  font-size: 12.5px;
+  color: #9aa1ae;
+}
+
+.wp-close-btn {
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #9fa6b4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.wp-close-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.wp-close-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.wp-grid-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px 18px;
+}
+
+.wp-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.wp-card {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.06);
+  border: 2px solid transparent;
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.wp-card.active {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35);
+}
+
+.wp-card-img,
+.wp-card-solid {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.25s ease;
+}
+
+.wp-card:hover .wp-card-img,
+.wp-card:hover .wp-card-solid {
+  transform: scale(1.06);
+}
+
+.wp-active-badge {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(47, 125, 246, 0.92);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  z-index: 2;
+}
+
+.wp-card-overlay {
+  position: absolute;
+  inset: auto 0 0 0;
+  padding: 20px 8px 7px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.72), transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.wp-card:hover .wp-card-overlay,
+.wp-card.active .wp-card-overlay {
+  opacity: 1;
+}
+
+.wp-card-title {
+  font-size: 11.5px;
+  color: #f3f5f9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wp-card-dl-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: rgba(20, 22, 27, 0.76);
+  color: #f3f5f9;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease;
+}
+
+.wp-card-dl-btn:hover {
+  background: rgba(47, 125, 246, 0.92);
+}
+
+.wp-card-dl-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.wp-skeleton-card {
+  cursor: default;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.05) 25%,
+    rgba(255, 255, 255, 0.11) 50%,
+    rgba(255, 255, 255, 0.05) 75%
+  );
+  background-size: 200% 100%;
+  animation: wp-shimmer 1.25s infinite linear;
+}
+
+@keyframes wp-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.wp-error-state {
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #b4bac6;
+}
+
+.wp-error-text {
+  margin: 0;
+  font-size: 13.5px;
+}
+
+.wp-retry-btn {
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f3f5f9;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.wp-retry-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.modal-fade-enter-active,
+.modal-fade-leave-active {
+  transition: opacity 0.16s ease;
+}
+
+.modal-fade-enter-from,
+.modal-fade-leave-to {
+  opacity: 0;
+}
+
+/* Chat Emoji Picker popover */
+.chat-compose {
+  position: relative;
+}
+
+.emoji-trigger-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  font-size: 17px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.emoji-trigger-btn:hover:not(:disabled),
+.emoji-trigger-btn.active {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.emoji-trigger-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.emoji-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 45;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--bg-drawer);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.34);
+}
+
+.emoji-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.emoji-tab-btn {
+  flex: 1;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.emoji-tab-btn.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.emoji-cell-btn {
+  height: 32px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease, transform 0.12s ease;
+}
+
+.emoji-cell-btn:hover {
+  background: var(--bg-hover);
+  transform: scale(1.14);
+}
+
+.emoji-phrase-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  max-height: 176px;
+  overflow-y: auto;
+}
+
+.emoji-phrase-btn {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.emoji-phrase-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.emoji-pop-enter-active,
+.emoji-pop-leave-active {
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.emoji-pop-enter-from,
+.emoji-pop-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+@media (max-width: 780px) {
+  .wallpaper-modal {
+    flex-direction: column;
+    height: min(86vh, 660px);
+  }
+  .wp-sidebar {
+    width: 100%;
+    padding: 12px;
+    border-right: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+  }
+  .wp-sidebar-title {
+    padding: 0;
+    font-size: 15px;
+  }
+  .wp-tab-list {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  .wp-tab-btn {
+    width: auto;
+    height: 32px;
+    padding: 0 10px;
+    white-space: nowrap;
+  }
+  .wp-sidebar-footer {
+    display: none;
+  }
+  .wp-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

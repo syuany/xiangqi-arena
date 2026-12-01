@@ -1,0 +1,696 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+)
+
+const (
+	defaultBingBaseURL      = "https://cn.bing.com"
+	defaultWallhavenBaseURL = "https://wallhaven.cc"
+	defaultWallpaperTTL     = 15 * time.Minute
+	defaultUpstreamTimeout  = 8 * time.Second
+	maxUpstreamJSONBytes    = 2 << 20  // 2 MiB
+	maxDownloadImageBytes   = 15 << 20 // 15 MiB
+	maxWallhavenPage        = 20
+	maxDownloadRedirects    = 3
+)
+
+var (
+	errInvalidWallpaperSource   = errors.New("invalid wallpaper source")
+	errInvalidDownloadURL       = errors.New("invalid or disallowed download url")
+	errDisallowedRedirectTarget = errors.New("disallowed redirect target")
+	errUpstreamBodyTooLarge     = errors.New("upstream response body too large")
+	errUpstreamNonImage         = errors.New("upstream content is not an image")
+	errDisallowedIPAddress      = errors.New("disallowed non-public ip address")
+)
+
+var allowedDownloadHosts = map[string]struct{}{
+	"cn.bing.com":     {},
+	"w.wallhaven.cc":  {},
+	"th.wallhaven.cc": {},
+}
+
+// WallpaperItem is the normalized JSON DTO returned by GET /api/wallpapers.
+type WallpaperItem struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	ThumbURL string `json:"thumb_url"`
+	FullURL  string `json:"full_url"`
+	Source   string `json:"source"`
+}
+
+// WallpaperOption configures a WallpaperHandler instance.
+type WallpaperOption func(*WallpaperHandler)
+
+// WithWallpaperLogger sets the structured logger for WallpaperHandler.
+func WithWallpaperLogger(logger *zap.Logger) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if logger != nil {
+			h.logger = logger
+		}
+	}
+}
+
+// WithWallpaperHTTPClient sets the HTTP client used for upstream JSON fetches.
+func WithWallpaperHTTPClient(client *http.Client) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if client != nil {
+			h.jsonClient = client
+		}
+	}
+}
+
+// WithWallpaperDownloadClient sets the HTTP client used for streaming image
+// downloads. CheckRedirect SSRF validation is always enforced on top of it.
+func WithWallpaperDownloadClient(client *http.Client) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if client != nil {
+			cloned := *client
+			cloned.CheckRedirect = validateDownloadRedirect
+			h.downloadClient = &cloned
+		}
+	}
+}
+
+// WithBingBaseURL overrides the Bing API base URL (primarily for unit tests).
+func WithBingBaseURL(baseURL string) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/"); trimmed != "" {
+			h.bingBaseURL = trimmed
+		}
+	}
+}
+
+// WithWallhavenBaseURL overrides the Wallhaven API base URL (primarily for unit tests).
+func WithWallhavenBaseURL(baseURL string) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/"); trimmed != "" {
+			h.wallhavenBaseURL = trimmed
+		}
+	}
+}
+
+// WithWallpaperCacheTTL overrides the in-memory JSON cache TTL.
+func WithWallpaperCacheTTL(ttl time.Duration) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if ttl > 0 {
+			h.cacheTTL = ttl
+		}
+	}
+}
+
+type wallpaperCacheEntry struct {
+	items     []WallpaperItem
+	expiresAt time.Time
+}
+
+// WallpaperHandler serves the in-memory wallpaper catalog proxy
+// (GET /api/wallpapers) and SSRF-hardened streaming download endpoint
+// (GET /api/wallpapers/download).
+type WallpaperHandler struct {
+	bingBaseURL      string
+	wallhavenBaseURL string
+	cacheTTL         time.Duration
+	jsonClient       *http.Client
+	downloadClient   *http.Client
+	logger           *zap.Logger
+	nowFn            func() time.Time
+
+	mu    sync.RWMutex
+	cache map[string]wallpaperCacheEntry
+}
+
+// NewWallpaperHandler creates a WallpaperHandler with safe production defaults.
+func NewWallpaperHandler(opts ...WallpaperOption) *WallpaperHandler {
+	h := &WallpaperHandler{
+		bingBaseURL:      defaultBingBaseURL,
+		wallhavenBaseURL: defaultWallhavenBaseURL,
+		cacheTTL:         defaultWallpaperTTL,
+		jsonClient: &http.Client{
+			Timeout: defaultUpstreamTimeout,
+		},
+		downloadClient: newSafeDownloadClient(),
+		logger:         zap.NewNop(),
+		nowFn:          time.Now,
+		cache:          make(map[string]wallpaperCacheEntry),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
+	return h
+}
+
+func newSafeDownloadClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           safePublicDialContext(dialer),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{
+		Timeout:       20 * time.Second,
+		Transport:     transport,
+		CheckRedirect: validateDownloadRedirect,
+	}
+}
+
+func safePublicDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address: %w", err)
+		}
+		if !isAllowedDownloadHost(host) {
+			return nil, fmt.Errorf("%w: %s", errInvalidDownloadURL, host)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve host %s: %w", host, err)
+		}
+		var lastErr error
+		for _, ipAddr := range ips {
+			if isPrivateOrSpecialIP(ipAddr.IP) {
+				lastErr = fmt.Errorf("%w: %s", errDisallowedIPAddress, ipAddr.IP.String())
+				continue
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errDisallowedIPAddress
+	}
+}
+
+func isPrivateOrSpecialIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified() {
+		return true
+	}
+	// Block CGNAT 100.64.0.0/10 and IPv4 benchmark/reserved ranges.
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+		if ip4[0] == 0 || ip4[0] >= 240 {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedDownloadHost(host string) bool {
+	lower := strings.ToLower(strings.TrimSpace(host))
+	if net.ParseIP(lower) != nil {
+		return false
+	}
+	_, ok := allowedDownloadHosts[lower]
+	return ok
+}
+
+func validateDownloadURL(rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, errInvalidDownloadURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidDownloadURL, err)
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return nil, fmt.Errorf("%w: scheme must be https", errInvalidDownloadURL)
+	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("%w: userinfo not allowed", errInvalidDownloadURL)
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return nil, fmt.Errorf("%w: non-standard port not allowed", errInvalidDownloadURL)
+	}
+	if !isAllowedDownloadHost(parsed.Hostname()) {
+		return nil, fmt.Errorf("%w: host %q not allowed", errInvalidDownloadURL, parsed.Hostname())
+	}
+	return parsed, nil
+}
+
+func validateDownloadRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxDownloadRedirects {
+		return fmt.Errorf("%w: too many redirects", errDisallowedRedirectTarget)
+	}
+	if _, err := validateDownloadURL(req.URL.String()); err != nil {
+		return fmt.Errorf("%w: %w", errDisallowedRedirectTarget, err)
+	}
+	return nil
+}
+
+// ServeWallpapers handles GET /api/wallpapers for Bing and Wallhaven sources.
+func (h *WallpaperHandler) ServeWallpapers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
+	var (
+		cacheKey string
+		fetcher  func(context.Context) ([]WallpaperItem, error)
+	)
+
+	switch source {
+	case "bing":
+		cacheKey = "bing"
+		fetcher = h.fetchBingWallpapers
+	case "wallhaven":
+		category, err := parseWallhavenCategory(r.URL.Query().Get("category"))
+		if err != nil {
+			writeWallpaperError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		sortBy, err := parseWallhavenSort(r.URL.Query().Get("sort"))
+		if err != nil {
+			writeWallpaperError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		page, err := parseWallhavenPage(r.URL.Query().Get("page"))
+		if err != nil {
+			writeWallpaperError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cacheKey = fmt.Sprintf("wallhaven:%s:%s:%d", category, sortBy, page)
+		fetcher = func(ctx context.Context) ([]WallpaperItem, error) {
+			return h.fetchWallhavenWallpapers(ctx, category, sortBy, page)
+		}
+	default:
+		writeWallpaperError(w, http.StatusBadRequest, errInvalidWallpaperSource.Error())
+		return
+	}
+
+	if cached, ok := h.getCached(cacheKey); ok {
+		writeWallpaperJSON(w, cached)
+		return
+	}
+
+	items, err := fetcher(r.Context())
+	if err != nil {
+		h.logger.Warn("wallpaper upstream fetch failed",
+			zap.String("source", source),
+			zap.String("cache_key", cacheKey),
+			zap.Error(err),
+		)
+		writeWallpaperError(w, http.StatusBadGateway, "upstream wallpaper service unavailable")
+		return
+	}
+
+	h.setCached(cacheKey, items)
+	writeWallpaperJSON(w, items)
+}
+
+// ServeWallpaperDownload streams a remote wallpaper image from an allow-listed
+// HTTPS host as a browser file download without writing anything to disk.
+func (h *WallpaperHandler) ServeWallpaperDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	targetURL, err := validateDownloadURL(r.URL.Query().Get("url"))
+	if err != nil {
+		writeWallpaperError(w, http.StatusBadRequest, "disallowed wallpaper url")
+		return
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL.String(), nil)
+	if err != nil {
+		writeWallpaperError(w, http.StatusBadRequest, "invalid download request")
+		return
+	}
+	req.Header.Set("User-Agent", "XiangqiArena-Gateway/1.0")
+	req.Header.Set("Accept", "image/*")
+
+	resp, err := h.downloadClient.Do(req)
+	if err != nil {
+		if errors.Is(err, errDisallowedRedirectTarget) || errors.Is(err, errInvalidDownloadURL) || errors.Is(err, errDisallowedIPAddress) {
+			writeWallpaperError(w, http.StatusBadRequest, "disallowed download target")
+			return
+		}
+		h.logger.Warn("wallpaper download upstream error",
+			zap.String("host", targetURL.Hostname()),
+			zap.Error(err),
+		)
+		writeWallpaperError(w, http.StatusBadGateway, "failed to fetch wallpaper")
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		writeWallpaperError(w, http.StatusBadGateway, "upstream returned non-200 status")
+		return
+	}
+
+	if resp.ContentLength > maxDownloadImageBytes {
+		writeWallpaperError(w, http.StatusRequestEntityTooLarge, "wallpaper exceeds size limit")
+		return
+	}
+
+	contentType, ext, err := parseImageContentType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		writeWallpaperError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	filename := sanitizeDownloadFilename(r.URL.Query().Get("name"), ext)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+
+	limited := io.LimitReader(resp.Body, maxDownloadImageBytes)
+	if _, copyErr := io.Copy(w, limited); copyErr != nil {
+		h.logger.Debug("wallpaper download stream interrupted", zap.Error(copyErr))
+	}
+}
+
+func (h *WallpaperHandler) getCached(key string) ([]WallpaperItem, bool) {
+	now := h.nowFn()
+	h.mu.RLock()
+	entry, ok := h.cache[key]
+	h.mu.RUnlock()
+	if !ok || now.After(entry.expiresAt) {
+		return nil, false
+	}
+	out := make([]WallpaperItem, len(entry.items))
+	copy(out, entry.items)
+	return out, true
+}
+
+func (h *WallpaperHandler) setCached(key string, items []WallpaperItem) {
+	cloned := make([]WallpaperItem, len(items))
+	copy(cloned, items)
+	now := h.nowFn()
+	h.mu.Lock()
+	for k, entry := range h.cache {
+		if now.After(entry.expiresAt) {
+			delete(h.cache, k)
+		}
+	}
+	h.cache[key] = wallpaperCacheEntry{
+		items:     cloned,
+		expiresAt: now.Add(h.cacheTTL),
+	}
+	h.mu.Unlock()
+}
+
+type bingArchiveResponse struct {
+	Images []bingImageEntry `json:"images"`
+}
+
+type bingImageEntry struct {
+	URL       string `json:"url"`
+	Title     string `json:"title"`
+	Copyright string `json:"copyright"`
+	StartDate string `json:"startdate"`
+}
+
+func (h *WallpaperHandler) fetchBingWallpapers(ctx context.Context) ([]WallpaperItem, error) {
+	endpoint := h.bingBaseURL + "/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=zh-CN"
+	body, err := h.fetchLimitedJSON(ctx, endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("fetch bing wallpapers: %w", err)
+	}
+
+	var parsed bingArchiveResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode bing response: %w", err)
+	}
+
+	items := make([]WallpaperItem, 0, len(parsed.Images))
+	for i, img := range parsed.Images {
+		rawURL := strings.TrimSpace(img.URL)
+		if rawURL == "" {
+			continue
+		}
+		fullURL := rawURL
+		if strings.HasPrefix(rawURL, "/") {
+			fullURL = defaultBingBaseURL + rawURL
+		}
+		title := strings.TrimSpace(img.Title)
+		if title == "" {
+			title = strings.TrimSpace(img.Copyright)
+		}
+		if title == "" {
+			title = "必应每日壁纸"
+		}
+		id := strings.TrimSpace(img.StartDate)
+		if id == "" {
+			id = strconv.Itoa(i + 1)
+		}
+		items = append(items, WallpaperItem{
+			ID:       "bing-" + id,
+			Title:    title,
+			ThumbURL: fullURL,
+			FullURL:  fullURL,
+			Source:   "bing",
+		})
+	}
+	return items, nil
+}
+
+type wallhavenSearchResponse struct {
+	Data []wallhavenEntry `json:"data"`
+}
+
+type wallhavenEntry struct {
+	ID         string          `json:"id"`
+	Path       string          `json:"path"`
+	Resolution string          `json:"resolution"`
+	Category   string          `json:"category"`
+	Thumbs     wallhavenThumbs `json:"thumbs"`
+}
+
+type wallhavenThumbs struct {
+	Large    string `json:"large"`
+	Original string `json:"original"`
+	Small    string `json:"small"`
+}
+
+func (h *WallpaperHandler) fetchWallhavenWallpapers(
+	ctx context.Context,
+	category string,
+	sortBy string,
+	page int,
+) ([]WallpaperItem, error) {
+	q := url.Values{}
+	q.Set("purity", "100")
+	q.Set("atleast", "1920x1080")
+	q.Set("sorting", sortBy)
+	q.Set("page", strconv.Itoa(page))
+
+	switch category {
+	case "nature":
+		q.Set("categories", "100")
+		q.Set("q", "nature")
+	case "anime":
+		q.Set("categories", "010")
+	case "art":
+		q.Set("categories", "100")
+		q.Set("q", "art")
+	default:
+		q.Set("categories", "111")
+	}
+
+	endpoint := h.wallhavenBaseURL + "/api/v1/search?" + q.Encode()
+	body, err := h.fetchLimitedJSON(ctx, endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("fetch wallhaven wallpapers: %w", err)
+	}
+
+	var parsed wallhavenSearchResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode wallhaven response: %w", err)
+	}
+
+	items := make([]WallpaperItem, 0, len(parsed.Data))
+	for _, entry := range parsed.Data {
+		fullURL := strings.TrimSpace(entry.Path)
+		if fullURL == "" {
+			continue
+		}
+		thumbURL := strings.TrimSpace(entry.Thumbs.Large)
+		if thumbURL == "" {
+			thumbURL = strings.TrimSpace(entry.Thumbs.Original)
+		}
+		if thumbURL == "" {
+			thumbURL = fullURL
+		}
+		title := "Wallhaven"
+		if entry.Resolution != "" {
+			title = fmt.Sprintf("Wallhaven · %s", entry.Resolution)
+		}
+		items = append(items, WallpaperItem{
+			ID:       "wh-" + strings.TrimSpace(entry.ID),
+			Title:    title,
+			ThumbURL: thumbURL,
+			FullURL:  fullURL,
+			Source:   "wallhaven",
+		})
+	}
+	return items, nil
+}
+
+func (h *WallpaperHandler) fetchLimitedJSON(ctx context.Context, endpoint string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build upstream request: %w", err)
+	}
+	req.Header.Set("User-Agent", "XiangqiArena-Gateway/1.0")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := h.jsonClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("execute upstream request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamJSONBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read upstream body: %w", err)
+	}
+	if len(data) > maxUpstreamJSONBytes {
+		return nil, errUpstreamBodyTooLarge
+	}
+	return data, nil
+}
+
+func parseWallhavenCategory(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all":
+		return "all", nil
+	case "nature", "anime", "art":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", errors.New("invalid category")
+	}
+}
+
+func parseWallhavenSort(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "toplist":
+		return "toplist", nil
+	case "date_added":
+		return "date_added", nil
+	default:
+		return "", errors.New("invalid sort")
+	}
+}
+
+func parseWallhavenPage(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 1, nil
+	}
+	page, err := strconv.Atoi(trimmed)
+	if err != nil || page < 1 || page > maxWallhavenPage {
+		return 0, errors.New("invalid page")
+	}
+	return page, nil
+}
+
+func parseImageContentType(rawHeader string) (string, string, error) {
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(rawHeader))
+	if err != nil {
+		return "", "", errUpstreamNonImage
+	}
+	lower := strings.ToLower(mediaType)
+	switch lower {
+	case "image/jpeg", "image/jpg":
+		return "image/jpeg", ".jpg", nil
+	case "image/png":
+		return "image/png", ".png", nil
+	case "image/webp":
+		return "image/webp", ".webp", nil
+	case "image/gif":
+		return "image/gif", ".gif", nil
+	case "image/avif":
+		return "image/avif", ".avif", nil
+	case "image/bmp":
+		return "image/bmp", ".bmp", nil
+	default:
+		return "", "", errUpstreamNonImage
+	}
+}
+
+func sanitizeDownloadFilename(rawName, ext string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(rawName) {
+		if (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			r == '-' || r == '_' {
+			b.WriteRune(r)
+			if b.Len() >= 48 {
+				break
+			}
+		}
+	}
+	base := strings.Trim(b.String(), "-_")
+	if base == "" {
+		base = "wallpaper"
+	}
+	return base + ext
+}
+
+func writeWallpaperJSON(w http.ResponseWriter, items []WallpaperItem) {
+	if items == nil {
+		items = []WallpaperItem{}
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"wallpapers": items,
+	})
+}
+
+func writeWallpaperError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error": msg,
+	})
+}

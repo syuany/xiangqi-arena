@@ -166,10 +166,14 @@ func main() {
 	)
 	defer gwServer.Shutdown()
 
+	wallpaperHandler := gateway.NewWallpaperHandler(gateway.WithWallpaperLogger(logger))
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", gwServer.ServeWS)
 	mux.HandleFunc("/api/replays", gwServer.ServeReplays)
 	mux.HandleFunc("/api/replays/", gwServer.ServeReplays)
+	mux.HandleFunc("/api/wallpapers", wallpaperHandler.ServeWallpapers)
+	mux.HandleFunc("/api/wallpapers/download", wallpaperHandler.ServeWallpaperDownload)
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
