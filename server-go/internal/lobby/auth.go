@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
 
 	"xiangqi-arena/internal/match"
 )
@@ -29,6 +30,14 @@ const (
 	// MinRenameRunes / MaxRenameRunes 限制主动改名长度。
 	MinRenameRunes = 2
 	MaxRenameRunes = 16
+
+	// MinUsernameLen / MaxUsernameLen 限制登录用户名长度（ASCII 字符数）。
+	MinUsernameLen = 3
+	MaxUsernameLen = 20
+
+	// MinPasswordRunes / MaxPasswordRunes 限制账号密码长度（Unicode 字符数）。
+	MinPasswordRunes = 6
+	MaxPasswordRunes = 64
 
 	// MaxDailyRenames 限制每个自然日最多改名次数。
 	MaxDailyRenames = 5
@@ -45,10 +54,12 @@ const (
 	// CurrentUserStoreSchemaVersion 表示当前 users.json 持久化结构版本号。
 	CurrentUserStoreSchemaVersion = 1
 
-	guestNicknamePrefix       = "游客"
-	initialUserUID      int64 = 10001
-	jwtAlgorithm              = "HS256"
-	jwtType                   = "JWT"
+	guestNicknamePrefix                = "游客"
+	initialUserUID         int64       = 10001
+	jwtAlgorithm                       = "HS256"
+	jwtType                            = "JWT"
+	maxBcryptPasswordBytes             = 72
+	userStateFilePerm      os.FileMode = 0o600
 )
 
 var (
@@ -63,6 +74,18 @@ var (
 
 	// ErrInvalidNickname 表示玩家昵称为空或超出长度限制。
 	ErrInvalidNickname = errors.New("invalid player nickname")
+
+	// ErrInvalidUsername 表示登录用户名不符合 3~20 位 ASCII 字母/数字/下划线/连字符且以字母或数字开头的规则。
+	ErrInvalidUsername = errors.New("invalid username")
+
+	// ErrUsernameTaken 表示目标用户名已被其他账号占用。
+	ErrUsernameTaken = errors.New("username already taken")
+
+	// ErrInvalidPassword 表示密码长度不满足 6~64 位要求或超过 bcrypt 字节上限。
+	ErrInvalidPassword = errors.New("invalid password")
+
+	// ErrInvalidCredentials 表示用户名/昵称不存在或密码校验失败。
+	ErrInvalidCredentials = errors.New("invalid username or password")
 
 	// ErrInvalidAvatar 表示头像 ID 或自定义图片 DataURL 格式不合法或超出大小限制。
 	ErrInvalidAvatar = errors.New("头像格式不支持或图片过大")
@@ -244,6 +267,8 @@ type PvEStats struct {
 // User 表示大厅中存储的玩家基础档案与战绩。
 type User struct {
 	UID              int64            `json:"uid"`
+	Username         string           `json:"username,omitempty"`
+	PasswordHash     string           `json:"password_hash,omitempty"`
 	Nickname         string           `json:"nickname"`
 	IsGuest          bool             `json:"is_guest,omitempty"`
 	AvatarID         string           `json:"avatar_id,omitempty"`
@@ -344,6 +369,7 @@ type UserStore struct {
 	nextUID            int64
 	byUID              map[int64]*User
 	byNickname         map[string]int64
+	byUsername         map[string]int64
 	settled            map[string]Settlement
 }
 
@@ -356,6 +382,7 @@ func NewUserStore(opts ...UserStoreOption) *UserStore {
 		nextUID:        initialUserUID,
 		byUID:          make(map[int64]*User),
 		byNickname:     make(map[string]int64),
+		byUsername:     make(map[string]int64),
 		settled:        make(map[string]Settlement),
 	}
 	for _, opt := range opts {
@@ -447,6 +474,11 @@ func (s *UserStore) loadFromDisk() error {
 				s.byNickname[cp.Nickname] = cp.UID
 			}
 		}
+		if normUser := normalizeUsername(cp.Username); normUser != "" {
+			if _, taken := s.byUsername[normUser]; !taken {
+				s.byUsername[normUser] = cp.UID
+			}
+		}
 	}
 	for matchID, settlement := range st.Settled {
 		if matchID != "" {
@@ -536,6 +568,11 @@ func (s *UserStore) CleanupInactiveGuestsExcluding(skip func(uid int64) bool) in
 			if curUID, ok := s.byNickname[u.Nickname]; ok && curUID == uid {
 				delete(s.byNickname, u.Nickname)
 			}
+			if normUser := normalizeUsername(u.Username); normUser != "" {
+				if curUID, ok := s.byUsername[normUser]; ok && curUID == uid {
+					delete(s.byUsername, normUser)
+				}
+			}
 			removed++
 		}
 	}
@@ -612,6 +649,13 @@ func (s *UserStore) RestoreDeletedGuest(uid int64) (User, error) {
 	restored.LastActiveAt = s.nowFunc().UnixMilli()
 	s.byUID[restored.UID] = &restored
 	s.byNickname[restored.Nickname] = restored.UID
+	if normUser := normalizeUsername(restored.Username); normUser != "" {
+		if takenUID, taken := s.byUsername[normUser]; !taken || takenUID == restored.UID {
+			s.byUsername[normUser] = restored.UID
+		} else {
+			restored.Username = ""
+		}
+	}
 	if restored.UID >= s.nextUID {
 		s.nextUID = restored.UID + 1
 	}
@@ -658,6 +702,10 @@ func (s *UserStore) persistLocked() error {
 			_ = os.Remove(tmpName)
 		}
 	}()
+	if err := tmp.Chmod(userStateFilePerm); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp user state file: %w", err)
+	}
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("write temp user state file: %w", err)
@@ -779,6 +827,328 @@ func (s *UserStore) UpgradeGuest(uid int64, newNickname string) (User, error) {
 	s.byNickname[trimmed] = uid
 	_ = s.persistLocked()
 	return *u, nil
+}
+
+func normalizeUsername(username string) string {
+	return strings.ToLower(strings.TrimSpace(username))
+}
+
+// ValidateUsername 校验登录用户名格式（3~20 位 ASCII 字母/数字/下划线/连字符，且以字母或数字开头），
+// 返回去除首尾空白后的用户名。
+func ValidateUsername(username string) (string, error) {
+	trimmed := strings.TrimSpace(username)
+	if len(trimmed) < MinUsernameLen || len(trimmed) > MaxUsernameLen {
+		return "", ErrInvalidUsername
+	}
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 {
+			if !isLetter && !isDigit {
+				return "", ErrInvalidUsername
+			}
+			continue
+		}
+		if !isLetter && !isDigit && ch != '_' && ch != '-' {
+			return "", ErrInvalidUsername
+		}
+	}
+	return trimmed, nil
+}
+
+func validatePassword(password string) error {
+	runeLen := utf8.RuneCountInString(password)
+	if runeLen < MinPasswordRunes || runeLen > MaxPasswordRunes || len(password) > maxBcryptPasswordBytes {
+		return ErrInvalidPassword
+	}
+	return nil
+}
+
+func validateFormalNickname(nickname string) (string, error) {
+	trimmed := strings.TrimSpace(nickname)
+	runeLen := utf8.RuneCountInString(trimmed)
+	if runeLen < MinRenameRunes || runeLen > MaxRenameRunes {
+		return "", ErrInvalidNickname
+	}
+	if IsGuestNickname(trimmed) {
+		return "", fmt.Errorf("%w: formal nickname must not start with guest prefix", ErrInvalidNickname)
+	}
+	return trimmed, nil
+}
+
+// RegisterWithPassword 使用用户名、正式昵称与密码注册新正式账号（bcrypt 哈希存储并原子落盘）。
+func (s *UserStore) RegisterWithPassword(username, nickname, password string) (User, error) {
+	validUser, err := ValidateUsername(username)
+	if err != nil {
+		return User{}, err
+	}
+	validNick, err := validateFormalNickname(nickname)
+	if err != nil {
+		return User{}, err
+	}
+	if err := validatePassword(password); err != nil {
+		return User{}, err
+	}
+	normUser := normalizeUsername(validUser)
+
+	// 先在读锁下快速预检唯一性，避免重复用户名/昵称浪费 bcrypt 算力。
+	s.mu.RLock()
+	if _, taken := s.byUsername[normUser]; taken {
+		s.mu.RUnlock()
+		return User{}, ErrUsernameTaken
+	}
+	if _, taken := s.byNickname[validNick]; taken {
+		s.mu.RUnlock()
+		return User{}, ErrNicknameTaken
+	}
+	s.mu.RUnlock()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return User{}, fmt.Errorf("hash password: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, taken := s.byUsername[normUser]; taken {
+		return User{}, ErrUsernameTaken
+	}
+	if _, taken := s.byNickname[validNick]; taken {
+		return User{}, ErrNicknameTaken
+	}
+
+	nowMs := s.nowFunc().UnixMilli()
+	uid := s.nextUID
+	s.nextUID++
+	u := &User{
+		UID:          uid,
+		Username:     validUser,
+		PasswordHash: string(hash),
+		Nickname:     validNick,
+		IsGuest:      false,
+		ELO:          match.DefaultELO,
+		LastActiveAt: nowMs,
+	}
+	s.byUID[uid] = u
+	s.byUsername[normUser] = uid
+	s.byNickname[validNick] = uid
+	_ = s.persistLocked()
+	return *u, nil
+}
+
+// AuthenticateWithPassword 使用用户名（不区分大小写）或历史昵称与密码完成登录校验。
+//
+// 兼容旧版无密码正式账号的一次性平滑迁移策略：若目标账号为已存在的正式账号（!IsGuest）
+// 且 PasswordHash 为空（如升级前创建的 dev / Sean 等历史账号），仅当输入的 usernameOrNick
+// 精确匹配其现有 Nickname 且密码满足长度要求时，允许在本次首次密码登录时即时生成 bcrypt
+// 哈希并绑定（若 Username 为空且原昵称合法则同时绑定 Username）；绑定完成后立即永久受密码保护。
+func (s *UserStore) AuthenticateWithPassword(usernameOrNick, password string) (User, error) {
+	ident := strings.TrimSpace(usernameOrNick)
+	if ident == "" || password == "" {
+		return User{}, ErrInvalidCredentials
+	}
+	normIdent := normalizeUsername(ident)
+
+	s.mu.RLock()
+	uid, found := s.byUsername[normIdent]
+	if !found {
+		uid, found = s.byNickname[ident]
+	}
+	if !found {
+		s.mu.RUnlock()
+		return User{}, ErrInvalidCredentials
+	}
+	u, ok := s.byUID[uid]
+	if !ok || u == nil {
+		s.mu.RUnlock()
+		return User{}, ErrInvalidCredentials
+	}
+	snapshot := *u
+	s.mu.RUnlock()
+
+	if snapshot.PasswordHash != "" {
+		if err := bcrypt.CompareHashAndPassword([]byte(snapshot.PasswordHash), []byte(password)); err != nil {
+			return User{}, ErrInvalidCredentials
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		existing, ok := s.byUID[uid]
+		if !ok {
+			return User{}, ErrInvalidCredentials
+		}
+		existing.LastActiveAt = s.nowFunc().UnixMilli()
+		_ = s.persistLocked()
+		return *existing, nil
+	}
+
+	// 旧版无密码正式账号一次性迁移：必须是非游客账号且精确匹配现有昵称。
+	if snapshot.IsGuest || ident != snapshot.Nickname {
+		return User{}, ErrInvalidCredentials
+	}
+	if err := validatePassword(password); err != nil {
+		return User{}, err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return User{}, fmt.Errorf("hash legacy password: %w", err)
+	}
+
+	s.mu.Lock()
+	existing, ok := s.byUID[uid]
+	if !ok || existing.IsGuest {
+		s.mu.Unlock()
+		return User{}, ErrInvalidCredentials
+	}
+	// 并发双检：若期间已有其他协程完成密码绑定，则转为正常校验新哈希。
+	if existing.PasswordHash != "" {
+		currentHash := existing.PasswordHash
+		s.mu.Unlock()
+		if err := bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(password)); err != nil {
+			return User{}, ErrInvalidCredentials
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if cur, exists := s.byUID[uid]; exists {
+			cur.LastActiveAt = s.nowFunc().UnixMilli()
+			_ = s.persistLocked()
+			return *cur, nil
+		}
+		return User{}, ErrInvalidCredentials
+	}
+
+	existing.PasswordHash = string(hash)
+	if existing.Username == "" {
+		if validUser, vErr := ValidateUsername(ident); vErr == nil {
+			normUser := normalizeUsername(validUser)
+			if takenUID, taken := s.byUsername[normUser]; !taken || takenUID == uid {
+				existing.Username = validUser
+				s.byUsername[normUser] = uid
+			}
+		}
+	}
+	existing.LastActiveAt = s.nowFunc().UnixMilli()
+	_ = s.persistLocked()
+	result := *existing
+	s.mu.Unlock()
+	return result, nil
+}
+
+// UpgradeGuestWithPassword 将指定游客账号就地升级为带用户名和密码的正式账号，
+// 完整保留原 UID 与全部 ELO、战绩、积分及皮肤装扮。
+func (s *UserStore) UpgradeGuestWithPassword(uid int64, username, nickname, password string) (User, error) {
+	if uid <= 0 {
+		return User{}, ErrUserNotFound
+	}
+	validUser, err := ValidateUsername(username)
+	if err != nil {
+		return User{}, err
+	}
+	validNick, err := validateFormalNickname(nickname)
+	if err != nil {
+		return User{}, err
+	}
+	if err := validatePassword(password); err != nil {
+		return User{}, err
+	}
+	normUser := normalizeUsername(validUser)
+
+	s.mu.RLock()
+	u, ok := s.byUID[uid]
+	if !ok {
+		s.mu.RUnlock()
+		return User{}, ErrUserNotFound
+	}
+	if !u.IsGuest {
+		s.mu.RUnlock()
+		return User{}, ErrNotGuestUser
+	}
+	if existingUID, taken := s.byUsername[normUser]; taken && existingUID != uid {
+		s.mu.RUnlock()
+		return User{}, ErrUsernameTaken
+	}
+	if existingUID, taken := s.byNickname[validNick]; taken && existingUID != uid {
+		s.mu.RUnlock()
+		return User{}, ErrNicknameTaken
+	}
+	s.mu.RUnlock()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return User{}, fmt.Errorf("hash upgrade password: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	u, ok = s.byUID[uid]
+	if !ok {
+		return User{}, ErrUserNotFound
+	}
+	if !u.IsGuest {
+		return User{}, ErrNotGuestUser
+	}
+	if existingUID, taken := s.byUsername[normUser]; taken && existingUID != uid {
+		return User{}, ErrUsernameTaken
+	}
+	if existingUID, taken := s.byNickname[validNick]; taken && existingUID != uid {
+		return User{}, ErrNicknameTaken
+	}
+
+	if curUID, exists := s.byNickname[u.Nickname]; exists && curUID == uid {
+		delete(s.byNickname, u.Nickname)
+	}
+	if oldNorm := normalizeUsername(u.Username); oldNorm != "" {
+		if curUID, exists := s.byUsername[oldNorm]; exists && curUID == uid {
+			delete(s.byUsername, oldNorm)
+		}
+	}
+
+	u.Username = validUser
+	u.Nickname = validNick
+	u.PasswordHash = string(hash)
+	u.IsGuest = false
+	u.LastActiveAt = s.nowFunc().UnixMilli()
+	s.byUsername[normUser] = uid
+	s.byNickname[validNick] = uid
+	_ = s.persistLocked()
+	return *u, nil
+}
+
+// HasPasswordByNickname 判断指定昵称或用户名对应的账号是否已设置密码保护。
+func (s *UserStore) HasPasswordByNickname(nicknameOrUser string) bool {
+	trimmed := strings.TrimSpace(nicknameOrUser)
+	if trimmed == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if uid, ok := s.byNickname[trimmed]; ok {
+		if u := s.byUID[uid]; u != nil && u.PasswordHash != "" {
+			return true
+		}
+	}
+	if uid, ok := s.byUsername[normalizeUsername(trimmed)]; ok {
+		if u := s.byUID[uid]; u != nil && u.PasswordHash != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// HasPasswordByUID 判断指定 UID 对应的账号是否已设置密码保护。
+func (s *UserStore) HasPasswordByUID(uid int64) bool {
+	if uid <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if u := s.byUID[uid]; u != nil && u.PasswordHash != "" {
+		return true
+	}
+	return false
 }
 
 // GetByUID 按 UID 查询玩家档案副本。

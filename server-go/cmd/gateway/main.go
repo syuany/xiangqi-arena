@@ -170,6 +170,10 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", gwServer.ServeWS)
+	mux.HandleFunc("/api/auth/captcha", gwServer.ServeAuthCaptcha)
+	mux.HandleFunc("/api/auth/register", gwServer.ServeAuthRegister)
+	mux.HandleFunc("/api/auth/login", gwServer.ServeAuthLogin)
+	mux.HandleFunc("/api/auth/upgrade-guest", gwServer.ServeAuthUpgradeGuest)
 	mux.HandleFunc("/api/replays", gwServer.ServeReplays)
 	mux.HandleFunc("/api/replays/", gwServer.ServeReplays)
 	mux.HandleFunc("/api/wallpapers", wallpaperHandler.ServeWallpapers)

@@ -279,9 +279,10 @@ export interface LoginReq {
   upgrade_guest?: boolean;
 }
 
-/** Login response payload carrying identity, guest flag, JWT token, ELO, points, skins, and active room. */
+/** Login response payload carrying identity, username, guest flag, JWT token, ELO, points, skins, and active room. */
 export interface LoginResp {
   uid: number;
+  username?: string;
   nickname: string;
   is_guest?: boolean;
   avatar_id?: string;

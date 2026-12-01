@@ -1,6 +1,6 @@
 module xiangqi-arena
 
-go 1.24
+go 1.25.0
 
 // 执行 `make proto` 后按需通过 `go get` 引入:
 //   google.golang.org/grpc
@@ -16,6 +16,7 @@ require (
 	github.com/prometheus/client_golang v1.19.1
 	github.com/redis/go-redis/v9 v9.7.3
 	go.uber.org/zap v1.27.0
+	golang.org/x/crypto v0.32.0
 	google.golang.org/grpc v1.69.4
 )
 
@@ -29,7 +30,7 @@ require (
 	go.uber.org/multierr v1.10.0 // indirect
 	golang.org/x/net v0.30.0 // indirect
 	golang.org/x/sys v0.30.0 // indirect
-	golang.org/x/text v0.19.0 // indirect
+	golang.org/x/text v0.35.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20241015192408-796eee8c2d53 // indirect
 	google.golang.org/protobuf v1.36.5 // indirect
 )

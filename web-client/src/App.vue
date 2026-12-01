@@ -7,6 +7,14 @@ import {
   preloadAllGameAssets,
 } from './game/assetPreloader';
 import {
+  AuthApiError,
+  type AuthResponse,
+  fetchAuthCaptcha,
+  loginAccount,
+  registerAccount,
+  upgradeGuestAccount,
+} from './game/authApi';
+import {
   BoardRenderer,
   PIECE_SKINS,
   type UndoMoveItem,
@@ -99,20 +107,23 @@ import {
 
 type ThemeMode = 'dark' | 'light';
 type DrawerTab = 'create' | 'join' | 'rank' | 'chat' | 'shop' | 'replay';
-type AccountSubPanel =
-  | null
-  | 'ai-stats'
-  | 'pvp-stats'
-  | 'rename'
-  | 'upgrade'
-  | 'switch';
-type AppView = 'home' | 'xiangqi' | 'jieqi' | 'banqi' | 'game';
+type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename';
+type AppView = 'home' | 'xiangqi' | 'jieqi' | 'banqi' | 'game' | 'auth';
+type AuthViewMode = 'login' | 'register' | 'upgrade';
 type PveReadyStage = 'none' | 'waiting' | 'stamped';
 type LobbyFriendMode = null | 'create' | 'join';
 
 const GUEST_NICKNAME_PREFIX = '游客';
 const MIN_RENAME_RUNES = 2;
 const MAX_RENAME_RUNES = 16;
+const MIN_USERNAME_LEN = 3;
+const MAX_USERNAME_LEN = 20;
+const MAX_LOGIN_IDENT_LEN = 32;
+const MIN_PASSWORD_LEN = 6;
+const MAX_PASSWORD_LEN = 64;
+const MAX_PASSWORD_BYTES = 72;
+const CAPTCHA_CODE_LEN = 4;
+const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{2,19}$/;
 
 const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
@@ -230,15 +241,28 @@ const connNotice = ref('');
 const toastText = ref('');
 let toastTimer: number | null = null;
 
-const nicknameInput = ref('');
 const renameInput = ref('');
-const upgradeNicknameInput = ref('');
 const loggedIn = ref(false);
 const isGuest = ref(false);
-const isUpgradingGuest = ref(false);
 const myUid = ref<number>(0);
+const myUsername = ref<string>('');
 const myNickname = ref<string>('');
 const myAvatarId = ref<string>('');
+
+const authMode = ref<AuthViewMode>('login');
+const authReturnView = ref<Exclude<AppView, 'game' | 'auth'>>('home');
+const authUsername = ref('');
+const authNickname = ref('');
+const authPassword = ref('');
+const authConfirmPassword = ref('');
+const authCaptchaCode = ref('');
+const authCaptchaId = ref('');
+const authCaptchaImage = ref('');
+const authShowPassword = ref(false);
+const authShowConfirmPassword = ref(false);
+const authSubmitting = ref(false);
+const authLoadingCaptcha = ref(false);
+const authError = ref('');
 const remainingRenames = ref<number>(5);
 const isUpdatingProfile = ref(false);
 const accountWrapRef = ref<HTMLElement | null>(null);
@@ -1598,7 +1622,6 @@ function handleSaveReplay(): void {
 function handleEnvelope(env: WsEnvelope): void {
   if (env.code !== ErrorCode.OK && env.cmd !== CmdId.KICK_OUT_NOTIFY) {
     if (env.cmd === CmdId.LOGIN_RESP) {
-      isUpgradingGuest.value = false;
       if (env.code === ErrorCode.UNAUTHORIZED) {
         myToken.value = '';
         sessionStorage.removeItem(STORAGE_JWT_KEY);
@@ -1681,6 +1704,7 @@ function handleEnvelope(env: WsEnvelope): void {
         }
       }
       myUid.value = data.uid;
+      myUsername.value = data.username || '';
       myNickname.value = data.nickname;
       isGuest.value =
         data.is_guest ?? data.nickname.startsWith(GUEST_NICKNAME_PREFIX);
@@ -1711,15 +1735,8 @@ function handleEnvelope(env: WsEnvelope): void {
             piece_skin_id: DEFAULT_PIECE_SKIN_ID,
           };
       loadAiPieceSkinForUid(data.uid);
-      nicknameInput.value = data.nickname;
       loggedIn.value = true;
       tabTakenOver.value = false;
-      if (isUpgradingGuest.value && !isGuest.value) {
-        upgradeNicknameInput.value = '';
-        accountSubPanel.value = null;
-        showToast('正式账号注册成功，战绩与积分已保留');
-      }
-      isUpgradingGuest.value = false;
       try {
         sessionChannel?.postMessage({
           type: 'tab_takeover',
@@ -1748,7 +1765,6 @@ function handleEnvelope(env: WsEnvelope): void {
       const nickChanged = resp.nickname !== myNickname.value;
       myNickname.value = resp.nickname;
       renameInput.value = resp.nickname;
-      nicknameInput.value = resp.nickname;
       myAvatarId.value = resp.avatar_id || '';
       remainingRenames.value = resp.remaining_renames;
       sessionStorage.setItem(STORAGE_NICKNAME_KEY, resp.nickname);
@@ -2271,7 +2287,6 @@ function handleEnvelope(env: WsEnvelope): void {
       pveReadyStage.value = 'none';
       loggedIn.value = false;
       isGuest.value = false;
-      isUpgradingGuest.value = false;
       isMatching.value = false;
       pendingOptimisticMove.value = null;
       hintMove.value = null;
@@ -2290,7 +2305,6 @@ const wsClient = new WsClient({
     connStatus.value = status;
     connNotice.value = status === 'connected' ? '' : detail || '';
     if (status === 'disconnected') {
-      isUpgradingGuest.value = false;
       isMatching.value = false;
       pendingOptimisticMove.value = null;
       hintMove.value = null;
@@ -2303,10 +2317,13 @@ const wsClient = new WsClient({
     if (status === 'connected') {
       if (myToken.value) {
         wsClient.send(CmdId.LOGIN_REQ, { token: myToken.value });
-      } else if (myNickname.value) {
+      } else if (
+        myNickname.value &&
+        myNickname.value.startsWith(GUEST_NICKNAME_PREFIX)
+      ) {
         wsClient.send(CmdId.LOGIN_REQ, {
           nickname: myNickname.value,
-          is_guest: myNickname.value.startsWith(GUEST_NICKNAME_PREFIX),
+          is_guest: true,
         });
       }
     }
@@ -2357,11 +2374,63 @@ function resetBoardAndMatchState(): void {
   renderer?.cancelAnimations();
 }
 
-function handleLogin(): void {
-  const nick =
-    nicknameInput.value.trim() ||
-    `游客_${Math.floor(1000 + Math.random() * 9000)}`;
-  const switchingAccount = loggedIn.value && nick !== myNickname.value;
+function resetAuthFormFields(): void {
+  authUsername.value = '';
+  authNickname.value = '';
+  authPassword.value = '';
+  authConfirmPassword.value = '';
+  authCaptchaCode.value = '';
+  authShowPassword.value = false;
+  authShowConfirmPassword.value = false;
+  authError.value = '';
+}
+
+async function refreshAuthCaptcha(): Promise<void> {
+  if (authLoadingCaptcha.value) return;
+  authLoadingCaptcha.value = true;
+  try {
+    const resp = await fetchAuthCaptcha();
+    authCaptchaId.value = resp.captcha_id;
+    authCaptchaImage.value = resp.image;
+    authCaptchaCode.value = '';
+  } catch (err) {
+    authError.value =
+      err instanceof Error && err.message ? err.message : '图形验证码加载失败，请点击重试';
+  } finally {
+    authLoadingCaptcha.value = false;
+  }
+}
+
+function openAuthView(mode: AuthViewMode): void {
+  closeAccountPopover();
+  clearPveReadyTimer();
+  pveReadyStage.value = 'none';
+  if (isFullscreen.value) {
+    exitFullscreen();
+  }
+  if (currentView.value !== 'auth' && currentView.value !== 'game') {
+    authReturnView.value = currentView.value;
+  }
+  const effectiveMode: AuthViewMode =
+    mode === 'upgrade' && !(loggedIn.value && isGuest.value) ? 'register' : mode;
+  authMode.value = effectiveMode;
+  resetAuthFormFields();
+  currentView.value = 'auth';
+  void refreshAuthCaptcha();
+}
+
+function switchAuthMode(mode: 'login' | 'register'): void {
+  if (authMode.value === mode) return;
+  authMode.value = mode;
+  authError.value = '';
+  authPassword.value = '';
+  authConfirmPassword.value = '';
+  authCaptchaCode.value = '';
+  void refreshAuthCaptcha();
+}
+
+function applyHttpAuthSuccess(resp: AuthResponse, successToast: string): void {
+  const switchingAccount = myUid.value !== 0 && myUid.value !== resp.uid;
   if (switchingAccount) {
     resetBoardAndMatchState();
     shopItems.value = [];
@@ -2372,57 +2441,172 @@ function handleLogin(): void {
     };
     redrawBoard();
   }
-  myNickname.value = nick;
-  myToken.value = '';
-  sessionStorage.removeItem(STORAGE_JWT_KEY);
-  accountSubPanel.value = null;
+  myToken.value = resp.token;
+  myUid.value = resp.uid;
+  myUsername.value = resp.username || '';
+  myNickname.value = resp.nickname;
+  myAvatarId.value = resp.avatar_id || '';
+  myElo.value = resp.elo;
+  isGuest.value = resp.is_guest;
+  renameInput.value = resp.nickname;
+  sessionStorage.setItem(STORAGE_JWT_KEY, resp.token);
+  sessionStorage.setItem(STORAGE_NICKNAME_KEY, resp.nickname);
+
   if (!wsClient.isOpen()) {
     wsClient.connect(defaultWsUrl);
-    return;
+  } else {
+    wsClient.send(CmdId.LOGIN_REQ, { token: resp.token });
   }
-  wsClient.send(CmdId.LOGIN_REQ, {
-    nickname: nick,
-    is_guest: nick.startsWith(GUEST_NICKNAME_PREFIX),
-  });
+  resetAuthFormFields();
+  currentView.value = authReturnView.value;
+  showToast(successToast);
 }
 
-function handleUpgradeGuest(): void {
-  if (!loggedIn.value || !isGuest.value || isUpgradingGuest.value) return;
-  if (isInPlayingMatch.value) {
-    showToast('对局进行中暂不支持升级正式账号');
+watch(currentView, (next, prev) => {
+  if (prev === 'auth' && next !== 'auth') {
+    resetAuthFormFields();
+  }
+});
+
+async function handleAuthSubmit(): Promise<void> {
+  if (authSubmitting.value) return;
+  authError.value = '';
+
+  const mode = authMode.value;
+  const username = authUsername.value.trim();
+  const nickname = authNickname.value.trim();
+  const password = authPassword.value;
+  const confirmPassword = authConfirmPassword.value;
+  const captchaCode = authCaptchaCode.value.trim();
+
+  if (mode === 'upgrade' && isInPlayingMatch.value) {
+    authError.value = '对局进行中暂不支持升级正式账号';
     return;
   }
-  const nextNick = upgradeNicknameInput.value.trim();
-  const runeLen = Array.from(nextNick).length;
-  if (runeLen < MIN_RENAME_RUNES || runeLen > MAX_RENAME_RUNES) {
-    showToast(`昵称长度需在 ${MIN_RENAME_RUNES}~${MAX_RENAME_RUNES} 个字符之间`);
+
+  if (mode === 'login') {
+    if (!username) {
+      authError.value = '请输入用户名或昵称';
+      return;
+    }
+    if (!password) {
+      authError.value = '请输入密码';
+      return;
+    }
+  } else {
+    if (!USERNAME_PATTERN.test(username)) {
+      authError.value = `用户名需为 ${MIN_USERNAME_LEN}~${MAX_USERNAME_LEN} 位字母、数字、下划线或连字符，且以字母或数字开头`;
+      return;
+    }
+    if (nickname) {
+      const nickLen = Array.from(nickname).length;
+      if (nickLen < MIN_RENAME_RUNES || nickLen > MAX_RENAME_RUNES) {
+        authError.value = `昵称长度需在 ${MIN_RENAME_RUNES}~${MAX_RENAME_RUNES} 个字符之间`;
+        return;
+      }
+      if (nickname.startsWith(GUEST_NICKNAME_PREFIX)) {
+        authError.value = '正式账号昵称不能以「游客」开头';
+        return;
+      }
+    }
+    const passLen = Array.from(password).length;
+    if (passLen < MIN_PASSWORD_LEN || passLen > MAX_PASSWORD_LEN) {
+      authError.value = `密码长度需为 ${MIN_PASSWORD_LEN}~${MAX_PASSWORD_LEN} 位`;
+      return;
+    }
+    if (new TextEncoder().encode(password).length > MAX_PASSWORD_BYTES) {
+      authError.value = `密码编码长度不能超过 ${MAX_PASSWORD_BYTES} 字节，请缩短密码`;
+      return;
+    }
+    if (password !== confirmPassword) {
+      authError.value = '两次输入的密码不一致';
+      return;
+    }
+  }
+
+  if (!authCaptchaId.value) {
+    authError.value = '验证码尚未就绪，正在刷新…';
+    void refreshAuthCaptcha();
     return;
   }
-  if (nextNick.startsWith(GUEST_NICKNAME_PREFIX)) {
-    showToast('正式账号昵称不能以「游客」开头');
+  if (captchaCode.length !== CAPTCHA_CODE_LEN) {
+    authError.value = `请输入 ${CAPTCHA_CODE_LEN} 位图形验证码`;
     return;
   }
-  if (!wsClient.isOpen()) {
-    showToast('连接已断开，请稍后重试');
+
+  authSubmitting.value = true;
+  try {
+    if (mode === 'login') {
+      const resp = await loginAccount({
+        username,
+        password,
+        captcha_id: authCaptchaId.value,
+        captcha_code: captchaCode,
+      });
+      applyHttpAuthSuccess(resp, `欢迎回来，${resp.nickname}`);
+    } else if (mode === 'register') {
+      const resp = await registerAccount({
+        username,
+        nickname: nickname || undefined,
+        password,
+        captcha_id: authCaptchaId.value,
+        captcha_code: captchaCode,
+      });
+      applyHttpAuthSuccess(resp, '注册成功，欢迎来到象棋竞技场');
+    } else {
+      if (!myToken.value) {
+        authError.value = '游客登录凭证无效，请先重新以游客身份进入';
+        void refreshAuthCaptcha();
+        return;
+      }
+      const resp = await upgradeGuestAccount(myToken.value, {
+        username,
+        nickname: nickname || undefined,
+        password,
+        captcha_id: authCaptchaId.value,
+        captcha_code: captchaCode,
+      });
+      applyHttpAuthSuccess(resp, '正式账号注册成功，战绩与积分已保留');
+    }
+  } catch (err) {
+    if (err instanceof AuthApiError) {
+      authError.value = err.message;
+    } else if (err instanceof Error && err.message) {
+      authError.value = err.message;
+    } else {
+      authError.value = '网络异常，请稍后重试';
+    }
+    void refreshAuthCaptcha();
+  } finally {
+    authSubmitting.value = false;
+  }
+}
+
+async function handleQuickGuestExperience(): Promise<void> {
+  closeAccountPopover();
+  if (loggedIn.value && isGuest.value) {
+    currentView.value = authReturnView.value;
+    showToast(`当前已是游客身份（${myNickname.value}）`);
     return;
   }
-  isUpgradingGuest.value = true;
-  wsClient.send(CmdId.LOGIN_REQ, {
-    nickname: nextNick,
-    upgrade_guest: true,
-  });
+  if (loggedIn.value && !isGuest.value) {
+    handleLogout();
+  }
+  const ok = await ensureAuthenticatedSession();
+  if (ok) {
+    currentView.value = authReturnView.value;
+    showToast(`已以游客身份进入（${myNickname.value}）`);
+  }
 }
 
 function handleLogout(): void {
   settlePendingAuthLogin(false);
   loggedIn.value = false;
   isGuest.value = false;
-  isUpgradingGuest.value = false;
   myUid.value = 0;
+  myUsername.value = '';
   myNickname.value = '';
-  nicknameInput.value = '';
   renameInput.value = '';
-  upgradeNicknameInput.value = '';
   myToken.value = '';
   myAvatarId.value = '';
   myElo.value = DEFAULT_ELO;
@@ -2440,7 +2624,7 @@ function handleLogout(): void {
     piece_skin_id: DEFAULT_PIECE_SKIN_ID,
   };
   resetBoardAndMatchState();
-  accountSubPanel.value = null;
+  closeAccountPopover();
   sessionStorage.removeItem(STORAGE_JWT_KEY);
   sessionStorage.removeItem(STORAGE_NICKNAME_KEY);
   wsClient.disconnect();
@@ -2463,9 +2647,8 @@ function ensureAuthenticatedSession(): Promise<boolean> {
       showToast('连接超时，请稍后重试');
     }, GUEST_AUTH_TIMEOUT_MS);
 
-    const guestNick = `游客_${Math.floor(1000 + Math.random() * 9000)}`;
+    const guestNick = `游客_${Math.floor(RANDOM_NICK_MIN + Math.random() * RANDOM_NICK_SPAN)}`;
     myNickname.value = guestNick;
-    nicknameInput.value = guestNick;
     myToken.value = '';
     sessionStorage.removeItem(STORAGE_JWT_KEY);
     if (!wsClient.isOpen()) {
@@ -2478,10 +2661,7 @@ function ensureAuthenticatedSession(): Promise<boolean> {
 
 function ensureLoggedIn(): boolean {
   if (loggedIn.value) return true;
-  if (isFullscreen.value) {
-    exitFullscreen();
-  }
-  openAccountPopover(null);
+  openAuthView('login');
   showToast('请先登录账号');
   return false;
 }
@@ -2517,8 +2697,16 @@ function handleReconnectFromTakeover(): void {
     wsClient.connect(defaultWsUrl);
   } else if (myToken.value) {
     wsClient.send(CmdId.LOGIN_REQ, { token: myToken.value });
-  } else if (myNickname.value) {
-    wsClient.send(CmdId.LOGIN_REQ, { nickname: myNickname.value });
+  } else if (
+    myNickname.value &&
+    myNickname.value.startsWith(GUEST_NICKNAME_PREFIX)
+  ) {
+    wsClient.send(CmdId.LOGIN_REQ, {
+      nickname: myNickname.value,
+      is_guest: true,
+    });
+  } else {
+    openAuthView('login');
   }
 }
 
@@ -3461,7 +3649,6 @@ onMounted(() => {
   const savedToken = sessionStorage.getItem(STORAGE_JWT_KEY) || '';
   const savedNick = sessionStorage.getItem(STORAGE_NICKNAME_KEY) || '';
   if (savedNick) {
-    nicknameInput.value = savedNick;
     myNickname.value = savedNick;
   }
   if (savedToken) {
@@ -3859,8 +4046,7 @@ onBeforeUnmount(() => {
                     <button
                       class="account-menu-row account-upgrade-cta"
                       type="button"
-                      :class="{ expanded: accountSubPanel === 'upgrade' }"
-                      @click="toggleAccountSubPanel('upgrade')"
+                      @click="openAuthView('upgrade')"
                     >
                       <span class="account-menu-left">
                         <svg
@@ -3880,36 +4066,6 @@ onBeforeUnmount(() => {
                       </span>
                       <span class="account-menu-chevron" aria-hidden="true">›</span>
                     </button>
-
-                    <div
-                      v-if="accountSubPanel === 'upgrade'"
-                      class="account-sub-panel"
-                    >
-                      <div class="rename-row">
-                        <input
-                          v-model="upgradeNicknameInput"
-                          class="field-input"
-                          maxlength="16"
-                          placeholder="输入 2~16 字正式昵称"
-                          :disabled="isInPlayingMatch || isUpgradingGuest"
-                          @keyup.enter="handleUpgradeGuest"
-                        />
-                        <button
-                          class="solid-btn compact"
-                          type="button"
-                          :disabled="isInPlayingMatch || isUpgradingGuest"
-                          @click="handleUpgradeGuest"
-                        >
-                          {{ isUpgradingGuest ? '注册中' : '确认' }}
-                        </button>
-                      </div>
-                      <p v-if="isInPlayingMatch" class="account-rename-lock">
-                        对局进行中暂不支持升级正式账号
-                      </p>
-                      <p v-else class="dev-hint">
-                        升级后永久保留当前棋力、战绩、积分与皮肤
-                      </p>
-                    </div>
                   </template>
 
                   <template v-else>
@@ -4046,8 +4202,32 @@ onBeforeUnmount(() => {
                   <button
                     class="account-menu-row"
                     type="button"
-                    :class="{ expanded: accountSubPanel === 'switch' }"
-                    @click="toggleAccountSubPanel('switch')"
+                    @click="openAuthView('login')"
+                  >
+                    <span class="account-menu-left">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.7"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M16 3h5v5" />
+                        <path d="M4 20 21 3" />
+                        <path d="M21 16v5h-5" />
+                        <path d="M15 15l6 6" />
+                        <path d="M4 4l5 5" />
+                      </svg>
+                      <span>切换账号</span>
+                    </span>
+                    <span class="account-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+
+                  <button
+                    class="account-menu-row"
+                    type="button"
+                    @click="handleLogout"
                   >
                     <span class="account-menu-left">
                       <svg
@@ -4062,60 +4242,33 @@ onBeforeUnmount(() => {
                         <polyline points="16 17 21 12 16 7" />
                         <line x1="21" y1="12" x2="9" y2="12" />
                       </svg>
-                      <span>退出登录 / 切换账号</span>
+                      <span>退出登录</span>
                     </span>
                     <span class="account-menu-chevron" aria-hidden="true">›</span>
                   </button>
-
-                  <div
-                    v-if="accountSubPanel === 'switch'"
-                    class="account-sub-panel"
-                  >
-                    <div class="rename-row">
-                      <input
-                        v-model="nicknameInput"
-                        class="field-input"
-                        placeholder="输入昵称切换账号"
-                        @keyup.enter="handleLogin"
-                      />
-                      <button
-                        class="solid-btn compact"
-                        type="button"
-                        @click="handleLogin"
-                      >
-                        切换
-                      </button>
-                    </div>
-                    <div class="account-switch-footer">
-                      <span class="dev-hint">测试账号 dev 自带 999,999 积分</span>
-                      <button
-                        class="account-logout-link"
-                        type="button"
-                        @click="handleLogout"
-                      >
-                        退出登录
-                      </button>
-                    </div>
-                  </div>
                 </div>
               </template>
 
               <template v-else>
                 <div class="account-header">
-                  <div class="account-nickname">游客棋友</div>
+                  <div class="account-nickname">棋友未登录</div>
                   <div class="account-guest-sub">登录后同步棋力、战绩与自定义头像</div>
                 </div>
                 <div class="account-guest-form">
-                  <input
-                    v-model="nicknameInput"
-                    class="field-input"
-                    placeholder="输入昵称登录"
-                    @keyup.enter="handleLogin"
-                  />
-                  <button class="solid-btn" type="button" @click="handleLogin">
-                    立即登录
+                  <button
+                    class="solid-btn"
+                    type="button"
+                    @click="openAuthView('login')"
+                  >
+                    登录 / 注册
                   </button>
-                  <p class="dev-hint">测试账号 dev 自带 999,999 积分</p>
+                  <button
+                    class="ghost-btn"
+                    type="button"
+                    @click="handleQuickGuestExperience"
+                  >
+                    以游客身份快速体验
+                  </button>
                 </div>
                 <div class="account-menu-divider" />
                 <div class="account-menu">
@@ -4261,7 +4414,7 @@ onBeforeUnmount(() => {
       <button
         v-if="connStatus === 'kicked'"
         class="notice-action"
-        @click="openAccountPopover('switch')"
+        @click="openAuthView('login')"
       >
         重新登录
       </button>
@@ -4269,9 +4422,295 @@ onBeforeUnmount(() => {
 
     <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
 
+    <!-- Standalone Login / Register / Guest-Upgrade page -->
+    <section
+      v-if="currentView === 'auth' && !isFullscreen"
+      class="auth-stage"
+      @click.self="activeDrawer = null"
+    >
+      <div class="home-aurora-ribs" aria-hidden="true" />
+      <div class="auth-card">
+        <div class="auth-brand-header">
+          <div class="auth-seal" aria-hidden="true">弈</div>
+          <div class="auth-brand-copy">
+            <h1 class="auth-title">
+              {{
+                authMode === 'upgrade'
+                  ? '游客转正'
+                  : authMode === 'register'
+                    ? '注册正式账号'
+                    : '登录象棋竞技场'
+              }}
+            </h1>
+            <p class="auth-subtitle">
+              {{
+                authMode === 'upgrade'
+                  ? '保留当前战绩、棋力、积分与已购皮肤，永久绑定个人账号'
+                  : '楚汉对弈 · 同步战绩、段位排行榜与个性装扮'
+              }}
+            </p>
+          </div>
+        </div>
+
+        <div v-if="authMode === 'upgrade'" class="auth-upgrade-banner">
+          <div class="auth-upgrade-banner-title">
+            当前游客：<strong>{{ myNickname }}</strong>（棋力 {{ myElo }} · 积分 {{ myPoints }}）
+          </div>
+          <div class="auth-upgrade-banner-desc">
+            设置用户名与密码后立即转正，原有战绩与资产完整保留。
+            <button
+              class="auth-inline-link"
+              type="button"
+              @click="switchAuthMode('login')"
+            >
+              已有正式账号？去登录
+            </button>
+          </div>
+        </div>
+
+        <div v-else class="auth-mode-tabs" role="tablist">
+          <button
+            class="auth-mode-tab"
+            type="button"
+            role="tab"
+            :aria-selected="authMode === 'login'"
+            :class="{ active: authMode === 'login' }"
+            @click="switchAuthMode('login')"
+          >
+            登录
+          </button>
+          <button
+            class="auth-mode-tab"
+            type="button"
+            role="tab"
+            :aria-selected="authMode === 'register'"
+            :class="{ active: authMode === 'register' }"
+            @click="switchAuthMode('register')"
+          >
+            注册
+          </button>
+        </div>
+
+        <form class="auth-form" @submit.prevent="handleAuthSubmit">
+          <div class="auth-field">
+            <label class="auth-label" for="auth-username-input">
+              {{ authMode === 'login' ? '用户名 / 昵称' : '用户名' }}
+            </label>
+            <input
+              id="auth-username-input"
+              v-model="authUsername"
+              class="field-input auth-input"
+              type="text"
+              autocomplete="username"
+              :maxlength="authMode === 'login' ? MAX_LOGIN_IDENT_LEN : MAX_USERNAME_LEN"
+              :placeholder="
+                authMode === 'login'
+                  ? '请输入用户名或历史昵称'
+                  : '3~20 位字母、数字、下划线或连字符'
+              "
+              :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
+            />
+          </div>
+
+          <div v-if="authMode !== 'login'" class="auth-field">
+            <label class="auth-label" for="auth-nickname-input">
+              游戏昵称 <span class="auth-label-opt">（选填，留空自动同用户名）</span>
+            </label>
+            <input
+              id="auth-nickname-input"
+              v-model="authNickname"
+              class="field-input auth-input"
+              type="text"
+              :maxlength="MAX_RENAME_RUNES"
+              placeholder="2~16 个字符，不能以「游客」开头"
+              :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
+            />
+          </div>
+
+          <div class="auth-field">
+            <label class="auth-label" for="auth-password-input">密码</label>
+            <div class="auth-password-wrap">
+              <input
+                id="auth-password-input"
+                v-model="authPassword"
+                class="field-input auth-input auth-password-input"
+                :type="authShowPassword ? 'text' : 'password'"
+                :autocomplete="authMode === 'login' ? 'current-password' : 'new-password'"
+                :maxlength="MAX_PASSWORD_LEN"
+                placeholder="请输入 6~64 位密码"
+                :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
+              />
+              <button
+                class="auth-eye-btn"
+                type="button"
+                :aria-label="authShowPassword ? '隐藏密码' : '显示密码'"
+                :title="authShowPassword ? '隐藏密码' : '显示密码'"
+                @click="authShowPassword = !authShowPassword"
+              >
+                <svg
+                  v-if="authShowPassword"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                  <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                  <line x1="1" y1="1" x2="23" y2="23" />
+                </svg>
+                <svg
+                  v-else
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="authMode !== 'login'" class="auth-field">
+            <label class="auth-label" for="auth-confirm-input">确认密码</label>
+            <div class="auth-password-wrap">
+              <input
+                id="auth-confirm-input"
+                v-model="authConfirmPassword"
+                class="field-input auth-input auth-password-input"
+                :type="authShowConfirmPassword ? 'text' : 'password'"
+                autocomplete="new-password"
+                :maxlength="MAX_PASSWORD_LEN"
+                placeholder="请再次输入密码"
+                :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
+              />
+              <button
+                class="auth-eye-btn"
+                type="button"
+                :aria-label="authShowConfirmPassword ? '隐藏确认密码' : '显示确认密码'"
+                :title="authShowConfirmPassword ? '隐藏确认密码' : '显示确认密码'"
+                @click="authShowConfirmPassword = !authShowConfirmPassword"
+              >
+                <svg
+                  v-if="authShowConfirmPassword"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                  <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                  <line x1="1" y1="1" x2="23" y2="23" />
+                </svg>
+                <svg
+                  v-else
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="auth-field">
+            <label class="auth-label" for="auth-captcha-input">图形验证码</label>
+            <div class="auth-captcha-row">
+              <input
+                id="auth-captcha-input"
+                v-model="authCaptchaCode"
+                class="field-input auth-input auth-captcha-input"
+                type="text"
+                inputmode="text"
+                autocomplete="off"
+                :maxlength="CAPTCHA_CODE_LEN"
+                placeholder="输入 4 位验证码"
+                :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
+              />
+              <button
+                class="auth-captcha-box"
+                type="button"
+                title="点击刷新验证码"
+                :disabled="authLoadingCaptcha"
+                @click="refreshAuthCaptcha"
+              >
+                <img
+                  v-if="authCaptchaImage"
+                  :src="authCaptchaImage"
+                  alt="图形验证码，点击刷新"
+                  class="auth-captcha-img"
+                />
+                <span v-else class="auth-captcha-loading">
+                  {{ authLoadingCaptcha ? '加载中…' : '点击获取' }}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <p
+            v-if="authMode === 'upgrade' && isInPlayingMatch"
+            class="auth-error-msg"
+            role="alert"
+          >
+            对局进行中暂不支持升级正式账号，请结束当前对局后再操作。
+          </p>
+          <p v-else-if="authError" class="auth-error-msg" role="alert">
+            {{ authError }}
+          </p>
+
+          <button
+            class="solid-btn auth-submit-btn"
+            type="submit"
+            :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
+          >
+            {{
+              authSubmitting
+                ? '提交中…'
+                : authMode === 'upgrade'
+                  ? '确认转正并绑定账号'
+                  : authMode === 'register'
+                    ? '立即注册并进入'
+                    : '登录'
+            }}
+          </button>
+        </form>
+
+        <div class="auth-footer-actions">
+          <button
+            class="ghost-btn auth-footer-btn"
+            type="button"
+            :disabled="authSubmitting"
+            @click="handleQuickGuestExperience"
+          >
+            以游客身份快速体验
+          </button>
+          <button
+            class="ghost-btn auth-footer-btn"
+            type="button"
+            :disabled="authSubmitting"
+            @click="goHome"
+          >
+            返回首页
+          </button>
+        </div>
+      </div>
+    </section>
+
     <!-- Flagship minimalist homepage displaying all 3 game modes -->
     <section
-      v-if="currentView === 'home' && !isFullscreen"
+      v-else-if="currentView === 'home' && !isFullscreen"
       class="home-stage"
       @click.self="activeDrawer = null"
     >
@@ -9873,6 +10312,295 @@ onBeforeUnmount(() => {
   }
   .wp-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.auth-stage {
+  position: relative;
+  flex: 1;
+  min-height: calc(100vh - 54px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 16px 40px;
+  overflow-y: auto;
+}
+
+.auth-card {
+  position: relative;
+  z-index: 1;
+  width: min(430px, 100%);
+  padding: 28px 26px 24px;
+  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.auth-brand-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.auth-seal {
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  background: var(--check-accent);
+  color: #f9f6f0;
+  font-family: 'STKaiti', 'KaiTi', 'Songti SC', serif;
+  font-size: 24px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+}
+
+.auth-brand-copy {
+  min-width: 0;
+}
+
+.auth-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.auth-subtitle {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.auth-upgrade-banner {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auth-upgrade-banner-title {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.auth-upgrade-banner-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.auth-inline-link {
+  margin-left: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--check-accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.auth-mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.auth-mode-tab {
+  height: 36px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.auth-mode-tab:hover {
+  color: var(--text-primary);
+}
+
+.auth-mode-tab.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auth-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.auth-label-opt {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.auth-input {
+  height: 40px;
+  padding: 0 12px;
+  font-size: 14px;
+}
+
+.auth-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.auth-password-input {
+  width: 100%;
+  padding-right: 40px;
+}
+
+.auth-eye-btn {
+  position: absolute;
+  right: 6px;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--icon-color);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.14s ease, background-color 0.14s ease;
+}
+
+.auth-eye-btn:hover {
+  color: var(--icon-hover);
+  background: var(--bg-hover);
+}
+
+.auth-eye-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.auth-captcha-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.auth-captcha-input {
+  flex: 1;
+  min-width: 0;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+}
+
+.auth-captcha-box {
+  width: 122px;
+  height: 42px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-input);
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.auth-captcha-box:hover:not(:disabled) {
+  border-color: var(--text-secondary);
+  opacity: 0.92;
+}
+
+.auth-captcha-box:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.auth-captcha-img {
+  width: 120px;
+  height: 42px;
+  display: block;
+}
+
+.auth-captcha-loading {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.auth-error-msg {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: rgba(201, 88, 79, 0.12);
+  border: 1px solid rgba(201, 88, 79, 0.35);
+  color: var(--check-accent);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.auth-submit-btn {
+  height: 42px;
+  margin-top: 2px;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.auth-footer-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.auth-footer-btn {
+  height: 36px;
+  font-size: 13px;
+}
+
+@media (max-width: 480px) {
+  .auth-card {
+    padding: 22px 18px 20px;
+  }
+  .auth-footer-actions {
+    grid-template-columns: 1fr;
   }
 }
 </style>

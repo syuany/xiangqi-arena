@@ -306,6 +306,15 @@ func WithMetrics(m *metrics.Metrics) ServerOption {
 	}
 }
 
+// WithCaptchaStore 注入自定义图形验证码存储（便于确定性测试 TTL 过期与单次消费）。
+func WithCaptchaStore(store *CaptchaStore) ServerOption {
+	return func(s *Server) {
+		if store != nil {
+			s.captcha = store
+		}
+	}
+}
+
 // Server 承载 WebSocket 接入、Hub 会话管理、Router 指令分发、匹配撮合、聊天、排行榜、商城换肤与 C++ 引擎对接。
 type Server struct {
 	hub      *Hub
@@ -318,6 +327,7 @@ type Server struct {
 
 	tokens      *lobby.TokenManager
 	users       *lobby.UserStore
+	captcha     *CaptchaStore
 	matchPool   *match.Pool
 	chat        *lobby.ChatService
 	leaderboard lobby.LeaderboardStore
@@ -361,6 +371,7 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		metrics:          metrics.Default(),
 		tokens:           lobby.NewTokenManager(defaultJWTSecret, lobby.DefaultTokenTTL),
 		users:            lobby.NewUserStore(),
+		captcha:          NewCaptchaStore(),
 		matchPool:        match.NewPool(),
 		chat:             lobby.NewChatService(),
 		leaderboard:      lobby.NewMemoryLeaderboard(),
@@ -660,6 +671,10 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		user = s.users.EnsureUser(claims.UID, claims.Nickname)
 		token = trimmedToken
 	} else if req.UID > 0 {
+		if s.users.HasPasswordByUID(req.UID) {
+			s.sendError(sess, CmdLoginResp, seq, ErrUnauthorized, "该账号已设置密码，请使用账号密码登录")
+			return nil
+		}
 		nickname := strings.TrimSpace(req.Nickname)
 		user = s.users.EnsureUser(req.UID, nickname)
 		token, err = s.tokens.Sign(user.UID, user.Nickname)
@@ -671,6 +686,10 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		nickname := strings.TrimSpace(req.Nickname)
 		if nickname == "" {
 			s.sendError(sess, CmdLoginResp, seq, ErrInvalidParam, "nickname or token is required")
+			return nil
+		}
+		if s.users.HasPasswordByNickname(nickname) {
+			s.sendError(sess, CmdLoginResp, seq, ErrUnauthorized, "该账号已设置密码，请使用账号密码登录")
 			return nil
 		}
 		if req.IsGuest || lobby.IsGuestNickname(nickname) {
@@ -707,7 +726,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	s.syncOnlineMetric()
 	s.syncUserToLeaderboard(ctx, user)
 
-	if s.isDevAccount(user.Nickname) && s.shop != nil {
+	if (s.isDevAccount(user.Nickname) || s.isDevAccount(user.Username)) && s.shop != nil {
 		_, _ = s.shop.EnsureMinPoints(ctx, user.UID, shop.DevAccountMinPoints)
 	}
 
@@ -716,6 +735,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	loadout := s.userSkinLoadout(ctx, user.UID)
 	frame, err := MarshalEnvelope(CmdLoginResp, seq, ErrOK, "", LoginResp{
 		UID:              user.UID,
+		Username:         user.Username,
 		Nickname:         user.Nickname,
 		IsGuest:          user.IsGuest,
 		AvatarID:         user.AvatarID,

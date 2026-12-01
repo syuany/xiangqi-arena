@@ -179,9 +179,10 @@ type LoginReq struct {
 	UpgradeGuest bool   `json:"upgrade_guest,omitempty"`
 }
 
-// LoginResp 表示登录成功响应，返回身份、游客标识、JWT 令牌、ELO 战绩、分难度人机战绩、积分、皮肤装扮与活跃房间号。
+// LoginResp 表示登录成功响应，返回身份、用户名、游客标识、JWT 令牌、ELO 战绩、分难度人机战绩、积分、皮肤装扮与活跃房间号。
 type LoginResp struct {
 	UID              int64                  `json:"uid"`
+	Username         string                 `json:"username,omitempty"`
 	Nickname         string                 `json:"nickname"`
 	IsGuest          bool                   `json:"is_guest"`
 	AvatarID         string                 `json:"avatar_id,omitempty"`
