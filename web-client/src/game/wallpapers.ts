@@ -60,6 +60,15 @@ export const WALLHAVEN_MAX_PAGE = 20;
 /** Minimum page index supported by the Wallhaven gateway proxy. */
 export const WALLHAVEN_MIN_PAGE = 1;
 
+/** Number of upcoming wallpapers kept decoded ahead in the sliding window cache. */
+export const WALLPAPER_WINDOW_SIZE = 5;
+
+/** Preloaded and decoded wallpaper entry retained in the sliding window. */
+export interface PreloadedWallpaperEntry {
+  readonly item: WallpaperItem;
+  readonly image: HTMLImageElement | null;
+}
+
 /** Strict host allow-list for remote wallpaper URLs (mirrors gateway SSRF policy). */
 export const ALLOWED_WALLPAPER_HOSTS: ReadonlySet<string> = new Set([
   'cn.bing.com',
@@ -356,18 +365,18 @@ export function formatProxiedCssImageUrl(rawUrl: string): string | null {
 }
 
 /**
- * Loads and decodes a wallpaper image offscreen so it can be atomically
- * swapped into the background without progressive line-by-line painting.
+ * Loads and decodes a wallpaper image offscreen and resolves with the decoded
+ * `HTMLImageElement` so callers can retain a strong reference in memory.
  */
-export function preloadWallpaperImage(url: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
+export function decodeWallpaperImage(url: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
     const img = new Image();
     img.decoding = 'async';
     let settled = false;
     const finishOk = (): void => {
       if (settled) return;
       settled = true;
-      resolve();
+      resolve(img);
     };
     const handleLoad = (): void => {
       if (typeof img.decode === 'function') {
@@ -387,6 +396,184 @@ export function preloadWallpaperImage(url: string): Promise<void> {
       handleLoad();
     }
   });
+}
+
+/**
+ * Loads and decodes a wallpaper image offscreen so it can be atomically
+ * swapped into the background without progressive line-by-line painting.
+ */
+export async function preloadWallpaperImage(url: string): Promise<void> {
+  await decodeWallpaperImage(url);
+}
+
+/**
+ * Client-side sliding window preloader that keeps up to `WALLPAPER_WINDOW_SIZE`
+ * upcoming unique wallpapers sequentially decoded in memory (concurrency = 1)
+ * for instant 0ms random switching.
+ */
+export class WallpaperSlidingWindow {
+  private readonly windowSize: number;
+  private readonly readyQueue: PreloadedWallpaperEntry[] = [];
+  private readonly inflightIds = new Set<string>();
+  private readonly failedIds = new Set<string>();
+  private pool: WallpaperItem[] = [];
+  private activeId: string | null = null;
+  private running = false;
+  private isPreloading = false;
+  private generation = 0;
+
+  constructor(windowSize = WALLPAPER_WINDOW_SIZE) {
+    this.windowSize = Math.max(1, windowSize);
+  }
+
+  /** Starts background preloading for the given wallpaper pool and active ID. */
+  start(pool: readonly WallpaperItem[], activeId: string | null): void {
+    this.running = true;
+    this.setPool(pool, activeId);
+  }
+
+  /** Stops background preloading and releases all cached decoded images. */
+  stop(): void {
+    this.running = false;
+    this.generation += 1;
+    this.isPreloading = false;
+    this.readyQueue.length = 0;
+    this.inflightIds.clear();
+    this.failedIds.clear();
+  }
+
+  /** Replaces the candidate pool (deduplicated by ID) and triggers refilling. */
+  setPool(items: readonly WallpaperItem[], activeId: string | null): void {
+    const seen = new Set<string>();
+    const deduped: WallpaperItem[] = [];
+    for (const item of items) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        deduped.push(item);
+      }
+    }
+    this.pool = deduped;
+    this.activeId = activeId;
+    this.failedIds.clear();
+    this.pruneQueuedId(activeId);
+    if (this.running) {
+      this.scheduleFill();
+    }
+  }
+
+  /** Updates the currently active wallpaper ID and refills the window if needed. */
+  setActiveId(activeId: string | null): void {
+    this.activeId = activeId;
+    this.pruneQueuedId(activeId);
+    if (this.running) {
+      this.scheduleFill();
+    }
+  }
+
+  /**
+   * Pops the next already-decoded wallpaper from the front of the sliding
+   * window and immediately schedules 1 new background preload to keep the
+   * window full. Returns null if no decoded wallpaper is currently ready.
+   */
+  popNext(excludeId: string | null): PreloadedWallpaperEntry | null {
+    while (this.readyQueue.length > 0) {
+      const entry = this.readyQueue.shift();
+      if (!entry) break;
+      if (excludeId !== null && entry.item.id === excludeId) {
+        continue;
+      }
+      this.activeId = entry.item.id;
+      if (this.running) {
+        this.scheduleFill();
+      }
+      return entry;
+    }
+    if (this.running) {
+      this.scheduleFill();
+    }
+    return null;
+  }
+
+  private pruneQueuedId(targetId: string | null): void {
+    if (targetId === null) return;
+    for (let i = this.readyQueue.length - 1; i >= 0; i -= 1) {
+      if (this.readyQueue[i]?.item.id === targetId) {
+        this.readyQueue.splice(i, 1);
+      }
+    }
+  }
+
+  private pickNextCandidate(): WallpaperItem | null {
+    if (this.pool.length === 0) return null;
+    const queuedIds = new Set(this.readyQueue.map((entry) => entry.item.id));
+    const candidates = this.pool.filter(
+      (item) =>
+        item.id !== this.activeId &&
+        !queuedIds.has(item.id) &&
+        !this.inflightIds.has(item.id) &&
+        !this.failedIds.has(item.id),
+    );
+    if (candidates.length === 0) return null;
+    const idx = Math.floor(Math.random() * candidates.length);
+    return candidates[idx] ?? candidates[0] ?? null;
+  }
+
+  private scheduleFill(): void {
+    if (
+      !this.running ||
+      this.isPreloading ||
+      this.readyQueue.length >= this.windowSize
+    ) {
+      return;
+    }
+
+    const candidate = this.pickNextCandidate();
+    if (!candidate) return;
+
+    this.isPreloading = true;
+    this.inflightIds.add(candidate.id);
+    const gen = this.generation;
+
+    const loadPromise: Promise<HTMLImageElement | null> = candidate.fullUrl
+      ? (() => {
+          const proxiedUrl = buildWallpaperImageUrl(candidate.fullUrl);
+          if (!proxiedUrl) {
+            return Promise.reject(new Error('壁纸地址无效'));
+          }
+          return decodeWallpaperImage(proxiedUrl);
+        })()
+      : Promise.resolve(null);
+
+    void loadPromise
+      .then((image) => {
+        if (
+          gen !== this.generation ||
+          !this.running ||
+          this.readyQueue.length >= this.windowSize
+        ) {
+          return;
+        }
+        if (
+          candidate.id !== this.activeId &&
+          !this.readyQueue.some((entry) => entry.item.id === candidate.id)
+        ) {
+          this.readyQueue.push({ item: candidate, image });
+        }
+      })
+      .catch(() => {
+        if (gen === this.generation) {
+          this.failedIds.add(candidate.id);
+        }
+      })
+      .finally(() => {
+        if (gen !== this.generation) return;
+        this.inflightIds.delete(candidate.id);
+        this.isPreloading = false;
+        if (this.running && this.readyQueue.length < this.windowSize) {
+          this.scheduleFill();
+        }
+      });
+  }
 }
 
 /**

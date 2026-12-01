@@ -90,6 +90,7 @@ import {
   WALLHAVEN_MAX_PAGE,
   WALLHAVEN_MIN_PAGE,
   WALLHAVEN_SORTS,
+  WallpaperSlidingWindow,
   type WallhavenCategory,
   type WallhavenSort,
   type WallpaperItem,
@@ -97,11 +98,11 @@ import {
   buildWallpaperDownloadUrl,
   buildWallpaperImageUrl,
   clearSavedWallpaper,
+  decodeWallpaperImage,
   fetchRemoteWallpapers,
   formatProxiedCssImageUrl,
   loadSavedWallpaper,
   pickRandomWallpaper,
-  preloadWallpaperImage,
   saveWallpaper,
 } from './game/wallpapers';
 
@@ -130,6 +131,11 @@ const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
 const STORAGE_THEME_KEY = 'xiangqi_theme';
 const STORAGE_AI_PIECE_SKIN_KEY = 'xiangqi_ai_piece_skin_id';
 const STORAGE_PVE_SIDE_KEY = 'xiangqi_pve_preferred_side';
+const STORAGE_BOARD_OPACITY_KEY = 'xiangqi_board_opacity';
+
+const MIN_BOARD_OPACITY = 45;
+const MAX_BOARD_OPACITY = 100;
+const DEFAULT_BOARD_OPACITY = 100;
 
 const CANVAS_LOGICAL_WIDTH = 630;
 const CANVAS_LOGICAL_HEIGHT = 700;
@@ -471,11 +477,44 @@ const emojiPickerTab = ref<EmojiPickerTab>('emoji');
 const emojiPickerWrapRef = ref<HTMLElement | null>(null);
 
 const WALLPAPER_MENU_WIDTH_PX = 236;
-const WALLPAPER_MENU_HEIGHT_PX = 148;
+const WALLPAPER_MENU_HEIGHT_PX = 224;
 const WALLPAPER_MENU_PADDING_PX = 12;
 const WALLPAPER_SKELETON_COUNT = 8;
 const WALLPAPER_FADE_MS = 380;
 const RELOAD_AFTER_LEAVE_TIMEOUT_MS = 600;
+
+function clampBoardOpacity(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_BOARD_OPACITY;
+  return Math.min(MAX_BOARD_OPACITY, Math.max(MIN_BOARD_OPACITY, Math.round(value)));
+}
+
+function loadSavedBoardOpacity(): number {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_BOARD_OPACITY_KEY);
+    if (raw === null || raw === '') return DEFAULT_BOARD_OPACITY;
+    return clampBoardOpacity(Number(raw));
+  } catch {
+    return DEFAULT_BOARD_OPACITY;
+  }
+}
+
+const boardOpacity = ref<number>(loadSavedBoardOpacity());
+
+function updateBoardOpacity(value: number): void {
+  const next = clampBoardOpacity(value);
+  boardOpacity.value = next;
+  try {
+    window.localStorage.setItem(STORAGE_BOARD_OPACITY_KEY, String(next));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+function handleBoardOpacityInput(ev: Event): void {
+  const input = ev.target as HTMLInputElement | null;
+  if (!input) return;
+  updateBoardOpacity(Number(input.value));
+}
 
 const activeWallpaper = ref<WallpaperItem | null>(loadSavedWallpaper());
 const displayedWallpaper = ref<WallpaperItem | null>(null);
@@ -499,7 +538,10 @@ const wallpaperContextMenu = ref<{ open: boolean; x: number; y: number }>({
   y: 0,
 });
 const wallpaperContextMenuRef = ref<HTMLElement | null>(null);
+const wallpaperWindow = new WallpaperSlidingWindow();
+let activeDecodedWallpaperImg: HTMLImageElement | null = null;
 let wallpaperFetchController: AbortController | null = null;
+let wallpaperBgFetchController: AbortController | null = null;
 let wallpaperLoadSeq = 0;
 let wallpaperFadeCleanupTimer: number | null = null;
 let pendingReloadAfterLeave = false;
@@ -574,6 +616,67 @@ function swapDisplayedWallpaper(item: WallpaperItem | null): void {
   }, WALLPAPER_FADE_MS);
 }
 
+function getCombinedWallpaperPool(): WallpaperItem[] {
+  return [...wallhavenItems.value, ...bingItems.value];
+}
+
+function syncWallpaperWindowPool(): void {
+  const pool = getCombinedWallpaperPool();
+  if (pool.length > 0) {
+    wallpaperWindow.setPool(pool, activeWallpaper.value?.id ?? null);
+  }
+}
+
+function stopBattleWallpaperWindow(): void {
+  if (wallpaperBgFetchController) {
+    wallpaperBgFetchController.abort();
+    wallpaperBgFetchController = null;
+  }
+  wallpaperWindow.stop();
+}
+
+async function startBattleWallpaperWindow(): Promise<void> {
+  if (!isBattleView.value || unmounted) return;
+  const existingPool = getCombinedWallpaperPool();
+  if (existingPool.length >= 2) {
+    wallpaperWindow.start(existingPool, activeWallpaper.value?.id ?? null);
+    return;
+  }
+  if (wallpaperBgFetchController) {
+    return;
+  }
+  const controller = new AbortController();
+  wallpaperBgFetchController = controller;
+  try {
+    const items = await fetchRemoteWallpapers(
+      'wallhaven',
+      {
+        category: wallhavenCategory.value,
+        sort: wallhavenSort.value,
+        page: wallhavenPage.value,
+      },
+      controller.signal,
+    );
+    if (controller.signal.aborted || unmounted || !isBattleView.value) {
+      return;
+    }
+    if (wallhavenItems.value.length === 0 && items.length > 0) {
+      wallhavenItems.value = items;
+    }
+    const pool = getCombinedWallpaperPool();
+    wallpaperWindow.start(
+      pool.length > 0 ? pool : items,
+      activeWallpaper.value?.id ?? null,
+    );
+  } catch {
+    // Silent background preload failure; manual switch will retry on demand.
+  } finally {
+    if (wallpaperBgFetchController === controller) {
+      wallpaperBgFetchController = null;
+    }
+  }
+}
+
 async function applyWallpaper(
   item: WallpaperItem,
   persist = true,
@@ -582,7 +685,9 @@ async function applyWallpaper(
 
   if (!item.fullUrl) {
     isWallpaperImageLoading.value = false;
+    activeDecodedWallpaperImg = null;
     activeWallpaper.value = item;
+    wallpaperWindow.setActiveId(item.id);
     if (persist) {
       saveWallpaper(item);
     }
@@ -598,11 +703,13 @@ async function applyWallpaper(
 
   isWallpaperImageLoading.value = true;
   try {
-    await preloadWallpaperImage(proxiedUrl);
+    const decodedImg = await decodeWallpaperImage(proxiedUrl);
     if (seq !== wallpaperLoadSeq || unmounted) {
       return;
     }
+    activeDecodedWallpaperImg = decodedImg;
     activeWallpaper.value = item;
+    wallpaperWindow.setActiveId(item.id);
     if (persist) {
       saveWallpaper(item);
     }
@@ -622,10 +729,12 @@ function resetBattleWallpaper(): void {
   wallpaperLoadSeq += 1;
   isWallpaperImageLoading.value = false;
   clearWallpaperFadeTimer();
+  activeDecodedWallpaperImg = null;
   activeWallpaper.value = null;
   displayedWallpaper.value = null;
   previousWallpaper.value = null;
   wallpaperLayerOpacity.value = 1;
+  wallpaperWindow.setActiveId(null);
   clearSavedWallpaper();
   wallpaperContextMenu.value.open = false;
   showToast('已恢复默认背景');
@@ -672,6 +781,7 @@ async function loadWallpaperSource(
     } else {
       bingItems.value = items;
     }
+    syncWallpaperWindowPool();
     if (items.length === 0) {
       wallpaperError.value = '暂无可用壁纸，请稍后重试或切换分类';
     }
@@ -743,10 +853,24 @@ function handleWallhavenNextBatch(): void {
 
 async function handleRandomSwitchWallpaper(): Promise<void> {
   wallpaperContextMenu.value.open = false;
+
+  // Fast path: pop already-decoded wallpaper from the sliding window for 0ms swap
+  const preloaded = wallpaperWindow.popNext(activeWallpaper.value?.id ?? null);
+  if (preloaded) {
+    wallpaperLoadSeq += 1;
+    isWallpaperImageLoading.value = false;
+    activeDecodedWallpaperImg = preloaded.image;
+    activeWallpaper.value = preloaded.item;
+    saveWallpaper(preloaded.item);
+    swapDisplayedWallpaper(preloaded.item);
+    return;
+  }
+
+  // Fallback path: queue temporarily empty or pool not yet loaded
   if (isSwitchingRandomWallpaper.value) return;
   isSwitchingRandomWallpaper.value = true;
   try {
-    let pool: WallpaperItem[] = [...wallhavenItems.value, ...bingItems.value];
+    let pool: WallpaperItem[] = getCombinedWallpaperPool();
     if (pool.length < 2) {
       const result = await loadWallpaperSource('wallhaven', pool.length === 0);
       if (result.aborted) {
@@ -761,6 +885,8 @@ async function handleRandomSwitchWallpaper(): Promise<void> {
       await applyWallpaper(picked);
       if (pool.length === 0) {
         showToast('在线壁纸暂不可用，已切换至纯色背景');
+      } else if (isBattleView.value) {
+        wallpaperWindow.start(pool, picked.id);
       }
     }
   } finally {
@@ -1616,7 +1742,7 @@ function handleSaveReplay(): void {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  showToast('正在保存棋谱 JSON');
+  showToast('正在保存棋谱');
 }
 
 function handleEnvelope(env: WsEnvelope): void {
@@ -3622,6 +3748,14 @@ watch(isInPlayingMatch, (playing, wasPlaying) => {
   }
 });
 
+watch(isBattleView, (inBattle) => {
+  if (inBattle) {
+    void startBattleWallpaperWindow();
+  } else {
+    stopBattleWallpaperWindow();
+  }
+});
+
 onMounted(() => {
   let initialTheme: ThemeMode = 'dark';
   try {
@@ -3644,6 +3778,9 @@ onMounted(() => {
     } else {
       displayedWallpaper.value = activeWallpaper.value;
     }
+  }
+  if (isBattleView.value) {
+    void startBattleWallpaperWindow();
   }
 
   const savedToken = sessionStorage.getItem(STORAGE_JWT_KEY) || '';
@@ -3736,6 +3873,8 @@ onBeforeUnmount(() => {
   clearPveReadyTimer();
   clearWallpaperFadeTimer();
   clearReloadAfterLeaveTimer();
+  stopBattleWallpaperWindow();
+  activeDecodedWallpaperImg = null;
   if (wallpaperFetchController) {
     wallpaperFetchController.abort();
     wallpaperFetchController = null;
@@ -4735,7 +4874,7 @@ onBeforeUnmount(() => {
               <span class="home-mode-action">即将上线</span>
             </button>
 
-            <!-- 揭棋（已开放） -->
+            <!-- 揭棋 -->
             <button
               type="button"
               class="home-mode-card is-active"
@@ -4743,7 +4882,6 @@ onBeforeUnmount(() => {
             >
               <div class="home-mode-head">
                 <span class="home-mode-name">揭棋</span>
-                <span class="home-mode-badge live">已开放</span>
               </div>
               <p class="home-mode-desc">暗子藏锋，落子见真章</p>
               <span class="home-mode-action primary">进入揭棋 ›</span>
@@ -5122,6 +5260,7 @@ onBeforeUnmount(() => {
               ref="canvasRef"
               :width="CANVAS_LOGICAL_WIDTH"
               :height="CANVAS_LOGICAL_HEIGHT"
+              :style="{ opacity: boardOpacity / 100 }"
               @click="handleBoardClick"
             />
 
@@ -5577,7 +5716,7 @@ onBeforeUnmount(() => {
           <button
             class="tool-btn"
             :disabled="!exportableMatchId"
-            title="保存棋谱 JSON"
+            title="保存棋谱"
             @click="handleSaveReplay"
           >
             <svg
@@ -6059,7 +6198,7 @@ onBeforeUnmount(() => {
       <!-- Replay analysis drawer -->
       <div v-else-if="activeDrawer === 'replay'" class="drawer-body">
         <div class="drawer-toolbar">
-          <span class="muted-text">支持回放与导入 JSON 棋谱</span>
+          <span class="muted-text">支持回放与导入本地棋谱</span>
           <button
             class="ghost-btn"
             type="button"
@@ -6262,6 +6401,30 @@ onBeforeUnmount(() => {
             <path d="M3 3v5h5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
+
+        <div class="wp-ctx-divider" aria-hidden="true" />
+
+        <div
+          class="wp-ctx-slider-row"
+          @click.stop
+          @pointerdown.stop
+        >
+          <div class="wp-ctx-slider-head">
+            <span class="wp-ctx-label">棋盘不透明度</span>
+            <span class="wp-ctx-slider-val">{{ boardOpacity }}%</span>
+          </div>
+          <input
+            class="wp-opacity-slider"
+            type="range"
+            :min="MIN_BOARD_OPACITY"
+            :max="MAX_BOARD_OPACITY"
+            :value="boardOpacity"
+            aria-label="棋盘不透明度"
+            @input="handleBoardOpacityInput"
+            @click.stop
+            @pointerdown.stop
+          />
+        </div>
       </div>
     </Transition>
 
@@ -6316,6 +6479,23 @@ onBeforeUnmount(() => {
               </button>
             </nav>
 
+            <div class="wp-sidebar-settings">
+              <div class="wp-sidebar-settings-title">外观设置</div>
+              <div class="wp-sidebar-slider-head">
+                <span>棋盘不透明度</span>
+                <span class="wp-sidebar-slider-val">{{ boardOpacity }}%</span>
+              </div>
+              <input
+                class="wp-opacity-slider"
+                type="range"
+                :min="MIN_BOARD_OPACITY"
+                :max="MAX_BOARD_OPACITY"
+                :value="boardOpacity"
+                aria-label="棋盘不透明度"
+                @input="handleBoardOpacityInput"
+              />
+            </div>
+
             <div class="wp-sidebar-footer">
               <button
                 class="wp-reset-btn"
@@ -6369,7 +6549,7 @@ onBeforeUnmount(() => {
               <div v-else class="wp-topbar-hint">
                 {{
                   wallpaperTab === 'bing'
-                    ? '必应每日高清精选壁纸（直连官方 CDN）'
+                    ? '必应每日高清精选壁纸'
                     : '低饱和度宣纸与墨韵纯色渐变，专注对弈体验'
                 }}
               </div>
@@ -8880,11 +9060,11 @@ onBeforeUnmount(() => {
 }
 
 .replay-analysis-info strong {
-  color: #d6b170;
+  color: #10b981;
 }
 
 .app-root[data-theme='light'] .replay-analysis-info strong {
-  color: #9a7230;
+  color: #059669;
 }
 
 .replay-analysis-btns {
@@ -9644,22 +9824,25 @@ onBeforeUnmount(() => {
 }
 
 .nav-bar.is-battle-nav {
-  background: rgba(16, 18, 22, 0.34);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border-bottom-color: rgba(255, 255, 255, 0.1);
+  background: rgba(15, 18, 26, 0.14);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-bottom-color: rgba(255, 255, 255, 0.06);
 }
 
 .app-root[data-theme='light'] .nav-bar.is-battle-nav {
-  background: rgba(248, 247, 243, 0.42);
-  border-bottom-color: rgba(0, 0, 0, 0.08);
+  background: rgba(250, 248, 243, 0.18);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-bottom-color: rgba(15, 23, 42, 0.06);
 }
 
 /* iTab-style right-click context menu */
 .wallpaper-context-menu {
+  box-sizing: border-box;
   position: fixed;
   z-index: 120;
-  width: 232px;
+  width: 236px;
   padding: 6px;
   border-radius: 12px;
   background: rgba(20, 22, 27, 0.9);
@@ -9674,8 +9857,15 @@ onBeforeUnmount(() => {
   user-select: none;
 }
 
+.wallpaper-context-menu *,
+.wallpaper-context-menu *::before,
+.wallpaper-context-menu *::after {
+  box-sizing: border-box;
+}
+
 .wp-ctx-row {
   width: 100%;
+  min-width: 0;
   min-height: 38px;
   padding: 6px 10px;
   border: none;
@@ -9702,13 +9892,59 @@ onBeforeUnmount(() => {
 }
 
 .wp-ctx-label {
+  flex: 1;
+  min-width: 0;
   font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .wp-ctx-inline-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+.wp-ctx-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.wp-ctx-slider-row {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wp-ctx-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #cfd4df;
+}
+
+.wp-ctx-slider-val {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #9fa6b4;
+  flex-shrink: 0;
+}
+
+.wp-opacity-slider {
+  width: 100%;
+  height: 4px;
+  margin: 2px 0 0;
+  border-radius: 999px;
+  accent-color: #3b82f6;
+  cursor: pointer;
 }
 
 .wp-ctx-icon-btn {
@@ -9852,6 +10088,36 @@ onBeforeUnmount(() => {
   font-size: 13px;
   font-weight: 800;
   font-family: system-ui, sans-serif;
+}
+
+.wp-sidebar-settings {
+  padding: 12px 6px 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wp-sidebar-settings-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #8b93a2;
+}
+
+.wp-sidebar-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #d6dbe4;
+}
+
+.wp-sidebar-slider-val {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #9aa1ae;
 }
 
 .wp-sidebar-footer {
@@ -10307,6 +10573,7 @@ onBeforeUnmount(() => {
     padding: 0 10px;
     white-space: nowrap;
   }
+  .wp-sidebar-settings,
   .wp-sidebar-footer {
     display: none;
   }

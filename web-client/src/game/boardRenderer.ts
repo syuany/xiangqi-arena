@@ -1214,13 +1214,20 @@ export class BoardRenderer {
 
     ctx.save();
 
-    // Origin golden ring
-    ctx.strokeStyle = `rgba(236, 196, 112, ${(0.72 + pulse * 0.22).toFixed(3)})`;
+    // Origin emerald ring with crisp dark outer stroke for high contrast on light/dark boards
+    const originRadius = cellSize * 0.44;
+    ctx.strokeStyle = 'rgba(6, 78, 59, 0.85)';
+    ctx.lineWidth = 4.4;
+    ctx.beginPath();
+    ctx.arc(fromPt.x, fromPt.y, originRadius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = `rgba(34, 197, 94, ${(0.82 + pulse * 0.18).toFixed(3)})`;
     ctx.lineWidth = 2.4;
-    ctx.shadowColor = 'rgba(236, 196, 112, 0.55)';
+    ctx.shadowColor = 'rgba(16, 185, 129, 0.6)';
     ctx.shadowBlur = 8;
     ctx.beginPath();
-    ctx.arc(fromPt.x, fromPt.y, cellSize * 0.44, 0, Math.PI * 2);
+    ctx.arc(fromPt.x, fromPt.y, originRadius, 0, Math.PI * 2);
     ctx.stroke();
 
     // Dashed connector line + arrowhead from origin to destination
@@ -1235,19 +1242,28 @@ export class BoardRenderer {
       const endX = toPt.x - ux * (cellSize * 0.34);
       const endY = toPt.y - uy * (cellSize * 0.34);
 
-      ctx.strokeStyle = 'rgba(244, 208, 128, 0.88)';
-      ctx.lineWidth = 2.8;
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(6, 78, 59, 0.82)';
+      ctx.lineWidth = 4.6;
       ctx.setLineDash([6, 5]);
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.lineTo(endX, endY);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(34, 197, 94, 0.96)';
+      ctx.lineWidth = 2.8;
+      ctx.shadowColor = 'rgba(16, 185, 129, 0.55)';
+      ctx.shadowBlur = 6;
       ctx.beginPath();
       ctx.moveTo(startX, startY);
       ctx.lineTo(endX, endY);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Arrowhead
+      // Arrowhead (emerald fill + dark outer stroke)
       const headLen = Math.max(9, cellSize * 0.2);
       const angle = Math.atan2(dy, dx);
-      ctx.fillStyle = 'rgba(244, 208, 128, 0.95)';
       ctx.beginPath();
       ctx.moveTo(toPt.x - ux * (cellSize * 0.22), toPt.y - uy * (cellSize * 0.22));
       ctx.lineTo(
@@ -1259,14 +1275,27 @@ export class BoardRenderer {
         endY - headLen * Math.sin(angle + Math.PI / 6),
       );
       ctx.closePath();
+      ctx.fillStyle = '#22c55e';
       ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = '#064e3b';
+      ctx.lineWidth = 1.6;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
     }
 
-    // Pulsing target golden halo
+    // Pulsing target emerald halo with dark outer stroke
     const targetRadius = cellSize * (0.43 + pulse * 0.05);
-    ctx.strokeStyle = `rgba(248, 214, 134, ${(0.8 + pulse * 0.2).toFixed(3)})`;
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(6, 78, 59, 0.85)';
+    ctx.lineWidth = 4.6;
+    ctx.beginPath();
+    ctx.arc(toPt.x, toPt.y, targetRadius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = `rgba(16, 185, 129, ${(0.86 + pulse * 0.14).toFixed(3)})`;
     ctx.lineWidth = 2.6;
-    ctx.shadowColor = 'rgba(248, 214, 134, 0.72)';
+    ctx.shadowColor = 'rgba(16, 185, 129, 0.72)';
     ctx.shadowBlur = 10 + pulse * 6;
     ctx.beginPath();
     ctx.arc(toPt.x, toPt.y, targetRadius, 0, Math.PI * 2);
