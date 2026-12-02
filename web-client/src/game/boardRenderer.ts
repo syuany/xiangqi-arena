@@ -25,6 +25,7 @@ const LEGAL_DOT_RADIUS_RATIO = 0.16;
 const LEGAL_DOT_MIN_RADIUS_PX = 4.5;
 const LEGAL_CAPTURE_RING_RATIO = 0.43;
 const MAX_DPR = 2.5;
+const IMAGE_RETRY_COOLDOWN_MS = 3000;
 const SKINS_BASE_PATH = '/assets/skins';
 const ASSET_CONTENT_VERSION =
   typeof __ASSET_CONTENT_VERSION__ === 'string' && __ASSET_CONTENT_VERSION__
@@ -56,6 +57,9 @@ const MIN_FLIP_SCALE_Y = 0.04;
 const UNDO_FLIGHT_DURATION_MS = 220;
 const UNDO_FLIGHT_ARC_PX = 14;
 const UNDO_REVIVE_DURATION_MS = 220;
+const INVALID_SHAKE_DURATION_MS = 220;
+const INVALID_SHAKE_AMPLITUDE_RATIO = 0.08;
+const INVALID_SHAKE_CYCLES = 4;
 
 const ALL_PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
   PieceType.HIDDEN,
@@ -290,7 +294,8 @@ export interface OptimisticMoveParams {
 interface CachedImage {
   img: HTMLImageElement;
   loaded: boolean;
-  failed: boolean;
+  retried: boolean;
+  retryAfterMs: number;
 }
 
 interface LiftAnim {
@@ -323,6 +328,11 @@ interface ActiveUndoAnim {
   totalDurationMs: number;
   moves: UndoMoveItem[];
   revived: UndoReviveItem[];
+}
+
+interface ActiveInvalidShakeAnim {
+  key: string;
+  startTime: number;
 }
 
 function posKey(pos: Position): string {
@@ -380,6 +390,7 @@ export class BoardRenderer {
   private readonly fallingLifts = new Map<string, LiftAnim>();
   private activeMoveAnim: ActiveMoveAnim | null = null;
   private activeUndoAnim: ActiveUndoAnim | null = null;
+  private activeInvalidShake: ActiveInvalidShakeAnim | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -440,6 +451,7 @@ export class BoardRenderer {
 
   /** Starts a smooth flight (and optional 3D vertical flip) animation for a move. */
   animateMove(params: MoveAnimationParams): void {
+    this.activeInvalidShake = null;
     const now = performance.now();
     const { liftPx, tiltRad } = this.consumeLiftState(params.from, now);
     const isCapture = Boolean(params.captured);
@@ -468,6 +480,7 @@ export class BoardRenderer {
    * lifted piece to the clicked destination with zero network RTT wait.
    */
   startOptimisticMove(params: OptimisticMoveParams): void {
+    this.activeInvalidShake = null;
     const now = performance.now();
     const { liftPx, tiltRad } = this.consumeLiftState(params.from, now);
     const isCapture = Boolean(params.captured);
@@ -613,6 +626,7 @@ export class BoardRenderer {
   /** Starts a smooth reverse-flight (and optional re-hide/revive) undo animation. */
   animateUndo(params: UndoAnimationParams): void {
     this.activeMoveAnim = null;
+    this.activeInvalidShake = null;
     this.selectedLift = null;
     this.lastSelectedKey = null;
     this.fallingLifts.clear();
@@ -668,10 +682,20 @@ export class BoardRenderer {
     this.ensureAnimLoop();
   }
 
+  /** Plays a crisp damped horizontal micro-shake on a piece after an illegal move. */
+  animateInvalidMove(pos: Position): void {
+    this.activeInvalidShake = {
+      key: posKey(pos),
+      startTime: performance.now(),
+    };
+    this.ensureAnimLoop();
+  }
+
   /** Cancels any in-flight move, undo, or lift animations (e.g., on new room). */
   cancelAnimations(): void {
     this.activeMoveAnim = null;
     this.activeUndoAnim = null;
+    this.activeInvalidShake = null;
     this.selectedLift = null;
     this.lastSelectedKey = null;
     this.fallingLifts.clear();
@@ -718,25 +742,50 @@ export class BoardRenderer {
   private requestImage(url: string): HTMLImageElement | null {
     const existing = this.imageCache.get(url);
     if (existing) {
-      return existing.loaded &&
-        !existing.failed &&
+      if (
+        existing.loaded &&
         existing.img.complete &&
         existing.img.naturalWidth > 0
-        ? existing.img
-        : null;
+      ) {
+        return existing.img;
+      }
+      if (existing.retryAfterMs > 0 && performance.now() >= existing.retryAfterMs) {
+        this.imageCache.delete(url);
+      } else {
+        return null;
+      }
     }
 
     const img = new Image();
     img.decoding = 'async';
-    const entry: CachedImage = { img, loaded: false, failed: false };
+    const entry: CachedImage = {
+      img,
+      loaded: false,
+      retried: false,
+      retryAfterMs: 0,
+    };
     this.imageCache.set(url, entry);
+
+    const handleFailure = (): void => {
+      if (this.destroyed || this.imageCache.get(url) !== entry) {
+        return;
+      }
+      if (!entry.retried) {
+        entry.retried = true;
+        const sep = url.includes('?') ? '&' : '?';
+        img.src = `${url}${sep}retry=${Date.now()}`;
+        return;
+      }
+      entry.retryAfterMs = performance.now() + IMAGE_RETRY_COOLDOWN_MS;
+    };
 
     img.onload = () => {
       if (!img.complete || img.naturalWidth <= 0) {
-        entry.failed = true;
+        handleFailure();
         return;
       }
       entry.loaded = true;
+      entry.retryAfterMs = 0;
       if (typeof img.decode === 'function') {
         void img.decode().catch(() => {
           // Ignore decode rejection on already-loaded image.
@@ -744,9 +793,7 @@ export class BoardRenderer {
       }
       this.scheduleRedraw();
     };
-    img.onerror = () => {
-      entry.failed = true;
-    };
+    img.onerror = handleFailure;
     img.src = url;
     return null;
   }
@@ -811,6 +858,12 @@ export class BoardRenderer {
         return true;
       }
       this.activeMoveAnim = null;
+    }
+    if (this.activeInvalidShake !== null) {
+      if (now - this.activeInvalidShake.startTime < INVALID_SHAKE_DURATION_MS) {
+        return true;
+      }
+      this.activeInvalidShake = null;
     }
     if (
       this.selectedLift !== null &&
@@ -908,6 +961,7 @@ export class BoardRenderer {
     if (nextKey === this.lastSelectedKey) {
       return;
     }
+    this.activeInvalidShake = null;
 
     if (this.lastSelectedKey && this.selectedLift) {
       const curProg = evalLiftProgress(this.selectedLift, now);
@@ -997,6 +1051,23 @@ export class BoardRenderer {
     const cellSize = Math.min(this.stepX, this.stepY);
     const drawSize = cellSize * PIECE_DRAW_RATIO;
 
+    const evalShakeOffsetX = (key: string): number => {
+      if (!this.activeInvalidShake || this.activeInvalidShake.key !== key) {
+        return 0;
+      }
+      const elapsed = Math.max(0, now - this.activeInvalidShake.startTime);
+      if (elapsed >= INVALID_SHAKE_DURATION_MS) {
+        this.activeInvalidShake = null;
+        return 0;
+      }
+      const t = elapsed / INVALID_SHAKE_DURATION_MS;
+      return (
+        Math.sin(t * Math.PI * INVALID_SHAKE_CYCLES) *
+        (1 - t) *
+        (cellSize * INVALID_SHAKE_AMPLITUDE_RATIO)
+      );
+    };
+
     let liftedSelectedPiece: {
       piece: VisiblePiece;
       x: number;
@@ -1019,11 +1090,12 @@ export class BoardRenderer {
         { row: piece.row, col: piece.col },
         perspective,
       );
+      const drawX = x + evalShakeOffsetX(key);
 
       if (this.selectedLift && this.selectedLift.key === key) {
         liftedSelectedPiece = {
           piece,
-          x,
+          x: drawX,
           y,
           liftProgress: evalLiftProgress(this.selectedLift, now),
           skinId: pieceSkinId,
@@ -1038,7 +1110,7 @@ export class BoardRenderer {
       const rotationRad = liftProg * SELECT_TILT_RAD;
 
       this.drawPieceSprite({
-        x,
+        x: drawX,
         y,
         drawSize,
         side: piece.side,

@@ -95,6 +95,7 @@ import {
   WALLHAVEN_MAX_PAGE,
   WALLHAVEN_MIN_PAGE,
   WALLHAVEN_SORTS,
+  WALLPAPER_LOW_WATERMARK,
   WallpaperSlidingWindow,
   type WallhavenCategory,
   type WallhavenSort,
@@ -559,6 +560,8 @@ const wallpaperWindow = new WallpaperSlidingWindow();
 let activeDecodedWallpaperImg: HTMLImageElement | null = null;
 let wallpaperFetchController: AbortController | null = null;
 let wallpaperBgFetchController: AbortController | null = null;
+let wallpaperNextPageController: AbortController | null = null;
+let wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
 let wallpaperLoadSeq = 0;
 let wallpaperFadeCleanupTimer: number | null = null;
 let pendingReloadAfterLeave = false;
@@ -649,7 +652,50 @@ function stopBattleWallpaperWindow(): void {
     wallpaperBgFetchController.abort();
     wallpaperBgFetchController = null;
   }
+  if (wallpaperNextPageController) {
+    wallpaperNextPageController.abort();
+    wallpaperNextPageController = null;
+  }
   wallpaperWindow.stop();
+}
+
+async function maybePrefetchNextWallhavenPage(): Promise<void> {
+  if (!isBattleView.value || unmounted || wallpaperNextPageController) {
+    return;
+  }
+  if (wallpaperWindow.getRemainingUnshownCount() >= WALLPAPER_LOW_WATERMARK) {
+    return;
+  }
+  const nextPage =
+    wallpaperPrefetchPage >= WALLHAVEN_MAX_PAGE
+      ? WALLHAVEN_MIN_PAGE
+      : wallpaperPrefetchPage + 1;
+  const controller = new AbortController();
+  wallpaperNextPageController = controller;
+  try {
+    const items = await fetchRemoteWallpapers(
+      'wallhaven',
+      {
+        category: wallhavenCategory.value,
+        sort: wallhavenSort.value,
+        page: nextPage,
+      },
+      controller.signal,
+    );
+    if (controller.signal.aborted || unmounted || !isBattleView.value) {
+      return;
+    }
+    wallpaperPrefetchPage = nextPage;
+    if (items.length > 0) {
+      wallpaperWindow.appendPool(items);
+    }
+  } catch {
+    // Silent background pagination failure; existing pool will recycle cleanly.
+  } finally {
+    if (wallpaperNextPageController === controller) {
+      wallpaperNextPageController = null;
+    }
+  }
 }
 
 async function startBattleWallpaperWindow(): Promise<void> {
@@ -846,8 +892,13 @@ function selectWallhavenCategory(category: WallhavenCategory): void {
   if (wallhavenCategory.value === category && wallhavenItems.value.length > 0) {
     return;
   }
+  if (wallpaperNextPageController) {
+    wallpaperNextPageController.abort();
+    wallpaperNextPageController = null;
+  }
   wallhavenCategory.value = category;
   wallhavenPage.value = WALLHAVEN_MIN_PAGE;
+  wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
   void loadWallpaperSource('wallhaven', true);
 }
 
@@ -855,8 +906,13 @@ function selectWallhavenSort(sort: WallhavenSort): void {
   if (wallhavenSort.value === sort && wallhavenItems.value.length > 0) {
     return;
   }
+  if (wallpaperNextPageController) {
+    wallpaperNextPageController.abort();
+    wallpaperNextPageController = null;
+  }
   wallhavenSort.value = sort;
   wallhavenPage.value = WALLHAVEN_MIN_PAGE;
+  wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
   void loadWallpaperSource('wallhaven', true);
 }
 
@@ -880,31 +936,53 @@ async function handleRandomSwitchWallpaper(): Promise<void> {
     activeWallpaper.value = preloaded.item;
     saveWallpaper(preloaded.item);
     swapDisplayedWallpaper(preloaded.item);
+    void maybePrefetchNextWallhavenPage();
     return;
   }
 
-  // Fallback path: queue temporarily empty or pool not yet loaded
+  // Coalesced fallback path: wait for single active preload instead of bursting requests
   if (isSwitchingRandomWallpaper.value) return;
   isSwitchingRandomWallpaper.value = true;
   try {
     let pool: WallpaperItem[] = getCombinedWallpaperPool();
     if (pool.length < 2) {
       const result = await loadWallpaperSource('wallhaven', pool.length === 0);
-      if (result.aborted) {
+      if (result.aborted || unmounted || !isBattleView.value) {
         return;
       }
       pool = [...result.items, ...bingItems.value];
-    }
-    const picked =
-      pickRandomWallpaper(pool, activeWallpaper.value?.id ?? null) ??
-      pickRandomWallpaper(SOLID_WALLPAPERS, activeWallpaper.value?.id ?? null);
-    if (picked) {
-      await applyWallpaper(picked);
-      if (pool.length === 0) {
-        showToast('在线壁纸暂不可用，已切换至纯色背景');
-      } else if (isBattleView.value) {
-        wallpaperWindow.start(pool, picked.id);
+      if (pool.length > 0 && isBattleView.value) {
+        wallpaperWindow.start(pool, activeWallpaper.value?.id ?? null);
       }
+    } else if (isBattleView.value && !wallpaperWindow.isRunning()) {
+      wallpaperWindow.start(pool, activeWallpaper.value?.id ?? null);
+    }
+
+    const nextEntry = await wallpaperWindow.waitForNext(
+      activeWallpaper.value?.id ?? null,
+    );
+    if (unmounted || !isBattleView.value) {
+      return;
+    }
+    if (nextEntry) {
+      wallpaperLoadSeq += 1;
+      isWallpaperImageLoading.value = false;
+      activeDecodedWallpaperImg = nextEntry.image;
+      activeWallpaper.value = nextEntry.item;
+      saveWallpaper(nextEntry.item);
+      swapDisplayedWallpaper(nextEntry.item);
+      void maybePrefetchNextWallhavenPage();
+      return;
+    }
+
+    // Entire remote pool is unreachable: silently fall back to a solid preset
+    const fallback = pickRandomWallpaper(
+      SOLID_WALLPAPERS,
+      activeWallpaper.value?.id ?? null,
+    );
+    if (fallback) {
+      await applyWallpaper(fallback);
+      showToast('在线壁纸暂不可用，已切换至纯色背景');
     }
   } finally {
     isSwitchingRandomWallpaper.value = false;
@@ -1877,6 +1955,8 @@ function handleEnvelope(env: WsEnvelope): void {
           isHidden: rejected.piece.is_hidden,
         });
         redrawBoard();
+      } else if (selectedPos.value) {
+        renderer?.animateInvalidMove(selectedPos.value);
       }
       soundEngine.playInvalid();
       return;
@@ -3452,7 +3532,7 @@ function handleRename(): void {
     return;
   }
   if (remainingRenames.value <= 0) {
-    showToast('本周免费改名次数已用完（每周一 05:00 刷新），可在商城兑换改名卡');
+    showToast('当前剩余改名次数不足，可在商城兑换改名卡');
     return;
   }
   isUpdatingProfile.value = true;
@@ -3801,6 +3881,7 @@ function handleBoardClick(ev: MouseEvent): void {
 
   if (selectedPos.value) {
     if (!isPositionInTargets(selectedLegalTargets.value, pos)) {
+      renderer.animateInvalidMove(selectedPos.value);
       soundEngine.playInvalid();
       return;
     }
@@ -4431,7 +4512,7 @@ onBeforeUnmount(() => {
                         </button>
                       </div>
                       <p class="account-rename-info">
-                        剩余改名次数：{{ remainingRenames }} 次（每周一 05:00 免费刷新 1 次）
+                        剩余改名次数：{{ remainingRenames }} 次
                       </p>
                       <p v-if="isInPlayingMatch" class="account-rename-lock">
                         对局进行中暂不可改名
@@ -6417,7 +6498,11 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="shop-list">
+        <div v-if="visibleShopItems.length === 0" class="drawer-empty-state">
+          空
+        </div>
+
+        <div v-else class="shop-list">
           <div
             v-for="item in visibleShopItems"
             :key="item.skin_id"
@@ -6452,12 +6537,6 @@ onBeforeUnmount(() => {
             <div class="shop-info">
               <div class="shop-name-row">
                 <span class="shop-name">{{ item.name }}</span>
-                <span
-                  v-if="item.consumable && (item.owned_count ?? 0) > 0"
-                  class="shop-owned-badge"
-                >
-                  持有 ×{{ item.owned_count }}
-                </span>
               </div>
               <div class="shop-price">
                 {{ item.price_points === 0 ? '免费' : `${item.price_points} 积分` }}
@@ -6521,12 +6600,8 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="visibleBackpackItems.length === 0" class="drawer-desc">
-          {{
-            backpackCategory === SkinCategory.ITEM
-              ? '暂无道具，可前往商城兑换改名卡'
-              : '暂无已拥有装扮，可前往商城兑换'
-          }}
+        <div v-if="visibleBackpackItems.length === 0" class="drawer-empty-state">
+          空
         </div>
 
         <div v-else class="shop-list">
@@ -8632,21 +8707,25 @@ onBeforeUnmount(() => {
   min-height: 18px;
 }
 
-/* Compact top & bottom player bars with mini captured piece strip (ref/3.jpg) */
+/* Compact transparent borderless top & bottom player bars matching sidebar */
 .player-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 6px 10px;
+  padding: 6px 4px;
   border-radius: 8px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  transition: border-color 0.15s ease;
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 
-.player-bar.active {
-  border-color: var(--border-strong);
+.player-bar.active .avatar-circle {
+  box-shadow: 0 0 0 2px var(--border-strong), 0 2px 8px rgba(0, 0, 0, 0.32);
+}
+
+.player-bar.active .player-name {
+  font-weight: 600;
 }
 
 .player-left {
@@ -8787,7 +8866,7 @@ onBeforeUnmount(() => {
   box-shadow: 0 14px 38px rgba(0, 0, 0, 0.36);
 }
 
-/* Dedicated minimalist board-right toolbar */
+/* Dedicated minimalist transparent borderless board-right toolbar */
 .board-toolbar {
   width: 66px;
   flex-shrink: 0;
@@ -8795,10 +8874,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
-  padding: 10px 6px;
+  padding: 8px 4px;
   border-radius: 10px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 
 .difficulty-group {
@@ -9049,8 +9129,10 @@ onBeforeUnmount(() => {
 }
 
 .app-root.is-fullscreen .board-toolbar {
-  background: var(--bg-drawer);
-  backdrop-filter: blur(12px);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  backdrop-filter: none;
 }
 
 /* Transparent monochrome vector outer right sidebar */
@@ -9201,6 +9283,18 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.6;
   color: var(--text-secondary);
+}
+
+.drawer-empty-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 180px;
+  font-size: 14px;
+  color: var(--text-muted);
+  letter-spacing: 0.08em;
+  user-select: none;
 }
 
 .drawer-toolbar {
@@ -10236,6 +10330,40 @@ onBeforeUnmount(() => {
 .app-root.has-battle-wallpaper .stage-wrap {
   position: relative;
   z-index: 1;
+}
+
+.app-root.has-battle-wallpaper .player-name,
+.app-root.has-battle-wallpaper .clock-area,
+.app-root.has-battle-wallpaper .status-line,
+.app-root.has-battle-wallpaper .board-toolbar .tool-btn,
+.app-root.has-battle-wallpaper .board-toolbar .diff-pill,
+.app-root.has-battle-wallpaper .board-toolbar .toolbar-group-label,
+.app-root.has-battle-wallpaper .vector-sidebar .rail-item {
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.78), 0 0 8px rgba(0, 0, 0, 0.45);
+}
+
+.app-root.has-battle-wallpaper .board-toolbar .tool-btn svg,
+.app-root.has-battle-wallpaper .vector-sidebar .rail-item svg {
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
+}
+
+.app-root.has-battle-wallpaper .avatar-circle {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+}
+
+.app-root[data-theme='light'].has-battle-wallpaper .player-name,
+.app-root[data-theme='light'].has-battle-wallpaper .clock-area,
+.app-root[data-theme='light'].has-battle-wallpaper .status-line,
+.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn,
+.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .diff-pill,
+.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .toolbar-group-label,
+.app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item {
+  text-shadow: 0 1px 3px rgba(255, 255, 255, 0.88), 0 0 8px rgba(255, 255, 255, 0.62);
+}
+
+.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn svg,
+.app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item svg {
+  filter: drop-shadow(0 1px 2px rgba(255, 255, 255, 0.82));
 }
 
 .nav-bar.is-battle-nav {

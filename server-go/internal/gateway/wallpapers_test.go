@@ -30,23 +30,49 @@ func TestWallpaperHandlerBingParsingAndCacheHit(t *testing.T) {
 		if got := r.URL.Query().Get("mkt"); got != "zh-CN" {
 			t.Errorf("expected mkt=zh-CN, got %q", got)
 		}
+		if got := r.URL.Query().Get("n"); got != "8" {
+			t.Errorf("expected n=8, got %q", got)
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{
-			"images": [
-				{
-					"startdate": "20261201",
-					"url": "/th?id=OHR.MistyPeak_ZH-CN1234_1920x1080.jpg",
-					"title": "雾锁群峰",
-					"copyright": "Misty Peak (© Bing)"
-				},
-				{
-					"startdate": "20261130",
-					"url": "https://cn.bing.com/th?id=OHR.Lake_ZH-CN5678_1920x1080.jpg",
-					"title": "",
-					"copyright": "暮色平湖"
-				}
-			]
-		}`)
+		switch r.URL.Query().Get("idx") {
+		case "0":
+			_, _ = io.WriteString(w, `{
+				"images": [
+					{
+						"startdate": "20261201",
+						"url": "/th?id=OHR.MistyPeak_ZH-CN1234_1920x1080.jpg",
+						"title": "雾锁群峰",
+						"copyright": "Misty Peak (© Bing)"
+					},
+					{
+						"startdate": "20261130",
+						"url": "https://cn.bing.com/th?id=OHR.Lake_ZH-CN5678_1920x1080.jpg",
+						"title": "",
+						"copyright": "暮色平湖"
+					}
+				]
+			}`)
+		case "8":
+			_, _ = io.WriteString(w, `{
+				"images": [
+					{
+						"startdate": "20261130",
+						"url": "https://cn.bing.com/th?id=OHR.Lake_ZH-CN5678_1920x1080.jpg",
+						"title": "重复项应被去重",
+						"copyright": "Duplicate"
+					},
+					{
+						"startdate": "20261123",
+						"url": "/th?id=OHR.SnowPine_ZH-CN9999_1920x1080.jpg",
+						"title": "雪松晨曦",
+						"copyright": "Snow Pine (© Bing)"
+					}
+				]
+			}`)
+		default:
+			t.Errorf("unexpected idx query param: %q", r.URL.Query().Get("idx"))
+			_, _ = io.WriteString(w, `{"images":[]}`)
+		}
 	}))
 	defer bingServer.Close()
 
@@ -56,13 +82,16 @@ func TestWallpaperHandlerBingParsingAndCacheHit(t *testing.T) {
 		WithWallpaperCacheTTL(10*time.Minute),
 	)
 
-	// First request hits upstream.
+	// First request fetches both idx=0 and idx=8 batches and deduplicates by ID.
 	rec1 := httptest.NewRecorder()
 	req1 := httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=bing", nil)
 	h.ServeWallpapers(rec1, req1)
 
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	if got := rec1.Header().Get("Cache-Control"); got != "public, max-age=900" {
+		t.Errorf("expected Cache-Control public, max-age=900, got %q", got)
 	}
 
 	var resp1 struct {
@@ -71,33 +100,39 @@ func TestWallpaperHandlerBingParsingAndCacheHit(t *testing.T) {
 	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if len(resp1.Wallpapers) != 2 {
-		t.Fatalf("expected 2 wallpapers, got %d", len(resp1.Wallpapers))
+	if len(resp1.Wallpapers) != 3 {
+		t.Fatalf("expected 3 deduplicated wallpapers across 2 batches, got %d", len(resp1.Wallpapers))
 	}
 	if resp1.Wallpapers[0].ID != "bing-20261201" {
-		t.Errorf("unexpected id: %q", resp1.Wallpapers[0].ID)
+		t.Errorf("unexpected id[0]: %q", resp1.Wallpapers[0].ID)
 	}
 	if resp1.Wallpapers[0].Title != "雾锁群峰" {
-		t.Errorf("unexpected title: %q", resp1.Wallpapers[0].Title)
+		t.Errorf("unexpected title[0]: %q", resp1.Wallpapers[0].Title)
 	}
 	wantPrefix := "https://cn.bing.com/th?id=OHR.MistyPeak_ZH-CN1234_1920x1080.jpg"
 	if resp1.Wallpapers[0].FullURL != wantPrefix || resp1.Wallpapers[0].ThumbURL != wantPrefix {
 		t.Errorf("expected cn.bing.com prefix %q, got full=%q thumb=%q",
 			wantPrefix, resp1.Wallpapers[0].FullURL, resp1.Wallpapers[0].ThumbURL)
 	}
-	if resp1.Wallpapers[1].Title != "暮色平湖" {
-		t.Errorf("expected fallback copyright title, got %q", resp1.Wallpapers[1].Title)
+	if resp1.Wallpapers[1].ID != "bing-20261130" || resp1.Wallpapers[1].Title != "暮色平湖" {
+		t.Errorf("expected preserved first-batch item for bing-20261130, got %+v", resp1.Wallpapers[1])
+	}
+	if resp1.Wallpapers[2].ID != "bing-20261123" || resp1.Wallpapers[2].Title != "雪松晨曦" {
+		t.Errorf("expected second-batch item bing-20261123 at index 2, got %+v", resp1.Wallpapers[2])
+	}
+	if hits := upstreamHits.Load(); hits != 2 {
+		t.Fatalf("expected 2 upstream hits for idx=0 and idx=8, got %d", hits)
 	}
 
-	// Second request must be served from in-memory cache.
+	// Second request must be served from in-memory cache with zero extra upstream calls.
 	rec2 := httptest.NewRecorder()
 	req2 := httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=bing", nil)
 	h.ServeWallpapers(rec2, req2)
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("expected 200 on cached hit, got %d", rec2.Code)
 	}
-	if hits := upstreamHits.Load(); hits != 1 {
-		t.Fatalf("expected 1 upstream hit due to cache, got %d", hits)
+	if hits := upstreamHits.Load(); hits != 2 {
+		t.Fatalf("expected still 2 upstream hits due to cache, got %d", hits)
 	}
 }
 

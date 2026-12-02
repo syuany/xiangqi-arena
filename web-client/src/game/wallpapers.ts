@@ -54,6 +54,13 @@ export interface RemoteWallpaperQuery {
 /** LocalStorage key for persisting the active battle room wallpaper. */
 export const STORAGE_WALLPAPER_KEY = 'xiangqi_battle_wallpaper';
 
+const STORAGE_WALLPAPER_LIST_CACHE_KEY = 'xiangqi_wallpaper_list_cache_v1';
+
+/** Browser cache TTL for fetched wallpaper gallery lists (30 minutes). */
+export const WALLPAPER_LIST_CACHE_TTL_MS = 30 * 60 * 1000;
+
+const WALLPAPER_LIST_CACHE_MAX_ENTRIES = 24;
+
 /** Maximum page index supported by the Wallhaven gateway proxy. */
 export const WALLHAVEN_MAX_PAGE = 20;
 
@@ -62,6 +69,9 @@ export const WALLHAVEN_MIN_PAGE = 1;
 
 /** Number of upcoming wallpapers kept decoded ahead in the sliding window cache. */
 export const WALLPAPER_WINDOW_SIZE = 5;
+
+/** Remaining unshown threshold below which the client silently prefetches the next page. */
+export const WALLPAPER_LOW_WATERMARK = 5;
 
 /** Preloaded and decoded wallpaper entry retained in the sliding window. */
 export interface PreloadedWallpaperEntry {
@@ -292,15 +302,143 @@ export function pickRandomWallpaper(
   return effectivePool[index] ?? effectivePool[0] ?? null;
 }
 
+interface CachedWallpaperListEntry {
+  readonly cachedAt: number;
+  readonly items: readonly WallpaperItem[];
+}
+
+function buildWallpaperListCacheKey(
+  source: 'bing' | 'wallhaven',
+  query: RemoteWallpaperQuery,
+): string {
+  if (source === 'bing') return 'bing';
+  const category = query.category ?? 'all';
+  const sort = query.sort ?? 'toplist';
+  const page = query.page ?? WALLHAVEN_MIN_PAGE;
+  return `wallhaven:${category}:${sort}:${page}`;
+}
+
+function readWallpaperListCache(
+  cacheKey: string,
+  expectedSource: 'bing' | 'wallhaven',
+): WallpaperItem[] | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_WALLPAPER_LIST_CACHE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const store = parsed as Record<string, unknown>;
+    const entry = store[cacheKey];
+    if (!entry || typeof entry !== 'object') return null;
+    const record = entry as Record<string, unknown>;
+    const now = Date.now();
+    if (
+      typeof record.cachedAt !== 'number' ||
+      record.cachedAt > now ||
+      now - record.cachedAt > WALLPAPER_LIST_CACHE_TTL_MS ||
+      !Array.isArray(record.items)
+    ) {
+      return null;
+    }
+    const validated: WallpaperItem[] = [];
+    for (const rawItem of record.items) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      if (
+        typeof item.id !== 'string' ||
+        typeof item.title !== 'string' ||
+        typeof item.fullUrl !== 'string' ||
+        !isSafeWallpaperUrl(item.fullUrl)
+      ) {
+        continue;
+      }
+      const safeThumb =
+        typeof item.thumbUrl === 'string' && isSafeWallpaperUrl(item.thumbUrl)
+          ? item.thumbUrl
+          : item.fullUrl;
+      validated.push({
+        id: item.id,
+        title: item.title || '精选壁纸',
+        source: expectedSource,
+        thumbUrl: safeThumb,
+        fullUrl: item.fullUrl,
+        cssBackground: '',
+      });
+    }
+    return validated.length > 0 ? validated : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeWallpaperListCache(
+  cacheKey: string,
+  items: readonly WallpaperItem[],
+): void {
+  if (items.length === 0) return;
+  try {
+    const now = Date.now();
+    const store: Record<string, CachedWallpaperListEntry> = {};
+    const raw = window.localStorage.getItem(STORAGE_WALLPAPER_LIST_CACHE_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!v || typeof v !== 'object') continue;
+          const rec = v as Record<string, unknown>;
+          if (
+            typeof rec.cachedAt === 'number' &&
+            rec.cachedAt <= now &&
+            now - rec.cachedAt <= WALLPAPER_LIST_CACHE_TTL_MS &&
+            Array.isArray(rec.items)
+          ) {
+            store[k] = {
+              cachedAt: rec.cachedAt,
+              items: rec.items as WallpaperItem[],
+            };
+          }
+        }
+      }
+    }
+    store[cacheKey] = { cachedAt: now, items };
+
+    const keys = Object.keys(store);
+    if (keys.length > WALLPAPER_LIST_CACHE_MAX_ENTRIES) {
+      keys.sort((a, b) => (store[a]?.cachedAt ?? 0) - (store[b]?.cachedAt ?? 0));
+      const excess = keys.length - WALLPAPER_LIST_CACHE_MAX_ENTRIES;
+      for (let i = 0; i < excess; i += 1) {
+        const oldestKey = keys[i];
+        if (oldestKey) {
+          delete store[oldestKey];
+        }
+      }
+    }
+
+    window.localStorage.setItem(
+      STORAGE_WALLPAPER_LIST_CACHE_KEY,
+      JSON.stringify(store),
+    );
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
 /**
  * Fetches normalized remote wallpapers (`bing` or `wallhaven`) through the Go
- * gateway in-memory JSON proxy.
+ * gateway in-memory JSON proxy, backed by a bounded 30-minute localStorage
+ * cache for instant gallery loading across tab switches and page refreshes.
  */
 export async function fetchRemoteWallpapers(
   source: 'bing' | 'wallhaven',
   query: RemoteWallpaperQuery = {},
   signal?: AbortSignal,
 ): Promise<WallpaperItem[]> {
+  const cacheKey = buildWallpaperListCacheKey(source, query);
+  const cached = readWallpaperListCache(cacheKey, source);
+  if (cached) {
+    return cached;
+  }
+
   const params = new URLSearchParams({ source });
   if (source === 'wallhaven') {
     if (query.category) params.set('category', query.category);
@@ -319,7 +457,7 @@ export async function fetchRemoteWallpapers(
 
   const data = (await resp.json()) as Partial<WallpaperListResponse>;
   const list = Array.isArray(data.wallpapers) ? data.wallpapers : [];
-  return list
+  const normalized: WallpaperItem[] = list
     .filter(
       (item): item is WallpaperWireItem =>
         Boolean(item) &&
@@ -338,6 +476,9 @@ export async function fetchRemoteWallpapers(
       fullUrl: item.full_url,
       cssBackground: '',
     }));
+
+  writeWallpaperListCache(cacheKey, normalized);
+  return normalized;
 }
 
 /**
@@ -409,21 +550,29 @@ export async function preloadWallpaperImage(url: string): Promise<void> {
 /**
  * Client-side sliding window preloader that keeps up to `WALLPAPER_WINDOW_SIZE`
  * upcoming unique wallpapers sequentially decoded in memory (concurrency = 1)
- * for instant 0ms random switching.
+ * for instant 0ms random switching. Uses a non-repeating shuffle bag (`shownIds`)
+ * and coalesces rapid clicks onto the active in-flight preload.
  */
 export class WallpaperSlidingWindow {
   private readonly windowSize: number;
   private readonly readyQueue: PreloadedWallpaperEntry[] = [];
+  private readonly shownIds = new Set<string>();
   private readonly inflightIds = new Set<string>();
   private readonly failedIds = new Set<string>();
   private pool: WallpaperItem[] = [];
   private activeId: string | null = null;
   private running = false;
   private isPreloading = false;
+  private inflightPromise: Promise<PreloadedWallpaperEntry | null> | null = null;
   private generation = 0;
 
   constructor(windowSize = WALLPAPER_WINDOW_SIZE) {
     this.windowSize = Math.max(1, windowSize);
+  }
+
+  /** Returns whether background preloading is currently active. */
+  isRunning(): boolean {
+    return this.running;
   }
 
   /** Starts background preloading for the given wallpaper pool and active ID. */
@@ -437,7 +586,9 @@ export class WallpaperSlidingWindow {
     this.running = false;
     this.generation += 1;
     this.isPreloading = false;
+    this.inflightPromise = null;
     this.readyQueue.length = 0;
+    this.shownIds.clear();
     this.inflightIds.clear();
     this.failedIds.clear();
   }
@@ -455,15 +606,67 @@ export class WallpaperSlidingWindow {
     this.pool = deduped;
     this.activeId = activeId;
     this.failedIds.clear();
-    this.pruneQueuedId(activeId);
+
+    // Retain shown history only for items still present in the pool (plus activeId).
+    for (const id of [...this.shownIds]) {
+      if (!seen.has(id) && id !== activeId) {
+        this.shownIds.delete(id);
+      }
+    }
+    if (activeId !== null) {
+      this.shownIds.add(activeId);
+    }
+
+    // Prune readyQueue entries that are no longer in the pool or match activeId.
+    for (let i = this.readyQueue.length - 1; i >= 0; i -= 1) {
+      const entry = this.readyQueue[i];
+      if (!entry || !seen.has(entry.item.id) || entry.item.id === activeId) {
+        this.readyQueue.splice(i, 1);
+      }
+    }
+
     if (this.running) {
       this.scheduleFill();
     }
   }
 
+  /**
+   * Appends unique wallpapers to the existing pool without resetting shown
+   * history or clearing already-decoded entries, then schedules refilling.
+   */
+  appendPool(items: readonly WallpaperItem[]): void {
+    if (items.length === 0) return;
+    const existingIds = new Set(this.pool.map((item) => item.id));
+    let added = false;
+    for (const item of items) {
+      if (!existingIds.has(item.id)) {
+        existingIds.add(item.id);
+        this.pool.push(item);
+        added = true;
+      }
+    }
+    if (added && this.running) {
+      this.scheduleFill();
+    }
+  }
+
+  /** Returns the number of pool wallpapers not yet shown and not marked failed. */
+  getRemainingUnshownCount(): number {
+    let count = 0;
+    for (const item of this.pool) {
+      if (!this.shownIds.has(item.id) && !this.failedIds.has(item.id)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   /** Updates the currently active wallpaper ID and refills the window if needed. */
   setActiveId(activeId: string | null): void {
     this.activeId = activeId;
+    if (activeId !== null) {
+      this.shownIds.add(activeId);
+    }
     this.pruneQueuedId(activeId);
     if (this.running) {
       this.scheduleFill();
@@ -482,7 +685,11 @@ export class WallpaperSlidingWindow {
       if (excludeId !== null && entry.item.id === excludeId) {
         continue;
       }
+      if (this.shownIds.has(entry.item.id)) {
+        continue;
+      }
       this.activeId = entry.item.id;
+      this.shownIds.add(entry.item.id);
       if (this.running) {
         this.scheduleFill();
       }
@@ -490,6 +697,45 @@ export class WallpaperSlidingWindow {
     }
     if (this.running) {
       this.scheduleFill();
+    }
+    return null;
+  }
+
+  /**
+   * Returns the next decoded wallpaper, coalescing onto the single active
+   * in-flight preload when rapid clicks drain `readyQueue` and silently
+   * advancing past failed candidates until one succeeds or the pool is empty.
+   */
+  async waitForNext(excludeId: string | null): Promise<PreloadedWallpaperEntry | null> {
+    const immediate = this.popNext(excludeId);
+    if (immediate) return immediate;
+
+    if (!this.running || this.pool.length === 0) {
+      return null;
+    }
+
+    const gen = this.generation;
+    const maxAttempts = Math.max(this.pool.length + 1, 2);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (!this.running || gen !== this.generation) {
+        return null;
+      }
+      if (!this.inflightPromise) {
+        this.scheduleFill();
+      }
+      const pending = this.inflightPromise;
+      if (!pending) {
+        return this.popNext(excludeId);
+      }
+      await pending;
+      if (!this.running || gen !== this.generation) {
+        return null;
+      }
+      const ready = this.popNext(excludeId);
+      if (ready) {
+        return ready;
+      }
     }
     return null;
   }
@@ -506,13 +752,33 @@ export class WallpaperSlidingWindow {
   private pickNextCandidate(): WallpaperItem | null {
     if (this.pool.length === 0) return null;
     const queuedIds = new Set(this.readyQueue.map((entry) => entry.item.id));
-    const candidates = this.pool.filter(
+    let candidates = this.pool.filter(
       (item) =>
         item.id !== this.activeId &&
+        !this.shownIds.has(item.id) &&
         !queuedIds.has(item.id) &&
         !this.inflightIds.has(item.id) &&
         !this.failedIds.has(item.id),
     );
+
+    // Entire pool exhausted: reset shuffle bag keeping only activeId & queued items.
+    if (candidates.length === 0 && this.shownIds.size > 0) {
+      const recyclable = this.pool.filter(
+        (item) =>
+          item.id !== this.activeId &&
+          !queuedIds.has(item.id) &&
+          !this.inflightIds.has(item.id) &&
+          !this.failedIds.has(item.id),
+      );
+      if (recyclable.length > 0) {
+        this.shownIds.clear();
+        if (this.activeId !== null) {
+          this.shownIds.add(this.activeId);
+        }
+        candidates = recyclable;
+      }
+    }
+
     if (candidates.length === 0) return null;
     const idx = Math.floor(Math.random() * candidates.length);
     return candidates[idx] ?? candidates[0] ?? null;
@@ -544,35 +810,45 @@ export class WallpaperSlidingWindow {
         })()
       : Promise.resolve(null);
 
-    void loadPromise
-      .then((image) => {
+    const trackedPromise: Promise<PreloadedWallpaperEntry | null> = loadPromise
+      .then((image): PreloadedWallpaperEntry | null => {
         if (
           gen !== this.generation ||
           !this.running ||
           this.readyQueue.length >= this.windowSize
         ) {
-          return;
+          return null;
         }
         if (
           candidate.id !== this.activeId &&
+          !this.shownIds.has(candidate.id) &&
           !this.readyQueue.some((entry) => entry.item.id === candidate.id)
         ) {
-          this.readyQueue.push({ item: candidate, image });
+          const entry: PreloadedWallpaperEntry = { item: candidate, image };
+          this.readyQueue.push(entry);
+          return entry;
         }
+        return null;
       })
-      .catch(() => {
+      .catch((): null => {
         if (gen === this.generation) {
           this.failedIds.add(candidate.id);
         }
+        return null;
       })
       .finally(() => {
         if (gen !== this.generation) return;
         this.inflightIds.delete(candidate.id);
         this.isPreloading = false;
+        if (this.inflightPromise === trackedPromise) {
+          this.inflightPromise = null;
+        }
         if (this.running && this.readyQueue.length < this.windowSize) {
           this.scheduleFill();
         }
       });
+
+    this.inflightPromise = trackedPromise;
   }
 }
 

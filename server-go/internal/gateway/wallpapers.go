@@ -625,45 +625,71 @@ type bingImageEntry struct {
 }
 
 func (h *WallpaperHandler) fetchBingWallpapers(ctx context.Context) ([]WallpaperItem, error) {
-	endpoint := h.bingBaseURL + "/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=zh-CN"
-	body, err := h.fetchLimitedJSON(ctx, endpoint)
-	if err != nil {
-		return nil, fmt.Errorf("fetch bing wallpapers: %w", err)
-	}
+	offsets := []int{0, 8}
+	items := make([]WallpaperItem, 0, 16)
+	seen := make(map[string]struct{}, 16)
+	fallbackSeq := 0
 
-	var parsed bingArchiveResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode bing response: %w", err)
-	}
+	for batchIdx, offset := range offsets {
+		endpoint := fmt.Sprintf("%s/HPImageArchive.aspx?format=js&idx=%d&n=8&mkt=zh-CN", h.bingBaseURL, offset)
+		body, err := h.fetchLimitedJSON(ctx, endpoint)
+		if err != nil {
+			if batchIdx == 0 {
+				return nil, fmt.Errorf("fetch bing wallpapers: %w", err)
+			}
+			h.logger.Warn("bing secondary batch fetch failed",
+				zap.Int("idx", offset),
+				zap.Error(err),
+			)
+			break
+		}
 
-	items := make([]WallpaperItem, 0, len(parsed.Images))
-	for i, img := range parsed.Images {
-		rawURL := strings.TrimSpace(img.URL)
-		if rawURL == "" {
-			continue
+		var parsed bingArchiveResponse
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			if batchIdx == 0 {
+				return nil, fmt.Errorf("decode bing response: %w", err)
+			}
+			h.logger.Warn("bing secondary batch decode failed",
+				zap.Int("idx", offset),
+				zap.Error(err),
+			)
+			break
 		}
-		fullURL := rawURL
-		if strings.HasPrefix(rawURL, "/") {
-			fullURL = defaultBingBaseURL + rawURL
+
+		for _, img := range parsed.Images {
+			rawURL := strings.TrimSpace(img.URL)
+			if rawURL == "" {
+				continue
+			}
+			fullURL := rawURL
+			if strings.HasPrefix(rawURL, "/") {
+				fullURL = defaultBingBaseURL + rawURL
+			}
+			title := strings.TrimSpace(img.Title)
+			if title == "" {
+				title = strings.TrimSpace(img.Copyright)
+			}
+			if title == "" {
+				title = "必应每日壁纸"
+			}
+			fallbackSeq++
+			rawID := strings.TrimSpace(img.StartDate)
+			if rawID == "" {
+				rawID = strconv.Itoa(fallbackSeq)
+			}
+			itemID := "bing-" + rawID
+			if _, exists := seen[itemID]; exists {
+				continue
+			}
+			seen[itemID] = struct{}{}
+			items = append(items, WallpaperItem{
+				ID:       itemID,
+				Title:    title,
+				ThumbURL: fullURL,
+				FullURL:  fullURL,
+				Source:   "bing",
+			})
 		}
-		title := strings.TrimSpace(img.Title)
-		if title == "" {
-			title = strings.TrimSpace(img.Copyright)
-		}
-		if title == "" {
-			title = "必应每日壁纸"
-		}
-		id := strings.TrimSpace(img.StartDate)
-		if id == "" {
-			id = strconv.Itoa(i + 1)
-		}
-		items = append(items, WallpaperItem{
-			ID:       "bing-" + id,
-			Title:    title,
-			ThumbURL: fullURL,
-			FullURL:  fullURL,
-			Source:   "bing",
-		})
 	}
 	return items, nil
 }
@@ -861,7 +887,7 @@ func writeWallpaperJSON(w http.ResponseWriter, items []WallpaperItem) {
 		items = []WallpaperItem{}
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Cache-Control", "public, max-age=900")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"wallpapers": items,
 	})

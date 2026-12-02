@@ -195,7 +195,7 @@ func defaultCatalogSkins() []skinCatalogEntry {
 			PricePoints: 500,
 			AssetKey:    "item_rename_card",
 			Consumable:  true,
-			Description: "可改名次数为 0 时使用，增加 1 次改名机会",
+			Description: "",
 			Active:      true,
 		},
 	}

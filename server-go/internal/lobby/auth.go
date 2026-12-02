@@ -96,8 +96,8 @@ var (
 	// ErrNicknameTaken 表示目标昵称已被其他玩家占用。
 	ErrNicknameTaken = errors.New("该昵称已被使用")
 
-	// ErrRenameLimitExceeded 表示本周免费改名次数已用完且无额外改名卡额度。
-	ErrRenameLimitExceeded = errors.New("本周免费改名次数已用完（每周一 05:00 刷新），可在商城兑换改名卡")
+	// ErrRenameLimitExceeded 表示当前剩余改名次数不足。
+	ErrRenameLimitExceeded = errors.New("当前剩余改名次数不足，可在商城兑换改名卡")
 
 	// ErrInvalidRenameCredit 表示发放的额外改名次数不合法（必须大于 0）。
 	ErrInvalidRenameCredit = errors.New("invalid rename credit delta")
