@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestTokenManagerSignVerifyTamperAndExpiry(t *testing.T) {
@@ -921,5 +922,93 @@ func TestUserStoreRegisteredGuestPrefixedNicknameNeverExpires(t *testing.T) {
 	}
 	if _, ok := store.GetByUID(upgraded.UID); !ok {
 		t.Fatalf("upgraded user UID %d with guest-prefixed nickname must NEVER expire", upgraded.UID)
+	}
+}
+
+func TestUsernameAndPasswordPolicyWithLegacyLoginCompat(t *testing.T) {
+	store := NewUserStore()
+
+	// 1. 用户名规则：3~20 位，必须以字母开头，不可用 _/- 结尾或连续重复，不可纯数字。
+	invalidUsers := []string{
+		"ab",
+		"123abc",
+		"123456",
+		"_abc",
+		"-abc",
+		"abc_",
+		"abc-",
+		"ab__cd",
+		"ab--cd",
+		"ab_-cd",
+		"中文用户名",
+		"a12345678901234567890", // 21 chars
+	}
+	for _, u := range invalidUsers {
+		if _, err := ValidateUsername(u); !errors.Is(err, ErrInvalidUsername) {
+			t.Errorf("ValidateUsername(%q) = %v, want %v", u, err, ErrInvalidUsername)
+		}
+	}
+	validUsers := []string{"dev", "Player_01", "xi-ang_qi99", "a1b"}
+	for _, u := range validUsers {
+		if _, err := ValidateUsername(u); err != nil {
+			t.Errorf("ValidateUsername(%q) unexpected error: %v", u, err)
+		}
+	}
+
+	// 2. 密码规则：8~64 位、无空白/控制字符、至少 2 类字符、不得与用户名相同。
+	invalidPasses := []string{
+		"ab12345",                // 7 chars (< 8)
+		"12345678",               // digits only
+		"abcdefgh",               // letters only
+		"!@#$%^&*",               // symbols only
+		"abc 12345",              // whitespace
+		"abc\t12345",             // control/whitespace
+		"PolicyUser01",           // equals username (case-insensitive)
+		"policyuser01",           // equals username (lowercase)
+		strings.Repeat("a1", 33), // 66 chars (> 64)
+	}
+	for _, p := range invalidPasses {
+		if _, err := store.RegisterWithPassword("PolicyUser01", "策略测试", p); !errors.Is(err, ErrInvalidPassword) {
+			t.Errorf("RegisterWithPassword(pass=%q) = %v, want %v", p, err, ErrInvalidPassword)
+		}
+	}
+
+	// 合法密码组合：字母+数字、字母+符号、数字+符号。
+	for i, p := range []string{"secret123", "Xiangqi!@#", "1234567!"} {
+		uname := fmt.Sprintf("PolicyOK_%d", i)
+		nick := fmt.Sprintf("策略合格%d", i)
+		if _, err := store.RegisterWithPassword(uname, nick, p); err != nil {
+			t.Errorf("RegisterWithPassword(pass=%q) unexpected error: %v", p, err)
+		}
+	}
+
+	// 3. 历史旧账号向后兼容：已落盘的 6 位纯数字旧密码 + 数字开头旧用户名仍可正常登录。
+	statePath := filepath.Join(t.TempDir(), "users.json")
+	legacyHash, err := bcrypt.GenerateFromPassword([]byte("123456"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt legacy hash: %v", err)
+	}
+	legacyState := persistedUserStore{
+		SchemaVersion: CurrentUserStoreSchemaVersion,
+		NextUID:       10005,
+		Users: []User{
+			{
+				UID:          10001,
+				Username:     "123legacy",
+				Nickname:     "老玩家",
+				PasswordHash: string(legacyHash),
+				ELO:          1200,
+			},
+		},
+	}
+	raw, _ := json.Marshal(legacyState)
+	if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+
+	reloaded := NewUserStore(WithStateFile(statePath))
+	got, err := reloaded.AuthenticateWithPassword("123legacy", "123456")
+	if err != nil || got.UID != 10001 {
+		t.Fatalf("legacy AuthenticateWithPassword = (%+v, %v), want UID=10001", got, err)
 	}
 }

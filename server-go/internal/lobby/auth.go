@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -36,7 +37,7 @@ const (
 	MaxUsernameLen = 20
 
 	// MinPasswordRunes / MaxPasswordRunes 限制账号密码长度（Unicode 字符数）。
-	MinPasswordRunes = 6
+	MinPasswordRunes = 8
 	MaxPasswordRunes = 64
 
 	// WeeklyFreeRenames 限制每个自然周（周一 05:00 刷新）免费改名次数。
@@ -78,13 +79,13 @@ var (
 	// ErrInvalidNickname 表示玩家昵称为空或超出长度限制。
 	ErrInvalidNickname = errors.New("invalid player nickname")
 
-	// ErrInvalidUsername 表示登录用户名不符合 3~20 位 ASCII 字母/数字/下划线/连字符且以字母或数字开头的规则。
+	// ErrInvalidUsername 表示登录用户名不符合 3~20 位 ASCII 字母/数字/下划线/连字符、字母开头且不以 _/- 结尾或连续重复的规则。
 	ErrInvalidUsername = errors.New("invalid username")
 
 	// ErrUsernameTaken 表示目标用户名已被其他账号占用。
 	ErrUsernameTaken = errors.New("username already taken")
 
-	// ErrInvalidPassword 表示密码长度不满足 6~64 位要求或超过 bcrypt 字节上限。
+	// ErrInvalidPassword 表示密码不满足 8~64 位、至少两类字符、无空白/控制字符且不能与用户名相同等安全规则。
 	ErrInvalidPassword = errors.New("invalid password")
 
 	// ErrInvalidCredentials 表示用户名不存在或密码校验失败。
@@ -856,33 +857,77 @@ func normalizeUsername(username string) string {
 	return strings.ToLower(strings.TrimSpace(username))
 }
 
-// ValidateUsername 校验登录用户名格式（3~20 位 ASCII 字母/数字/下划线/连字符，且以字母或数字开头），
-// 返回去除首尾空白后的用户名。
+// ValidateUsername 校验登录用户名格式（3~20 位 ASCII 字母/数字/下划线/连字符，必须以字母开头，
+// 不得以 _ 或 - 结尾，且不允许连续的 __ 或 --），返回去除首尾空白后的用户名。
 func ValidateUsername(username string) (string, error) {
 	trimmed := strings.TrimSpace(username)
 	if len(trimmed) < MinUsernameLen || len(trimmed) > MaxUsernameLen {
 		return "", ErrInvalidUsername
 	}
+	var prev byte
 	for i := 0; i < len(trimmed); i++ {
 		ch := trimmed[i]
 		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
 		isDigit := ch >= '0' && ch <= '9'
+		isSep := ch == '_' || ch == '-'
 		if i == 0 {
-			if !isLetter && !isDigit {
+			if !isLetter {
 				return "", ErrInvalidUsername
 			}
+			prev = ch
 			continue
 		}
-		if !isLetter && !isDigit && ch != '_' && ch != '-' {
+		if !isLetter && !isDigit && !isSep {
 			return "", ErrInvalidUsername
 		}
+		if isSep && (i == len(trimmed)-1 || prev == '_' || prev == '-') {
+			return "", ErrInvalidUsername
+		}
+		prev = ch
 	}
 	return trimmed, nil
 }
 
 func validatePassword(password string) error {
+	return validatePasswordForAccount(password, "")
+}
+
+// validatePasswordForAccount 校验注册/升级/首次绑定密码强度（对齐 OWASP / NIST SP 800-63B 与主流应用标准）：
+// 8~64 位、UTF-8 编码不超过 72 字节（避免 bcrypt 截断）、不含空白与控制字符、
+// 至少包含字母/数字/符号中的 2 类，且不得与用户名相同（忽略大小写）。
+func validatePasswordForAccount(password, username string) error {
 	runeLen := utf8.RuneCountInString(password)
 	if runeLen < MinPasswordRunes || runeLen > MaxPasswordRunes || len(password) > maxBcryptPasswordBytes {
+		return ErrInvalidPassword
+	}
+	if u := strings.TrimSpace(username); u != "" && strings.EqualFold(password, u) {
+		return ErrInvalidPassword
+	}
+	var hasLetter, hasDigit, hasSymbol bool
+	for _, r := range password {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return ErrInvalidPassword
+		}
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		default:
+			hasSymbol = true
+		}
+	}
+	categories := 0
+	if hasLetter {
+		categories++
+	}
+	if hasDigit {
+		categories++
+	}
+	if hasSymbol {
+		categories++
+	}
+	if categories < 2 {
 		return ErrInvalidPassword
 	}
 	return nil
@@ -907,7 +952,7 @@ func (s *UserStore) RegisterWithPassword(username, nickname, password string) (U
 	if err != nil {
 		return User{}, err
 	}
-	if err := validatePassword(password); err != nil {
+	if err := validatePasswordForAccount(password, validUser); err != nil {
 		return User{}, err
 	}
 	normUser := normalizeUsername(validUser)
@@ -1003,7 +1048,7 @@ func (s *UserStore) AuthenticateWithPassword(username, password string) (User, e
 	if snapshot.IsGuest {
 		return User{}, ErrInvalidCredentials
 	}
-	if err := validatePassword(password); err != nil {
+	if err := validatePasswordForAccount(password, ident); err != nil {
 		return User{}, err
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -1065,7 +1110,7 @@ func (s *UserStore) UpgradeGuestWithPassword(uid int64, username, nickname, pass
 	if err != nil {
 		return User{}, err
 	}
-	if err := validatePassword(password); err != nil {
+	if err := validatePasswordForAccount(password, validUser); err != nil {
 		return User{}, err
 	}
 	normUser := normalizeUsername(validUser)

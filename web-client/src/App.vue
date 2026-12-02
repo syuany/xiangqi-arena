@@ -138,11 +138,47 @@ const MAX_RENAME_RUNES = 16;
 const WEEKLY_FREE_RENAMES = 1;
 const MIN_USERNAME_LEN = 3;
 const MAX_USERNAME_LEN = 20;
-const MIN_PASSWORD_LEN = 6;
+const MIN_PASSWORD_LEN = 8;
 const MAX_PASSWORD_LEN = 64;
 const MAX_PASSWORD_BYTES = 72;
 const CAPTCHA_CODE_LEN = 4;
-const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{2,19}$/;
+
+function isValidRegistrationUsername(username: string): boolean {
+  if (username.length < MIN_USERNAME_LEN || username.length > MAX_USERNAME_LEN) {
+    return false;
+  }
+  if (!/^[A-Za-z][A-Za-z0-9_-]*[A-Za-z0-9]$/.test(username)) {
+    return false;
+  }
+  return !/[_-]{2}/.test(username);
+}
+
+function validateRegistrationPassword(
+  password: string,
+  username: string,
+): string | null {
+  const passLen = Array.from(password).length;
+  if (passLen < MIN_PASSWORD_LEN || passLen > MAX_PASSWORD_LEN) {
+    return `密码长度需为 ${MIN_PASSWORD_LEN}~${MAX_PASSWORD_LEN} 位`;
+  }
+  if (new TextEncoder().encode(password).length > MAX_PASSWORD_BYTES) {
+    return `密码编码长度不能超过 ${MAX_PASSWORD_BYTES} 字节，请缩短密码`;
+  }
+  if (/[\s\u0000-\u001F\u007F]/.test(password)) {
+    return '密码不能包含空格或控制字符';
+  }
+  if (username && password.toLowerCase() === username.toLowerCase()) {
+    return '密码不能与用户名相同';
+  }
+  let categories = 0;
+  if (/[A-Za-z]/.test(password)) categories += 1;
+  if (/[0-9]/.test(password)) categories += 1;
+  if (/[^A-Za-z0-9]/.test(password)) categories += 1;
+  if (categories < 2) {
+    return '密码需至少包含字母、数字、符号中的两种';
+  }
+  return null;
+}
 
 const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
@@ -3209,8 +3245,8 @@ async function handleAuthSubmit(): Promise<void> {
       return;
     }
   } else {
-    if (!USERNAME_PATTERN.test(username)) {
-      authError.value = `用户名需为 ${MIN_USERNAME_LEN}~${MAX_USERNAME_LEN} 位字母、数字、下划线或连字符，且以字母或数字开头`;
+    if (!isValidRegistrationUsername(username)) {
+      authError.value = `用户名需为 ${MIN_USERNAME_LEN}~${MAX_USERNAME_LEN} 位字母、数字、下划线或连字符，以字母开头，不可用 _/- 结尾或连续重复`;
       return;
     }
     if (nickname) {
@@ -3220,13 +3256,9 @@ async function handleAuthSubmit(): Promise<void> {
         return;
       }
     }
-    const passLen = Array.from(password).length;
-    if (passLen < MIN_PASSWORD_LEN || passLen > MAX_PASSWORD_LEN) {
-      authError.value = `密码长度需为 ${MIN_PASSWORD_LEN}~${MAX_PASSWORD_LEN} 位`;
-      return;
-    }
-    if (new TextEncoder().encode(password).length > MAX_PASSWORD_BYTES) {
-      authError.value = `密码编码长度不能超过 ${MAX_PASSWORD_BYTES} 字节，请缩短密码`;
+    const passErr = validateRegistrationPassword(password, username);
+    if (passErr) {
+      authError.value = passErr;
       return;
     }
     if (password !== confirmPassword) {
@@ -5384,7 +5416,7 @@ onBeforeUnmount(() => {
               :placeholder="
                 authMode === 'login'
                   ? '请输入用户名'
-                  : '3~20 位字母、数字、下划线或连字符'
+                  : '3~20 位，字母开头，支持数字/_/-'
               "
               :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
             />
@@ -5415,7 +5447,11 @@ onBeforeUnmount(() => {
                 :type="authShowPassword ? 'text' : 'password'"
                 :autocomplete="authMode === 'login' ? 'current-password' : 'new-password'"
                 :maxlength="MAX_PASSWORD_LEN"
-                placeholder="请输入 6~64 位密码"
+                :placeholder="
+                  authMode === 'login'
+                    ? '请输入密码'
+                    : '8~64 位，至少含字母/数字/符号中两种'
+                "
                 :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
               />
               <button

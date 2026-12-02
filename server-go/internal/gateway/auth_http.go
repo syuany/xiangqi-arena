@@ -387,7 +387,7 @@ func defaultNicknameFromUsername(username, nickname string) string {
 func mapAuthStoreError(err error) (int, string) {
 	switch {
 	case errors.Is(err, lobby.ErrInvalidUsername):
-		return http.StatusBadRequest, "用户名需为 3~20 位字母、数字、下划线或连字符，且以字母或数字开头"
+		return http.StatusBadRequest, "用户名需为 3~20 位字母、数字、下划线或连字符，以字母开头，不可用 _/- 结尾或连续重复"
 	case errors.Is(err, lobby.ErrUsernameTaken):
 		return http.StatusConflict, "该用户名已被注册"
 	case errors.Is(err, lobby.ErrInvalidNickname):
@@ -395,7 +395,7 @@ func mapAuthStoreError(err error) (int, string) {
 	case errors.Is(err, lobby.ErrNicknameTaken):
 		return http.StatusConflict, "该昵称已被使用"
 	case errors.Is(err, lobby.ErrInvalidPassword):
-		return http.StatusBadRequest, "密码长度需为 6~64 位"
+		return http.StatusBadRequest, "密码需为 8~64 位（不含空格），至少包含字母、数字、符号中的两种，且不能与用户名相同"
 	case errors.Is(err, lobby.ErrInvalidCredentials):
 		return http.StatusUnauthorized, "用户名或密码错误"
 	case errors.Is(err, lobby.ErrUserNotFound):
