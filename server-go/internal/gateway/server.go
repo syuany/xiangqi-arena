@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -40,6 +42,18 @@ const (
 	maxTopN                  = 100
 	maxRoomChatHistory       = 100
 	undoPenaltyPointsDivisor = 2
+
+	// 6位数字房间号首位按模式分桶，便于日志/数据库/监控直接统计：
+	// 1xxxxx: 好友建房 PVP; 2xxxxx: 排位匹配 PVP; 8xxxxx: 人机对弈 PvE。
+	roomPrefixPVPCustom = 1
+	roomPrefixPvEAI     = 8
+
+	defaultPVPTotalTimeoutMs int64 = 10 * 60 * 1000 // 默认局时 10 分钟
+	defaultPVPStepTimeoutMs  int64 = 60 * 1000      // 默认步时 60 秒
+	minPVPTotalTimeoutMs     int64 = 60 * 1000      // 最小局时 1 分钟
+	maxPVPTotalTimeoutMs     int64 = 60 * 60 * 1000 // 最大局时 60 分钟
+	minPVPStepTimeoutMs      int64 = 10 * 1000      // 最小步时 10 秒
+	maxPVPStepTimeoutMs      int64 = 10 * 60 * 1000 // 最大步时 10 分钟
 )
 
 // wsSession 封装单个 gorilla/websocket 连接，采用单写协程 (writePump) 确保零并发写冲突。
@@ -146,14 +160,25 @@ func (s *wsSession) writePump() {
 type roomBinding struct {
 	matchID          string
 	mode             rpc.GameMode
+	hostUID          int64
 	redUID           int64
 	blackUID         int64
+	redNickname      string
+	blackNickname    string
 	redELO           int32
 	blackELO         int32
 	blackIsBot       bool
 	isPvE            bool
 	aiDifficulty     rpc.AIDifficulty
 	unlimitedTime    bool
+	requireReady     bool
+	inLobby          bool
+	postGame         bool
+	redReady         bool
+	blackReady       bool
+	totalTimeoutMs   int64
+	stepTimeoutMs    int64
+	roundNum         int32
 	lastFEN          string
 	lastMoveAtMs     int64
 	replayStarted    bool
@@ -560,6 +585,8 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdRoomCreateReq, s.handleRoomCreate)
 	s.router.Handle(CmdRoomJoinReq, s.handleRoomJoin)
 	s.router.Handle(CmdRoomSnapshotReq, s.handleRoomSnapshot)
+	s.router.Handle(CmdRoomReadyReq, s.handleRoomReady)
+	s.router.Handle(CmdRoomConfigReq, s.handleRoomConfig)
 	s.router.Handle(CmdMoveReq, s.handleMove)
 	s.router.Handle(CmdResignReq, s.handleResign)
 	s.router.Handle(CmdUndoReq, s.handleUndo)
@@ -770,12 +797,19 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		_ = s.battle.UpdatePresence(ctx, activeRoom, user.UID, true)
 		if snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID); snapErr == nil && snap != nil {
 			s.ensureRoomRuntime(snap)
+			binding := s.getRoomBinding(activeRoom)
+			if binding != nil && binding.requireReady && binding.inLobby {
+				s.applyLobbyGuestToSnapshot(snap, binding)
+			}
 			s.attachSnapshotSkins(ctx, snap)
 			sanitized := sanitizeSnapshotForViewer(snap, user.UID)
 			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitized); mErr == nil {
 				_ = sess.Send(snapFrame)
 			}
 			s.sendRoomChatHistory(sess, activeRoom)
+			if binding != nil && binding.requireReady {
+				s.sendRoomLobbyNotify(sess, activeRoom, binding, false, "")
+			}
 		}
 	}
 	return nil
@@ -1107,6 +1141,52 @@ func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, 
 	if binding.isPvE {
 		// 人机对局允许随时放弃并退出房间，不结算胜负、不计入战绩、不扣棋力或积分。
 		s.abandonPvERoom(roomID)
+	} else if binding.requireReady {
+		if !binding.inLobby && !binding.postGame && s.isUserInPlayingMatch(ctx, sess.UID()) {
+			s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
+			return nil
+		}
+		if binding.inLobby && sess.UID() == binding.blackUID && binding.hostUID != sess.UID() {
+			// 赛前阶段非房主退出：保留房主房间等待其他好友加入。
+			var updated *roomBinding
+			s.roomMu.Lock()
+			if cur, ok := s.rooms[roomID]; ok && cur != nil {
+				if s.uidRoom[sess.UID()] == roomID {
+					delete(s.uidRoom, sess.UID())
+				}
+				cur.blackUID = 0
+				cur.blackNickname = ""
+				cur.blackELO = 0
+				cur.blackReady = false
+				cur.redReady = false
+				cp := *cur
+				updated = &cp
+			}
+			s.roomMu.Unlock()
+			if updated != nil {
+				if hostSnap, snapErr := s.battle.GetSnapshot(ctx, roomID, updated.redUID); snapErr == nil && hostSnap != nil {
+					s.attachSnapshotSkins(ctx, hostSnap)
+					if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitizeSnapshotForViewer(hostSnap, updated.redUID)); mErr == nil {
+						s.hub.SendTo(updated.redUID, snapFrame)
+					}
+				}
+				s.broadcastRoomLobbyNotify(roomID, updated, false, "对手已离开房间")
+			}
+		} else {
+			// 房主退出或赛后任意一方退出：关闭房间并通知另一位玩家。
+			otherUID := binding.blackUID
+			if sess.UID() == binding.blackUID {
+				otherUID = binding.redUID
+			}
+			s.unbindRoom(roomID)
+			if otherUID > 0 {
+				closedNotify := s.buildRoomLobbyNotify(roomID, binding, false, "对手已退出房间，房间已关闭")
+				closedNotify.Phase = "closed"
+				if nFrame, mErr := MarshalEnvelope(CmdRoomLobbyNotify, 0, ErrOK, "", closedNotify); mErr == nil {
+					s.hub.SendTo(otherUID, nFrame)
+				}
+			}
+		}
 	} else {
 		if s.isUserInPlayingMatch(ctx, sess.UID()) {
 			s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
@@ -1132,14 +1212,7 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 	}
 	s.matchPool.Cancel(user.UID)
 
-	var roomID string
-	for {
-		candidate := fmt.Sprintf("PVE-%04d", s.nextRoomSeq.Add(1))
-		if s.reserveRoom(candidate, user.UID) {
-			roomID = candidate
-			break
-		}
-	}
+	roomID := s.allocateSixDigitRoomID(roomPrefixPvEAI, user.UID)
 	matchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
 	botUID := -(900000 + s.nextRoomSeq.Add(1))
 	botNick, botELO := aiOpponentProfile(diff)
@@ -1522,6 +1595,126 @@ func (s *Server) handleLeaderboard(ctx context.Context, sess Session, seq uint64
 	return nil
 }
 
+// allocateSixDigitRoomID 生成 6 位纯数字房间号（首位按模式分桶：1=好友房PVP, 2=匹配PVP, 8=人机PvE），
+// 后 5 位使用加密随机数并在活跃房间表内去重，兼顾防猜号与日志/统计按首位快速分类。
+func (s *Server) allocateSixDigitRoomID(prefix int, redUID int64) string {
+	maxSuffix := big.NewInt(100000)
+	for attempt := 0; attempt < 64; attempt++ {
+		var suffix int64
+		if n, err := rand.Int(rand.Reader, maxSuffix); err == nil {
+			suffix = n.Int64()
+		} else {
+			suffix = s.nextRoomSeq.Add(1) % 100000
+		}
+		candidate := fmt.Sprintf("%d%05d", prefix, suffix)
+		if s.reserveRoom(candidate, redUID) {
+			return candidate
+		}
+	}
+	for {
+		suffix := s.nextRoomSeq.Add(1) % 100000
+		candidate := fmt.Sprintf("%d%05d", prefix, suffix)
+		if s.reserveRoom(candidate, redUID) {
+			return candidate
+		}
+	}
+}
+
+func normalizeRoomTimeControl(totalMs, stepMs int64) (int64, int64, error) {
+	if totalMs == 0 {
+		totalMs = defaultPVPTotalTimeoutMs
+	}
+	if stepMs == 0 {
+		stepMs = defaultPVPStepTimeoutMs
+	}
+	if totalMs < minPVPTotalTimeoutMs || totalMs > maxPVPTotalTimeoutMs {
+		return 0, 0, errors.New("局时须在 1 分钟至 60 分钟之间")
+	}
+	if stepMs < minPVPStepTimeoutMs || stepMs > maxPVPStepTimeoutMs {
+		return 0, 0, errors.New("步时须在 10 秒至 10 分钟之间")
+	}
+	if stepMs > totalMs {
+		return 0, 0, errors.New("步时不能大于局时")
+	}
+	return totalMs, stepMs, nil
+}
+
+func (s *Server) applyLobbyGuestToSnapshot(snap *rpc.RoomSnapshot, b *roomBinding) {
+	if snap == nil || b == nil {
+		return
+	}
+	if b.blackUID > 0 && snap.BlackPlayer.UID == 0 {
+		_, online := s.hub.Get(b.blackUID)
+		snap.BlackPlayer = rpc.PlayerView{
+			UID:         b.blackUID,
+			Nickname:    b.blackNickname,
+			Online:      online,
+			TotalLeftMs: b.totalTimeoutMs,
+			StepLeftMs:  b.stepTimeoutMs,
+		}
+	}
+	if b.totalTimeoutMs > 0 {
+		snap.RedPlayer.TotalLeftMs = b.totalTimeoutMs
+		snap.RedPlayer.StepLeftMs = b.stepTimeoutMs
+		if snap.BlackPlayer.UID > 0 {
+			snap.BlackPlayer.TotalLeftMs = b.totalTimeoutMs
+			snap.BlackPlayer.StepLeftMs = b.stepTimeoutMs
+		}
+	}
+}
+
+func (s *Server) buildRoomLobbyNotify(roomID string, b *roomBinding, configChanged bool, notice string) RoomLobbyNotify {
+	phase := "playing"
+	if b.inLobby {
+		phase = "pregame"
+	} else if b.postGame {
+		phase = "postgame"
+	}
+	return RoomLobbyNotify{
+		RoomID:         roomID,
+		HostUID:        b.hostUID,
+		RedUID:         b.redUID,
+		RedNickname:    b.redNickname,
+		RedReady:       b.redReady,
+		BlackUID:       b.blackUID,
+		BlackNickname:  b.blackNickname,
+		BlackReady:     b.blackReady,
+		TotalTimeoutMs: b.totalTimeoutMs,
+		StepTimeoutMs:  b.stepTimeoutMs,
+		Phase:          phase,
+		RoundNum:       b.roundNum,
+		ConfigChanged:  configChanged,
+		Notice:         notice,
+	}
+}
+
+func (s *Server) sendRoomLobbyNotify(sess Session, roomID string, b *roomBinding, configChanged bool, notice string) {
+	if sess == nil || b == nil || !b.requireReady {
+		return
+	}
+	frame, err := MarshalEnvelope(CmdRoomLobbyNotify, 0, ErrOK, "", s.buildRoomLobbyNotify(roomID, b, configChanged, notice))
+	if err != nil {
+		return
+	}
+	_ = sess.Send(frame)
+}
+
+func (s *Server) broadcastRoomLobbyNotify(roomID string, b *roomBinding, configChanged bool, notice string) {
+	if b == nil || !b.requireReady {
+		return
+	}
+	frame, err := MarshalEnvelope(CmdRoomLobbyNotify, 0, ErrOK, "", s.buildRoomLobbyNotify(roomID, b, configChanged, notice))
+	if err != nil {
+		return
+	}
+	if b.redUID > 0 {
+		s.hub.SendTo(b.redUID, frame)
+	}
+	if b.blackUID > 0 && b.blackUID != b.redUID {
+		s.hub.SendTo(b.blackUID, frame)
+	}
+}
+
 func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64, payload []byte) error {
 	if sess.UID() == 0 {
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrUnauthorized, "please login first")
@@ -1540,15 +1733,20 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 		}
 	}
 
+	totalTimeoutMs := req.TotalTimeoutMs
+	stepTimeoutMs := req.StepTimeoutMs
+	if req.RequireReady || totalTimeoutMs > 0 || stepTimeoutMs > 0 {
+		var tErr error
+		totalTimeoutMs, stepTimeoutMs, tErr = normalizeRoomTimeControl(totalTimeoutMs, stepTimeoutMs)
+		if tErr != nil {
+			s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, tErr.Error())
+			return nil
+		}
+	}
+
 	roomID := strings.TrimSpace(req.RoomID)
 	if roomID == "" {
-		for {
-			candidate := fmt.Sprintf("R%04d", s.nextRoomSeq.Add(1))
-			if s.reserveRoom(candidate, sess.UID()) {
-				roomID = candidate
-				break
-			}
-		}
+		roomID = s.allocateSixDigitRoomID(roomPrefixPVPCustom, sess.UID())
 	} else {
 		if !s.reserveRoom(roomID, sess.UID()) {
 			s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "room already exists")
@@ -1565,13 +1763,14 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 	}
 
 	snap, err := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
-		RoomID:        roomID,
-		MatchID:       matchID,
-		Mode:          mode,
-		RedUID:        sess.UID(),
-		RedNickname:   sess.Nickname(),
-		BlackUID:      0,
-		StepTimeoutMs: req.StepTimeoutMs,
+		RoomID:         roomID,
+		MatchID:        matchID,
+		Mode:           mode,
+		RedUID:         sess.UID(),
+		RedNickname:    sess.Nickname(),
+		BlackUID:       0,
+		StepTimeoutMs:  stepTimeoutMs,
+		TotalTimeoutMs: totalTimeoutMs,
 	})
 	if err != nil {
 		s.releaseRoomReservation(roomID)
@@ -1580,19 +1779,30 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 	}
 
 	redUser := s.users.EnsureUser(sess.UID(), sess.Nickname())
-	s.bindRoom(roomID, &roomBinding{
-		matchID:  snap.MatchID,
-		mode:     mode,
-		redUID:   snap.RedPlayer.UID,
-		blackUID: snap.BlackPlayer.UID,
-		redELO:   redUser.ELO,
-	})
+	binding := &roomBinding{
+		matchID:        snap.MatchID,
+		mode:           mode,
+		hostUID:        sess.UID(),
+		redUID:         snap.RedPlayer.UID,
+		blackUID:       snap.BlackPlayer.UID,
+		redNickname:    sess.Nickname(),
+		redELO:         redUser.ELO,
+		requireReady:   req.RequireReady,
+		inLobby:        req.RequireReady,
+		totalTimeoutMs: totalTimeoutMs,
+		stepTimeoutMs:  stepTimeoutMs,
+		roundNum:       1,
+	}
+	s.bindRoom(roomID, binding)
 	s.attachSnapshotSkins(ctx, snap)
 	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(snap, sess.UID()))
 	if err != nil {
 		return err
 	}
 	_ = sess.Send(frame)
+	if req.RequireReady {
+		s.sendRoomLobbyNotify(sess, roomID, binding, false, "")
+	}
 	return nil
 }
 
@@ -1613,6 +1823,89 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 	}
 	roomID := strings.TrimSpace(req.RoomID)
 
+	// 若该房间启用了赛前/赛后准备流程（好友建房 PVP），入座逻辑在 Gateway 准备态管理，
+	// 直到双方均点击「准备」后才向 C++ 战斗服开局计时。
+	if existingBinding := s.getRoomBinding(roomID); existingBinding != nil && existingBinding.requireReady {
+		if existingBinding.inLobby {
+			if sess.UID() == existingBinding.redUID || sess.UID() == existingBinding.blackUID {
+				snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+				if snapErr != nil || snap == nil {
+					s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+					return nil
+				}
+				s.applyLobbyGuestToSnapshot(snap, existingBinding)
+				s.attachSnapshotSkins(ctx, snap)
+				frame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(snap, sess.UID()))
+				if mErr != nil {
+					return mErr
+				}
+				_ = sess.Send(frame)
+				s.sendRoomChatHistory(sess, roomID)
+				s.sendRoomLobbyNotify(sess, roomID, existingBinding, false, "")
+				return nil
+			}
+			if existingBinding.blackUID != 0 {
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "房间已满")
+				return nil
+			}
+			guestUser := s.users.EnsureUser(sess.UID(), sess.Nickname())
+			var updated *roomBinding
+			s.roomMu.Lock()
+			cur, ok := s.rooms[roomID]
+			if !ok || cur == nil || !cur.inLobby {
+				s.roomMu.Unlock()
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+				return nil
+			}
+			if cur.blackUID != 0 && cur.blackUID != sess.UID() {
+				s.roomMu.Unlock()
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "房间已满")
+				return nil
+			}
+			cur.blackUID = sess.UID()
+			cur.blackNickname = sess.Nickname()
+			cur.blackELO = guestUser.ELO
+			cur.blackReady = false
+			s.uidRoom[sess.UID()] = roomID
+			cp := *cur
+			updated = &cp
+			s.roomMu.Unlock()
+
+			s.matchPool.Cancel(sess.UID())
+			snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+			if snapErr != nil || snap == nil {
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+				return nil
+			}
+			s.applyLobbyGuestToSnapshot(snap, updated)
+			s.attachSnapshotSkins(ctx, snap)
+			s.broadcastRoomSnapshotForRoom(ctx, roomID, sess.UID(), seq, snap)
+			s.sendRoomChatHistory(sess, roomID)
+			s.broadcastRoomLobbyNotify(roomID, updated, false, "")
+			return nil
+		}
+		if existingBinding.postGame {
+			if sess.UID() != existingBinding.redUID && sess.UID() != existingBinding.blackUID {
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "房间已满")
+				return nil
+			}
+			snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+			if snapErr != nil || snap == nil {
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+				return nil
+			}
+			s.attachSnapshotSkins(ctx, snap)
+			frame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(snap, sess.UID()))
+			if mErr != nil {
+				return mErr
+			}
+			_ = sess.Send(frame)
+			s.sendRoomChatHistory(sess, roomID)
+			s.sendRoomLobbyNotify(sess, roomID, existingBinding, false, "")
+			return nil
+		}
+	}
+
 	snap, err := s.battle.JoinRoom(ctx, roomID, sess.UID(), sess.Nickname())
 	if err != nil {
 		// 若该玩家本就在该房间内，允许以重连方式直接拉取最新快照。
@@ -1628,6 +1921,9 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 			}
 			_ = sess.Send(frame)
 			s.sendRoomChatHistory(sess, roomID)
+			if b := s.getRoomBinding(roomID); b != nil && b.requireReady {
+				s.sendRoomLobbyNotify(sess, roomID, b, false, "")
+			}
 			return nil
 		}
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, err.Error())
@@ -1642,6 +1938,192 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 	s.attachSnapshotSkins(ctx, snap)
 	s.broadcastRoomSnapshotForRoom(ctx, roomID, sess.UID(), seq, snap)
 	s.sendRoomChatHistory(sess, roomID)
+	return nil
+}
+
+func (s *Server) handleRoomConfig(_ context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	var req RoomConfigReq
+	if err := json.Unmarshal(payload, &req); err != nil {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, ErrInvalidParam, "invalid room config payload")
+		return nil
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	if roomID == "" {
+		roomID = s.roomOfUID(sess.UID())
+	}
+	if roomID == "" {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, ErrRoomNotFound, "not in any active room")
+		return nil
+	}
+
+	totalMs, stepMs, err := normalizeRoomTimeControl(req.TotalTimeoutMs, req.StepTimeoutMs)
+	if err != nil {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, ErrInvalidParam, err.Error())
+		return nil
+	}
+
+	var updated *roomBinding
+	var errCode int32
+	var errMsg string
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	switch {
+	case !ok || cur == nil || !cur.requireReady:
+		errCode, errMsg = ErrRoomNotFound, "room not found"
+	case cur.hostUID != sess.UID():
+		errCode, errMsg = ErrUnauthorized, "仅房主可修改局时和步时"
+	case !cur.inLobby && !cur.postGame:
+		errCode, errMsg = ErrInvalidParam, "对局进行中无法修改时间设置"
+	default:
+		cur.totalTimeoutMs = totalMs
+		cur.stepTimeoutMs = stepMs
+		cur.redReady = false
+		cur.blackReady = false
+		cp := *cur
+		updated = &cp
+	}
+	s.roomMu.Unlock()
+
+	if errCode != 0 {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, errCode, errMsg)
+		return nil
+	}
+	s.broadcastRoomLobbyNotify(roomID, updated, true, "房主已调整局时/步时，请重新准备")
+	return nil
+}
+
+func (s *Server) handleRoomReady(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	if s.battle == nil {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, ErrInternal, "battle backend unavailable")
+		return nil
+	}
+	var req RoomReadyReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdRoomLobbyNotify, seq, ErrInvalidParam, "invalid room ready payload")
+			return nil
+		}
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	if roomID == "" {
+		roomID = s.roomOfUID(sess.UID())
+	}
+	if roomID == "" {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, ErrRoomNotFound, "not in any active room")
+		return nil
+	}
+
+	var (
+		updated     *roomBinding
+		shouldStart bool
+		wasPostGame bool
+		errCode     int32
+		errMsg      string
+	)
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	switch {
+	case !ok || cur == nil || !cur.requireReady:
+		errCode, errMsg = ErrRoomNotFound, "room not found"
+	case !cur.inLobby && !cur.postGame:
+		errCode, errMsg = ErrInvalidParam, "对局已开始"
+	case sess.UID() != cur.redUID && sess.UID() != cur.blackUID:
+		errCode, errMsg = ErrUnauthorized, "not a member of the room"
+	default:
+		if sess.UID() == cur.redUID {
+			cur.redReady = req.Ready
+		} else {
+			cur.blackReady = req.Ready
+		}
+		if cur.redUID > 0 && cur.blackUID > 0 && cur.redReady && cur.blackReady {
+			shouldStart = true
+			wasPostGame = cur.postGame
+			if wasPostGame {
+				// 再来一局交换先后手，保证双方公平轮流执红。
+				cur.redUID, cur.blackUID = cur.blackUID, cur.redUID
+				cur.redNickname, cur.blackNickname = cur.blackNickname, cur.redNickname
+				cur.redELO, cur.blackELO = cur.blackELO, cur.redELO
+			}
+			cur.inLobby = false
+			cur.postGame = false
+			cur.redReady = false
+			cur.blackReady = false
+			cur.replayStarted = false
+			if wasPostGame {
+				cur.roundNum++
+			}
+		}
+		cp := *cur
+		updated = &cp
+	}
+	s.roomMu.Unlock()
+
+	if errCode != 0 {
+		s.sendError(sess, CmdRoomLobbyNotify, seq, errCode, errMsg)
+		return nil
+	}
+
+	if !shouldStart {
+		s.broadcastRoomLobbyNotify(roomID, updated, false, "")
+		return nil
+	}
+
+	// 双方均已准备：按房间最新局时/步时向 C++ 战斗服开局。
+	matchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
+	snap, err := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
+		RoomID:         roomID,
+		MatchID:        matchID,
+		Mode:           updated.mode,
+		RedUID:         updated.redUID,
+		RedNickname:    updated.redNickname,
+		BlackUID:       updated.blackUID,
+		BlackNickname:  updated.blackNickname,
+		StepTimeoutMs:  updated.stepTimeoutMs,
+		TotalTimeoutMs: updated.totalTimeoutMs,
+	})
+	if err != nil {
+		// 开局失败时回滚回等待态。
+		s.roomMu.Lock()
+		if cur, ok := s.rooms[roomID]; ok && cur != nil {
+			if wasPostGame {
+				cur.redUID, cur.blackUID = cur.blackUID, cur.redUID
+				cur.redNickname, cur.blackNickname = cur.blackNickname, cur.redNickname
+				cur.redELO, cur.blackELO = cur.blackELO, cur.redELO
+				if cur.roundNum > 1 {
+					cur.roundNum--
+				}
+				cur.postGame = true
+			} else {
+				cur.inLobby = true
+			}
+		}
+		s.roomMu.Unlock()
+		s.sendError(sess, CmdRoomLobbyNotify, seq, ErrInternal, err.Error())
+		return nil
+	}
+
+	s.roomMu.Lock()
+	if cur, ok := s.rooms[roomID]; ok && cur != nil {
+		cur.matchID = snap.MatchID
+		cp := *cur
+		updated = &cp
+	}
+	s.roomMu.Unlock()
+
+	if snap.State == rpc.RoomStatePlaying {
+		s.startReplayForRoom(roomID, snap)
+	}
+	s.attachSnapshotSkins(ctx, snap)
+	s.broadcastRoomSnapshotForRoom(ctx, roomID, sess.UID(), seq, snap)
+	s.broadcastRoomLobbyNotify(roomID, updated, false, "")
 	return nil
 }
 
@@ -1674,6 +2156,10 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 		return nil
 	}
 	s.ensureRoomRuntime(snap)
+	binding := s.getRoomBinding(roomID)
+	if binding != nil && binding.requireReady && binding.inLobby {
+		s.applyLobbyGuestToSnapshot(snap, binding)
+	}
 	s.attachSnapshotSkins(ctx, snap)
 	frame, err := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(snap, sess.UID()))
 	if err != nil {
@@ -1681,6 +2167,9 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 	}
 	_ = sess.Send(frame)
 	s.sendRoomChatHistory(sess, roomID)
+	if binding != nil && binding.requireReady {
+		s.sendRoomLobbyNotify(sess, roomID, binding, false, "")
+	}
 	return nil
 }
 
@@ -2536,6 +3025,23 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 
 	s.finishReplayForRoom(info, redDelta, blackDelta)
 	s.stopBotForRoom(info.RoomID)
+	var postGameBinding *roomBinding
+	s.roomMu.Lock()
+	if cur, ok := s.rooms[info.RoomID]; ok && cur != nil && cur.requireReady && !cur.isPvE {
+		cur.postGame = true
+		cur.inLobby = false
+		cur.redReady = false
+		cur.blackReady = false
+		cur.replayStarted = false
+		cp := *cur
+		postGameBinding = &cp
+	}
+	s.roomMu.Unlock()
+	if postGameBinding != nil {
+		// 好友 PVP 房间终局后保留 6 位房间与聊天记录，进入赛后复盘/再来一局阶段。
+		s.broadcastRoomLobbyNotify(info.RoomID, postGameBinding, false, "")
+		return
+	}
 	s.unbindRoom(info.RoomID)
 }
 
@@ -2592,6 +3098,9 @@ func (s *Server) snapshotForViewer(ctx context.Context, roomID string, viewerUID
 		fetched, err := s.battle.GetSnapshot(fetchCtx, roomID, viewerUID)
 		cancel()
 		if err == nil && fetched != nil {
+			if b := s.getRoomBinding(roomID); b != nil && b.requireReady && b.inLobby {
+				s.applyLobbyGuestToSnapshot(fetched, b)
+			}
 			s.attachSnapshotSkins(reqCtx, fetched)
 			snap = fetched
 		}

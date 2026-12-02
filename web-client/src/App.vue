@@ -64,6 +64,7 @@ import {
   type MatchCancelResp,
   type MatchFoundNotify,
   type MatchStartResp,
+  type RoomLobbyNotify,
   MatchType,
   type Move,
   type MoveBroadcast,
@@ -426,7 +427,6 @@ const isMatching = ref(false);
 const matchElapsedSec = ref(0);
 const matchEstimatedSec = ref(DEFAULT_MATCH_ESTIMATED_SEC);
 
-const createRoomIdInput = ref('');
 const joinRoomIdInput = ref('');
 
 interface PendingOptimisticMove {
@@ -462,6 +462,30 @@ const isAnalyzingStep = ref(false);
 const isBatchAnalyzing = ref(false);
 const analyzingStepIndex = ref<number | null>(null);
 let batchAnalyzeCancelled = false;
+
+interface TimeControlPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly desc: string;
+  readonly totalMs: number;
+  readonly stepMs: number;
+}
+
+const PVP_TIME_PRESETS: readonly TimeControlPreset[] = [
+  { id: '5m-30s', label: '快棋', desc: '5分/30秒', totalMs: 5 * 60_000, stepMs: 30_000 },
+  { id: '10m-60s', label: '标准', desc: '10分/60秒', totalMs: 10 * 60_000, stepMs: 60_000 },
+  { id: '15m-60s', label: '经典', desc: '15分/60秒', totalMs: 15 * 60_000, stepMs: 60_000 },
+  { id: '20m-90s', label: '慢棋', desc: '20分/90秒', totalMs: 20 * 60_000, stepMs: 90_000 },
+  { id: '30m-120s', label: '锦标赛', desc: '30分/120秒', totalMs: 30 * 60_000, stepMs: 120_000 },
+];
+
+const selectedPvpPresetId = ref<string>('10m-60s');
+const pvpLobbyState = ref<RoomLobbyNotify | null>(null);
+const showPostgameTimePicker = ref(false);
+const roomDialogMode = ref<'create' | 'join' | null>(null);
+const LOW_TIME_WARN_SEC = 10;
+const LOW_TIME_URGENT_SEC = 5;
+let lastCountdownTickKey = '';
 let pendingAnalyzeWaiter: {
   requestId: string;
   resolve: (res: StepAnalysis | null) => void;
@@ -1224,6 +1248,12 @@ function toggleSound(): void {
 }
 
 function toggleDrawer(tab: DrawerTab): void {
+  if (tab === 'create' || tab === 'join') {
+    activeDrawer.value = null;
+    roomDialogMode.value = roomDialogMode.value === tab ? null : tab;
+    return;
+  }
+  roomDialogMode.value = null;
   if (activeDrawer.value === tab) {
     activeDrawer.value = null;
     return;
@@ -1305,6 +1335,9 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
   }
   if (ev.key === 'Escape') {
+    if (roomDialogMode.value) {
+      roomDialogMode.value = null;
+    }
     if (leaveRoomConfirmOpen.value) {
       leaveRoomConfirmOpen.value = false;
     }
@@ -1412,17 +1445,68 @@ const isMyTurn = computed(() => {
 });
 
 const hasActiveRoom = computed(
-  () => snapshot.value !== null && snapshot.value.state !== RoomState.FINISHED,
+  () =>
+    (snapshot.value !== null && snapshot.value.state !== RoomState.FINISHED) ||
+    (pvpLobbyState.value !== null && pvpLobbyState.value.phase !== 'closed'),
 );
 
 const isPvERoom = computed(() => {
   if (!snapshot.value) return false;
   return (
     snapshot.value.room_id.startsWith('PVE-') ||
+    /^8\d{5}$/.test(snapshot.value.room_id) ||
     snapshot.value.red_player.uid < 0 ||
     snapshot.value.black_player.uid < 0
   );
 });
+
+const isPvPRoom = computed(() => {
+  if (pvpLobbyState.value && pvpLobbyState.value.phase !== 'closed') {
+    return true;
+  }
+  return Boolean(snapshot.value && !isPvERoom.value);
+});
+
+const isPvpHost = computed(
+  () => Boolean(pvpLobbyState.value && pvpLobbyState.value.host_uid === myUid.value),
+);
+
+const myPvpReady = computed(() => {
+  const lobby = pvpLobbyState.value;
+  if (!lobby) return false;
+  if (lobby.red_uid === myUid.value) return lobby.red_ready;
+  if (lobby.black_uid === myUid.value) return lobby.black_ready;
+  return false;
+});
+
+const opponentPvpReady = computed(() => {
+  const lobby = pvpLobbyState.value;
+  if (!lobby) return false;
+  if (lobby.red_uid === myUid.value) return lobby.black_ready;
+  if (lobby.black_uid === myUid.value) return lobby.red_ready;
+  return false;
+});
+
+const opponentPvpSeated = computed(() => {
+  const lobby = pvpLobbyState.value;
+  if (!lobby) return false;
+  if (lobby.red_uid === myUid.value) return lobby.black_uid > 0;
+  if (lobby.black_uid === myUid.value) return lobby.red_uid > 0;
+  return false;
+});
+
+function formatTimeControlLabel(totalMs: number, stepMs: number): string {
+  const totalMin = Math.max(1, Math.round(totalMs / 60_000));
+  const stepSec = Math.max(1, Math.round(stepMs / 1000));
+  return `局时 ${totalMin} 分钟 · 步时 ${stepSec} 秒`;
+}
+
+function getSelectedPvpPreset(): TimeControlPreset {
+  return (
+    PVP_TIME_PRESETS.find((p) => p.id === selectedPvpPresetId.value) ??
+    PVP_TIME_PRESETS[1]
+  );
+}
 
 const activePvEDifficulty = computed<AiDifficultyValue>(() => {
   if (!snapshot.value || !isPvERoom.value) {
@@ -1515,6 +1599,8 @@ interface SeatBarData {
   isTurn: boolean;
   stepLeftMs: number;
   totalLeftMs: number;
+  lowTimeSec: number | null;
+  isUrgentLowTime: boolean;
   capturedItems: CapturedItem[];
   capturedSide: SideValue;
   capturedSkinId: number;
@@ -1550,6 +1636,8 @@ function buildSeatBar(side: SideValue): SeatBarData {
       isTurn: replay.frames[replayStepIndex.value]?.turn === side,
       stepLeftMs: 0,
       totalLeftMs: 0,
+      lowTimeSec: null,
+      isUrgentLowTime: false,
       capturedItems: [],
       capturedSide,
       capturedSkinId,
@@ -1579,6 +1667,8 @@ function buildSeatBar(side: SideValue): SeatBarData {
       isTurn: false,
       stepLeftMs: 0,
       totalLeftMs: 0,
+      lowTimeSec: null,
+      isUrgentLowTime: false,
       capturedItems: [],
       capturedSide,
       capturedSkinId,
@@ -1627,21 +1717,45 @@ function buildSeatBar(side: SideValue): SeatBarData {
   const capturedSkinId =
     capturedSide === Side.RED ? redPieceSkinId.value : blackPieceSkinId.value;
 
+  const isTurn = Boolean(
+    snap && snap.state === RoomState.PLAYING && snap.current_turn === side,
+  );
+  const stepLeftMs = isRed ? redStepLeftMs.value : blackStepLeftMs.value;
+  const totalLeftMs = isRed ? redTotalLeftMs.value : blackTotalLeftMs.value;
+  let lowTimeSec: number | null = null;
+  let isUrgentLowTime = false;
+  if (isTurn && seated && !isUnlimitedGame.value) {
+    const positiveClocks = [stepLeftMs, totalLeftMs].filter((ms) => ms > 0);
+    const effectiveMs =
+      positiveClocks.length > 0 ? Math.min(...positiveClocks) : 0;
+    const sec = Math.ceil(effectiveMs / CLOCK_TICK_MS);
+    if (sec >= 1 && sec <= LOW_TIME_WARN_SEC) {
+      lowTimeSec = sec;
+      isUrgentLowTime = sec <= LOW_TIME_URGENT_SEC;
+    }
+  }
+  const lobby = pvpLobbyState.value;
+  const pvpReady = Boolean(
+    lobby &&
+      (lobby.phase === 'pregame' || lobby.phase === 'postgame') &&
+      (isRed ? lobby.red_ready : lobby.black_ready),
+  );
+
   return {
     side,
     sideLabel: isRed ? '红' : '黑',
     nickname,
     isBot,
-    isReady: false,
+    isReady: pvpReady,
     avatarUrl,
     avatarFallback,
     online: seated ? Boolean(player?.online) : false,
     seated,
-    isTurn: Boolean(
-      snap && snap.state === RoomState.PLAYING && snap.current_turn === side,
-    ),
-    stepLeftMs: isRed ? redStepLeftMs.value : blackStepLeftMs.value,
-    totalLeftMs: isRed ? redTotalLeftMs.value : blackTotalLeftMs.value,
+    isTurn,
+    stepLeftMs,
+    totalLeftMs,
+    lowTimeSec,
+    isUrgentLowTime,
     capturedItems,
     capturedSide,
     capturedSkinId,
@@ -2389,12 +2503,13 @@ function handleEnvelope(env: WsEnvelope): void {
       }
       const prevPieces = snapshot.value?.pieces ?? [];
       const prevMoveCount = snapshot.value?.move_count ?? 0;
+      const isDifferentRoom =
+        !snapshot.value || snapshot.value.room_id !== snap.room_id;
       const isNewRoom =
-        !snapshot.value ||
-        snapshot.value.room_id !== snap.room_id ||
+        isDifferentRoom ||
         (Boolean(snap.match_id) &&
-          Boolean(snapshot.value.match_id) &&
-          snapshot.value.match_id !== snap.match_id);
+          Boolean(snapshot.value?.match_id) &&
+          snapshot.value?.match_id !== snap.match_id);
       const isUndoReset =
         !isNewRoom &&
         pendingUndoRequest.value &&
@@ -2424,9 +2539,12 @@ function handleEnvelope(env: WsEnvelope): void {
         renderer?.cancelAnimations();
         lastMove.value = null;
         isCheck.value = false;
-        roomMessages.value = [];
-        unreadChatCount.value = 0;
+        if (isDifferentRoom) {
+          roomMessages.value = [];
+          unreadChatCount.value = 0;
+        }
         lastSettlement.value = null;
+        roomDialogMode.value = null;
         if (activeDrawer.value === 'create' || activeDrawer.value === 'join') {
           activeDrawer.value = null;
         }
@@ -2835,9 +2953,46 @@ function handleEnvelope(env: WsEnvelope): void {
       break;
     }
 
+    case CmdId.ROOM_LOBBY_NOTIFY: {
+      const notify = env.payload as RoomLobbyNotify;
+      if (!notify) break;
+      if (notify.phase === 'closed') {
+        pvpLobbyState.value = null;
+        showPostgameTimePicker.value = false;
+        snapshot.value = null;
+        lastSettlement.value = null;
+        roomMessages.value = [];
+        unreadChatCount.value = 0;
+        if (notify.notice) {
+          showToast(notify.notice);
+        }
+        currentView.value = 'home';
+        break;
+      }
+      pvpLobbyState.value = notify;
+      if (notify.phase === 'playing') {
+        showPostgameTimePicker.value = false;
+        lastSettlement.value = null;
+      }
+      const matchedPreset = PVP_TIME_PRESETS.find(
+        (p) =>
+          p.totalMs === notify.total_timeout_ms &&
+          p.stepMs === notify.step_timeout_ms,
+      );
+      if (matchedPreset) {
+        selectedPvpPresetId.value = matchedPreset.id;
+      }
+      if (notify.notice) {
+        showToast(notify.notice);
+      }
+      break;
+    }
+
     case CmdId.KICK_OUT_NOTIFY: {
       clearPveReadyTimer();
       pveReadyStage.value = 'none';
+      pvpLobbyState.value = null;
+      showPostgameTimePicker.value = false;
       loggedIn.value = false;
       isGuest.value = false;
       isMatching.value = false;
@@ -2905,6 +3060,9 @@ function settlePendingAuthLogin(ok: boolean): void {
 function resetBoardAndMatchState(): void {
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
+  pvpLobbyState.value = null;
+  showPostgameTimePicker.value = false;
+  lastCountdownTickKey = '';
   settlePendingRoomRestore();
   stopMatchTimer();
   stopBatchAnalysis();
@@ -3610,6 +3768,7 @@ async function handleCreateRoom(): Promise<void> {
     ensureAssetsPreloaded(undefined, handleCreateRoom),
   ]);
   if (unmounted || !authed || !assetsOk) return;
+  roomDialogMode.value = null;
   enterGameLobby();
   lastMove.value = null;
   hintMove.value = null;
@@ -3617,16 +3776,20 @@ async function handleCreateRoom(): Promise<void> {
   pendingHintContext.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
+  const preset = getSelectedPvpPreset();
   wsClient.send(CmdId.ROOM_CREATE_REQ, {
-    room_id: createRoomIdInput.value.trim() || undefined,
     mode: GameMode.JIEQI,
+    total_timeout_ms: preset.totalMs,
+    step_timeout_ms: preset.stepMs,
+    require_ready: true,
   });
 }
 
 async function handleJoinRoom(): Promise<void> {
-  const rid = joinRoomIdInput.value.trim();
-  if (!rid) {
-    showToast('请输入房间号');
+  const rid = joinRoomIdInput.value.replace(/\D+/g, '').slice(0, 6);
+  joinRoomIdInput.value = rid;
+  if (rid.length !== 6) {
+    showToast('请输入 6 位数字房间号');
     return;
   }
   const [authed, assetsOk] = await Promise.all([
@@ -3634,6 +3797,7 @@ async function handleJoinRoom(): Promise<void> {
     ensureAssetsPreloaded(undefined, handleJoinRoom),
   ]);
   if (unmounted || !authed || !assetsOk) return;
+  roomDialogMode.value = null;
   enterGameLobby();
   lastMove.value = null;
   hintMove.value = null;
@@ -3642,6 +3806,49 @@ async function handleJoinRoom(): Promise<void> {
   isCheck.value = false;
   lastSettlement.value = null;
   wsClient.send(CmdId.ROOM_JOIN_REQ, { room_id: rid });
+}
+
+function handleTogglePvpReady(): void {
+  const lobby = pvpLobbyState.value;
+  if (!lobby || !wsClient.isOpen() || !loggedIn.value) return;
+  if (lobby.phase !== 'pregame' && lobby.phase !== 'postgame') return;
+  wsClient.send(CmdId.ROOM_READY_REQ, {
+    room_id: lobby.room_id,
+    ready: !myPvpReady.value,
+  });
+}
+
+function handleSelectPvpTimePreset(preset: TimeControlPreset): void {
+  selectedPvpPresetId.value = preset.id;
+  const lobby = pvpLobbyState.value;
+  if (
+    !lobby ||
+    lobby.host_uid !== myUid.value ||
+    (lobby.phase !== 'pregame' && lobby.phase !== 'postgame')
+  ) {
+    return;
+  }
+  if (
+    lobby.total_timeout_ms === preset.totalMs &&
+    lobby.step_timeout_ms === preset.stepMs
+  ) {
+    return;
+  }
+  wsClient.send(CmdId.ROOM_CONFIG_REQ, {
+    room_id: lobby.room_id,
+    total_timeout_ms: preset.totalMs,
+    step_timeout_ms: preset.stepMs,
+  });
+}
+
+async function handleCopyRoomId(roomId: string): Promise<void> {
+  if (!roomId) return;
+  try {
+    await navigator.clipboard.writeText(roomId);
+    showToast(`已复制房间号 ${roomId}`);
+  } catch {
+    showToast(`房间号：${roomId}`);
+  }
 }
 
 function handleResign(): void {
@@ -4381,11 +4588,16 @@ onMounted(() => {
       snapshot.value.state !== RoomState.PLAYING ||
       isUnlimitedGame.value
     ) {
+      lastCountdownTickKey = '';
       return;
     }
+    let activeStepMs = 0;
+    let activeTotalMs = 0;
     if (snapshot.value.current_turn === Side.RED) {
       redStepLeftMs.value = Math.max(0, redStepLeftMs.value - CLOCK_TICK_MS);
       redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - CLOCK_TICK_MS);
+      activeStepMs = redStepLeftMs.value;
+      activeTotalMs = redTotalLeftMs.value;
     } else if (snapshot.value.current_turn === Side.BLACK) {
       blackStepLeftMs.value = Math.max(
         0,
@@ -4395,6 +4607,20 @@ onMounted(() => {
         0,
         blackTotalLeftMs.value - CLOCK_TICK_MS,
       );
+      activeStepMs = blackStepLeftMs.value;
+      activeTotalMs = blackTotalLeftMs.value;
+    }
+    const positive = [activeStepMs, activeTotalMs].filter((ms) => ms > 0);
+    const effectiveMs = positive.length > 0 ? Math.min(...positive) : 0;
+    const sec = Math.ceil(effectiveMs / CLOCK_TICK_MS);
+    if (sec >= 1 && sec <= LOW_TIME_WARN_SEC) {
+      const tickKey = `${snapshot.value.room_id}:${snapshot.value.move_count}:${snapshot.value.current_turn}:${sec}`;
+      if (tickKey !== lastCountdownTickKey) {
+        lastCountdownTickKey = tickKey;
+        soundEngine.playCountdownTick(sec <= LOW_TIME_URGENT_SEC);
+      }
+    } else {
+      lastCountdownTickKey = '';
     }
   }, CLOCK_TICK_MS);
 });
@@ -5635,26 +5861,23 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="lobbyFriendMode === 'create'" class="jieqi-friend-form">
-            <input
-              v-model="createRoomIdInput"
-              class="field-input"
-              placeholder="自定义房间号（留空自动生成）"
-              @keyup.enter="handleCreateRoom"
-            />
+            <span class="friend-auto-id-hint">系统自动生成 6 位房间号</span>
             <button
               class="solid-btn compact"
               type="button"
               :disabled="isMatching || isPreloadingAssets"
               @click="handleCreateRoom"
             >
-              创建
+              创建房间
             </button>
           </div>
           <div v-else-if="lobbyFriendMode === 'join'" class="jieqi-friend-form">
             <input
               v-model="joinRoomIdInput"
               class="field-input"
-              placeholder="输入好友分享的房间号"
+              inputmode="numeric"
+              maxlength="6"
+              placeholder="输入 6 位数字房间号"
               @keyup.enter="handleJoinRoom"
             />
             <button
@@ -5685,22 +5908,46 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Top player bar + compact mini captured pieces (ref/3.jpg) -->
-          <div class="player-bar" :class="{ active: topSeat.isTurn }">
+          <div
+            class="player-bar"
+            :class="{
+              active: topSeat.isTurn,
+              'is-low-time': topSeat.lowTimeSec !== null,
+              'is-urgent-time': topSeat.isUrgentLowTime,
+            }"
+          >
             <div class="player-left">
               <div
-                class="avatar-circle"
+                class="avatar-wrap"
                 :class="{
-                  'has-img': Boolean(topSeat.avatarUrl),
+                  'is-low-time': topSeat.lowTimeSec !== null,
+                  'is-urgent-time': topSeat.isUrgentLowTime,
                 }"
-                :data-side="topSeat.side"
               >
-                <img
-                  v-if="topSeat.avatarUrl"
-                  :src="topSeat.avatarUrl"
-                  :alt="topSeat.nickname"
-                  class="avatar-img"
-                />
-                <template v-else>{{ topSeat.avatarFallback }}</template>
+                <div
+                  class="avatar-circle"
+                  :class="{
+                    'has-img': Boolean(topSeat.avatarUrl),
+                  }"
+                  :data-side="topSeat.side"
+                >
+                  <img
+                    v-if="topSeat.avatarUrl"
+                    :src="topSeat.avatarUrl"
+                    :alt="topSeat.nickname"
+                    class="avatar-img"
+                  />
+                  <template v-else>{{ topSeat.avatarFallback }}</template>
+                </div>
+                <span
+                  v-if="topSeat.lowTimeSec !== null"
+                  :key="`top-cd-${topSeat.lowTimeSec}`"
+                  class="avatar-countdown-badge"
+                  :class="{ urgent: topSeat.isUrgentLowTime }"
+                  aria-live="polite"
+                >
+                  {{ topSeat.lowTimeSec }}
+                </span>
               </div>
               <div class="player-info">
                 <div class="player-name-row">
@@ -5710,6 +5957,12 @@ onBeforeUnmount(() => {
                     class="presence-dot"
                     :class="{ online: topSeat.online }"
                   />
+                  <span
+                    v-if="topSeat.isReady && pvpLobbyState?.phase === 'postgame'"
+                    class="seat-ready-pill"
+                  >
+                    已准备
+                  </span>
                 </div>
                 <div class="captured-strip">
                   <img
@@ -5740,6 +5993,10 @@ onBeforeUnmount(() => {
             <div
               v-if="snapshot && topSeat.seated && !isUnlimitedGame"
               class="clock-area"
+              :class="{
+                'is-low-time': topSeat.lowTimeSec !== null,
+                'is-urgent-time': topSeat.isUrgentLowTime,
+              }"
             >
               <span class="clock-text">
                 {{ formatMs(topSeat.stepLeftMs) }} ·
@@ -5823,25 +6080,159 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </Transition>
+
+            <!-- Tiantian-Xiangqi style PVP Pre-Game Ready Overlay -->
+            <Transition name="ready-fade">
+              <div
+                v-if="pvpLobbyState && pvpLobbyState.phase === 'pregame' && !activeReplay"
+                class="pve-ready-overlay pvp-ready-overlay"
+                role="dialog"
+                aria-label="好友对战准备"
+              >
+                <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
+                  <Transition name="stamp-slam">
+                    <div
+                      v-if="opponentPvpReady"
+                      class="pve-ready-stamp"
+                      aria-label="对手已准备"
+                    >
+                      <span>已准备</span>
+                    </div>
+                  </Transition>
+                </div>
+
+                <div class="pve-ready-card pvp-ready-card">
+                  <div class="pve-ready-title-wrap">
+                    <span class="pve-ready-title-diamond" aria-hidden="true" />
+                    <span class="pve-ready-title">好友对战</span>
+                    <span class="pve-ready-title-diamond" aria-hidden="true" />
+                  </div>
+
+                  <div class="pvp-room-code-row">
+                    <span class="pvp-room-code-label">房间号</span>
+                    <strong class="pvp-room-code-value">{{ pvpLobbyState.room_id }}</strong>
+                    <button
+                      class="pvp-copy-btn"
+                      type="button"
+                      @click="handleCopyRoomId(pvpLobbyState.room_id)"
+                    >
+                      复制
+                    </button>
+                  </div>
+
+                  <div class="pvp-time-summary">
+                    {{
+                      formatTimeControlLabel(
+                        pvpLobbyState.total_timeout_ms,
+                        pvpLobbyState.step_timeout_ms,
+                      )
+                    }}
+                  </div>
+
+                  <div
+                    v-if="isPvpHost"
+                    class="pvp-preset-grid"
+                    role="group"
+                    aria-label="局时步时预设"
+                  >
+                    <button
+                      v-for="preset in PVP_TIME_PRESETS"
+                      :key="preset.id"
+                      type="button"
+                      class="pvp-preset-chip"
+                      :class="{
+                        active:
+                          pvpLobbyState.total_timeout_ms === preset.totalMs &&
+                          pvpLobbyState.step_timeout_ms === preset.stepMs,
+                      }"
+                      @click="handleSelectPvpTimePreset(preset)"
+                    >
+                      <span>{{ preset.label }}</span>
+                      <small>{{ preset.desc }}</small>
+                    </button>
+                  </div>
+                  <div v-else class="pvp-guest-hint">
+                    由房主调整局时与步时
+                  </div>
+
+                  <div v-if="!opponentPvpSeated" class="pvp-wait-hint">
+                    等待好友输入房间号加入…
+                  </div>
+                </div>
+
+                <div class="pve-ready-actions">
+                  <button
+                    class="pve-ready-btn start"
+                    type="button"
+                    @click="handleTogglePvpReady"
+                  >
+                    {{ myPvpReady ? '取消准备' : '开始' }}
+                  </button>
+                  <button
+                    class="pve-ready-btn back"
+                    type="button"
+                    @click="handleLeaveRoomClick"
+                  >
+                    退出房间
+                  </button>
+                </div>
+
+                <div class="pve-ready-stamp-slot">
+                  <Transition name="stamp-slam">
+                    <div
+                      v-if="myPvpReady"
+                      class="pve-ready-stamp"
+                      aria-live="polite"
+                    >
+                      <span>已准备</span>
+                    </div>
+                  </Transition>
+                </div>
+              </div>
+            </Transition>
           </div>
 
           <!-- Bottom player bar + compact mini captured pieces (ref/3.jpg) -->
-          <div class="player-bar" :class="{ active: bottomSeat.isTurn }">
+          <div
+            class="player-bar"
+            :class="{
+              active: bottomSeat.isTurn,
+              'is-low-time': bottomSeat.lowTimeSec !== null,
+              'is-urgent-time': bottomSeat.isUrgentLowTime,
+            }"
+          >
             <div class="player-left">
               <div
-                class="avatar-circle"
+                class="avatar-wrap"
                 :class="{
-                  'has-img': Boolean(bottomSeat.avatarUrl),
+                  'is-low-time': bottomSeat.lowTimeSec !== null,
+                  'is-urgent-time': bottomSeat.isUrgentLowTime,
                 }"
-                :data-side="bottomSeat.side"
               >
-                <img
-                  v-if="bottomSeat.avatarUrl"
-                  :src="bottomSeat.avatarUrl"
-                  :alt="bottomSeat.nickname"
-                  class="avatar-img"
-                />
-                <template v-else>{{ bottomSeat.avatarFallback }}</template>
+                <div
+                  class="avatar-circle"
+                  :class="{
+                    'has-img': Boolean(bottomSeat.avatarUrl),
+                  }"
+                  :data-side="bottomSeat.side"
+                >
+                  <img
+                    v-if="bottomSeat.avatarUrl"
+                    :src="bottomSeat.avatarUrl"
+                    :alt="bottomSeat.nickname"
+                    class="avatar-img"
+                  />
+                  <template v-else>{{ bottomSeat.avatarFallback }}</template>
+                </div>
+                <span
+                  v-if="bottomSeat.lowTimeSec !== null"
+                  :key="`bot-cd-${bottomSeat.lowTimeSec}`"
+                  class="avatar-countdown-badge"
+                  :class="{ urgent: bottomSeat.isUrgentLowTime }"
+                  aria-live="polite"
+                >
+                  {{ bottomSeat.lowTimeSec }}
+                </span>
               </div>
               <div class="player-info">
                 <div class="player-name-row">
@@ -5851,6 +6242,12 @@ onBeforeUnmount(() => {
                     class="presence-dot"
                     :class="{ online: bottomSeat.online }"
                   />
+                  <span
+                    v-if="bottomSeat.isReady && pvpLobbyState?.phase === 'postgame'"
+                    class="seat-ready-pill"
+                  >
+                    已准备
+                  </span>
                 </div>
                 <div class="captured-strip">
                   <img
@@ -5881,11 +6278,85 @@ onBeforeUnmount(() => {
             <div
               v-if="snapshot && bottomSeat.seated && !isUnlimitedGame"
               class="clock-area"
+              :class="{
+                'is-low-time': bottomSeat.lowTimeSec !== null,
+                'is-urgent-time': bottomSeat.isUrgentLowTime,
+              }"
             >
               <span class="clock-text">
                 {{ formatMs(bottomSeat.stepLeftMs) }} ·
                 {{ formatMs(bottomSeat.totalLeftMs) }}
               </span>
+            </div>
+          </div>
+
+          <!-- Non-blocking PVP Post-Game Rematch Bar (keeps final checkmate board visible) -->
+          <div
+            v-if="pvpLobbyState && pvpLobbyState.phase === 'postgame' && !activeReplay"
+            class="pvp-postgame-bar"
+            role="region"
+            aria-label="对局结束操作栏"
+          >
+            <div class="pvp-postgame-top">
+              <div class="pvp-postgame-status">
+                <span class="pvp-postgame-badge">{{ boardStatusText || '对局结束' }}</span>
+                <span class="pvp-postgame-meta">
+                  房号 {{ pvpLobbyState.room_id }} ·
+                  {{
+                    formatTimeControlLabel(
+                      pvpLobbyState.total_timeout_ms,
+                      pvpLobbyState.step_timeout_ms,
+                    )
+                  }}
+                </span>
+                <span v-if="opponentPvpReady" class="pvp-postgame-opp-ready">
+                  对手已准备，等你再来一局
+                </span>
+              </div>
+              <div class="pvp-postgame-actions">
+                <button
+                  class="solid-btn compact"
+                  type="button"
+                  @click="handleTogglePvpReady"
+                >
+                  {{ myPvpReady ? '已准备（取消）' : '再来一局' }}
+                </button>
+                <button
+                  v-if="isPvpHost"
+                  class="ghost-btn"
+                  type="button"
+                  @click="showPostgameTimePicker = !showPostgameTimePicker"
+                >
+                  调时设置
+                </button>
+                <button
+                  class="ghost-btn"
+                  type="button"
+                  @click="handleLeaveRoomClick"
+                >
+                  退出房间
+                </button>
+              </div>
+            </div>
+            <div
+              v-if="isPvpHost && showPostgameTimePicker"
+              class="pvp-postgame-presets"
+            >
+              <button
+                v-for="preset in PVP_TIME_PRESETS"
+                :key="`pg-${preset.id}`"
+                type="button"
+                class="pvp-preset-chip compact"
+                :class="{
+                  active:
+                    pvpLobbyState.total_timeout_ms === preset.totalMs &&
+                    pvpLobbyState.step_timeout_ms === preset.stepMs,
+                }"
+                @click="handleSelectPvpTimePreset(preset)"
+              >
+                <span>{{ preset.label }}</span>
+                <small>{{ preset.desc }}</small>
+              </button>
             </div>
           </div>
 
@@ -6033,65 +6504,67 @@ onBeforeUnmount(() => {
 
         <!-- Dedicated minimalist action column flush to the right of the board -->
         <aside class="board-toolbar" aria-label="对局功能栏">
-          <div class="difficulty-group" role="group" aria-label="难度选择">
-            <span class="toolbar-group-label">难度</span>
+          <template v-if="!isPvPRoom">
+            <div class="difficulty-group" role="group" aria-label="难度选择">
+              <span class="toolbar-group-label">难度</span>
+              <button
+                v-for="opt in AI_DIFFICULTY_OPTIONS"
+                :key="opt.value"
+                class="diff-pill"
+                :class="{ active: selectedAiDifficulty === opt.value }"
+                @click="selectedAiDifficulty = opt.value"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+
+            <div class="toolbar-divider" />
+
+            <div class="difficulty-group" role="group" aria-label="执子选择">
+              <span class="toolbar-group-label">执子</span>
+              <button
+                class="diff-pill"
+                :class="{ active: preferredPvESide === Side.RED }"
+                type="button"
+                title="下次新对局执红先手"
+                @click="selectPreferredSide(Side.RED)"
+              >
+                执红
+              </button>
+              <button
+                class="diff-pill"
+                :class="{ active: preferredPvESide === Side.BLACK }"
+                type="button"
+                title="下次新对局执黑后手"
+                @click="selectPreferredSide(Side.BLACK)"
+              >
+                执黑
+              </button>
+            </div>
+
+            <div class="toolbar-divider" />
+
             <button
-              v-for="opt in AI_DIFFICULTY_OPTIONS"
-              :key="opt.value"
-              class="diff-pill"
-              :class="{ active: selectedAiDifficulty === opt.value }"
-              @click="selectedAiDifficulty = opt.value"
+              class="tool-btn"
+              :disabled="isMatching"
+              title="按当前难度与执子设置开始新的人机对局"
+              @click="handleNewPvEGame"
             >
-              {{ opt.label }}
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <circle cx="12" cy="12" r="9" />
+                <line x1="12" y1="8" x2="12" y2="16" />
+                <line x1="8" y1="12" x2="16" y2="12" />
+              </svg>
+              <span>新对局</span>
             </button>
-          </div>
-
-          <div class="toolbar-divider" />
-
-          <div class="difficulty-group" role="group" aria-label="执子选择">
-            <span class="toolbar-group-label">执子</span>
-            <button
-              class="diff-pill"
-              :class="{ active: preferredPvESide === Side.RED }"
-              type="button"
-              title="下次新对局执红先手"
-              @click="selectPreferredSide(Side.RED)"
-            >
-              执红
-            </button>
-            <button
-              class="diff-pill"
-              :class="{ active: preferredPvESide === Side.BLACK }"
-              type="button"
-              title="下次新对局执黑后手"
-              @click="selectPreferredSide(Side.BLACK)"
-            >
-              执黑
-            </button>
-          </div>
-
-          <div class="toolbar-divider" />
-
-          <button
-            class="tool-btn"
-            :disabled="isMatching"
-            title="按当前难度与执子设置开始新的人机对局"
-            @click="handleNewPvEGame"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <circle cx="12" cy="12" r="9" />
-              <line x1="12" y1="8" x2="12" y2="16" />
-              <line x1="8" y1="12" x2="16" y2="12" />
-            </svg>
-            <span>新对局</span>
-          </button>
+          </template>
 
           <button
             class="tool-btn"
@@ -6099,7 +6572,7 @@ onBeforeUnmount(() => {
             :title="
               isPvERoom && !isUndoSupportedForRoom
                 ? '进阶与大师难度不支持悔棋'
-                : '人机悔棋（本局结算积分减半）'
+                : '悔棋'
             "
             @click="handleUndo"
           >
@@ -6117,7 +6590,7 @@ onBeforeUnmount(() => {
             <span>悔棋</span>
           </button>
 
-          <div ref="aiSkinPickerRef" class="ai-skin-wrap">
+          <div v-if="!isPvPRoom" ref="aiSkinPickerRef" class="ai-skin-wrap">
             <button
               class="tool-btn"
               :class="{ active: showAiSkinPicker }"
@@ -6564,7 +7037,7 @@ onBeforeUnmount(() => {
     >
       <button
         class="rail-item"
-        :class="{ active: activeDrawer === 'create' }"
+        :class="{ active: roomDialogMode === 'create' }"
         @click="toggleDrawer('create')"
       >
         <svg
@@ -6584,7 +7057,7 @@ onBeforeUnmount(() => {
 
       <button
         class="rail-item"
-        :class="{ active: activeDrawer === 'join' }"
+        :class="{ active: roomDialogMode === 'join' }"
         @click="toggleDrawer('join')"
       >
         <svg
@@ -6684,22 +7157,113 @@ onBeforeUnmount(() => {
       </button>
     </nav>
 
+    <!-- Compact centered floating dialogs ("小方框") for Create / Join Room -->
+    <Transition name="modal-fade">
+      <div
+        v-if="roomDialogMode && !isFullscreen"
+        class="room-dialog-backdrop"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="roomDialogMode === 'create' ? '创建好友房间' : '加入好友房间'"
+        @click.self="roomDialogMode = null"
+      >
+        <div class="room-dialog-card">
+          <div class="room-dialog-header">
+            <span class="room-dialog-title">
+              {{ roomDialogMode === 'create' ? '创建好友房间' : '加入好友房间' }}
+            </span>
+            <button
+              class="drawer-close"
+              type="button"
+              aria-label="关闭弹窗"
+              @click="roomDialogMode = null"
+            >
+              ×
+            </button>
+          </div>
+
+          <div v-if="roomDialogMode === 'create'" class="room-dialog-body">
+            <p class="room-dialog-desc">
+              系统将自动生成 6 位数字房间号，建房后可在房间内随时调整局时与步时。
+            </p>
+            <div class="room-dialog-presets" role="group" aria-label="局时步时预设">
+              <button
+                v-for="preset in PVP_TIME_PRESETS"
+                :key="`dlg-${preset.id}`"
+                type="button"
+                class="room-dialog-preset-btn"
+                :class="{ active: selectedPvpPresetId === preset.id }"
+                @click="selectedPvpPresetId = preset.id"
+              >
+                <span>{{ preset.label }}</span>
+                <small>{{ preset.desc }}</small>
+              </button>
+            </div>
+            <div class="room-dialog-actions">
+              <button
+                class="ghost-btn"
+                type="button"
+                @click="roomDialogMode = null"
+              >
+                取消
+              </button>
+              <button
+                class="solid-btn"
+                type="button"
+                :disabled="isMatching || isPreloadingAssets"
+                @click="handleCreateRoom"
+              >
+                创建房间
+              </button>
+            </div>
+          </div>
+
+          <div v-else class="room-dialog-body">
+            <p class="room-dialog-desc">
+              输入好友分享的 6 位数字房间号即可进入对局房间。
+            </p>
+            <input
+              v-model="joinRoomIdInput"
+              class="field-input room-code-input"
+              inputmode="numeric"
+              maxlength="6"
+              placeholder="输入 6 位房间号"
+              @keyup.enter="handleJoinRoom"
+            />
+            <div class="room-dialog-actions">
+              <button
+                class="ghost-btn"
+                type="button"
+                @click="roomDialogMode = null"
+              >
+                取消
+              </button>
+              <button
+                class="solid-btn"
+                type="button"
+                :disabled="isMatching || isPreloadingAssets"
+                @click="handleJoinRoom"
+              >
+                加入房间
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
     <!-- Restrained translucent side drawer -->
     <aside v-if="activeDrawer && !isFullscreen" class="side-drawer">
       <div class="drawer-header">
         <span class="drawer-title">
           {{
-            activeDrawer === 'create'
-              ? '创建房间'
-              : activeDrawer === 'join'
-                ? '加入房间'
-                : activeDrawer === 'rank'
-                  ? '棋力排行'
-                  : activeDrawer === 'replay'
-                    ? '复盘分析'
-                    : activeDrawer === 'backpack'
-                      ? '我的背包'
-                      : '积分商城'
+            activeDrawer === 'rank'
+              ? '棋力排行'
+              : activeDrawer === 'replay'
+                ? '复盘分析'
+                : activeDrawer === 'backpack'
+                  ? '我的背包'
+                  : '积分商城'
           }}
         </span>
         <button
@@ -6711,50 +7275,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- Create room drawer -->
-      <div v-if="activeDrawer === 'create'" class="drawer-body">
-        <p class="drawer-desc">
-          创建手动对局房间（执红先手），将房间号发给好友即可对弈。
-        </p>
-        <div class="form-stack">
-          <input
-            v-model="createRoomIdInput"
-            class="field-input"
-            placeholder="房间号（留空自动生成）"
-            @keyup.enter="handleCreateRoom"
-          />
-          <button
-            class="solid-btn"
-            :disabled="isMatching"
-            @click="handleCreateRoom"
-          >
-            创建房间
-          </button>
-        </div>
-      </div>
-
-      <!-- Join room drawer -->
-      <div v-else-if="activeDrawer === 'join'" class="drawer-body">
-        <p class="drawer-desc">输入好友分享的房间号加入对局（执黑后手）。</p>
-        <div class="form-stack">
-          <input
-            v-model="joinRoomIdInput"
-            class="field-input"
-            placeholder="输入房间号"
-            @keyup.enter="handleJoinRoom"
-          />
-          <button
-            class="solid-btn"
-            :disabled="isMatching"
-            @click="handleJoinRoom"
-          >
-            加入房间
-          </button>
-        </div>
-      </div>
-
       <!-- Leaderboard drawer -->
-      <div v-else-if="activeDrawer === 'rank'" class="drawer-body">
+      <div v-if="activeDrawer === 'rank'" class="drawer-body">
         <div class="drawer-toolbar">
           <span class="muted-text">
             {{ selfRank > 0 ? `我的排名：第 ${selfRank} 名` : '实时榜单' }}
@@ -12329,6 +12851,414 @@ onBeforeUnmount(() => {
 @media (max-width: 480px) {
   .auth-card {
     padding: 20px 18px 18px;
+  }
+}
+
+/* Batch L: Compact Create/Join Room Modal Dialogs ("小方框") */
+.friend-auto-id-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.room-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 125;
+  background: rgba(8, 10, 14, 0.52);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.room-dialog-card {
+  width: min(356px, 92vw);
+  border-radius: 14px;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 20px 54px rgba(0, 0, 0, 0.42);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+.room-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.room-dialog-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.room-dialog-body {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.room-dialog-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.room-dialog-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.room-dialog-preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 7px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.room-dialog-preset-btn small {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.room-dialog-preset-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.room-dialog-preset-btn.active {
+  border-color: var(--check-accent);
+  background: rgba(201, 88, 79, 0.14);
+}
+
+.room-code-input {
+  text-align: center;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.24em;
+  font-variant-numeric: tabular-nums;
+  height: 44px;
+}
+
+.room-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* Batch L: PVP Pre-Game Ready Overlay additions */
+.pvp-ready-card {
+  width: min(86%, 340px);
+  padding: 14px 16px 12px;
+}
+
+.pvp-room-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 6px 0 4px;
+}
+
+.pvp-room-code-label {
+  font-size: 12px;
+  color: #6b533b;
+}
+
+.pvp-room-code-value {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  font-variant-numeric: tabular-nums;
+  color: #3a2414;
+}
+
+.pvp-copy-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(139, 69, 45, 0.36);
+  background: rgba(196, 61, 47, 0.1);
+  color: #9b2c20;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.pvp-copy-btn:hover {
+  background: rgba(196, 61, 47, 0.2);
+}
+
+.pvp-time-summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #4f3824;
+  text-align: center;
+  margin-bottom: 6px;
+}
+
+.pvp-preset-grid {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+
+.pvp-preset-chip {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(112, 82, 54, 0.28);
+  background: rgba(255, 252, 245, 0.65);
+  color: #4b3522;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.pvp-preset-chip small {
+  font-size: 9.5px;
+  font-weight: 400;
+  opacity: 0.85;
+}
+
+.pvp-preset-chip:hover {
+  background: rgba(255, 252, 245, 0.92);
+  border-color: rgba(155, 44, 32, 0.45);
+}
+
+.pvp-preset-chip.active {
+  background: #b8372a;
+  border-color: #9b2c20;
+  color: #fffaf2;
+}
+
+.pvp-guest-hint,
+.pvp-wait-hint {
+  font-size: 11.5px;
+  color: #7c5e42;
+  text-align: center;
+  margin-top: 2px;
+}
+
+/* Batch L: Non-blocking PVP Post-Game Rematch Bar */
+.pvp-postgame-bar {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pvp-postgame-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pvp-postgame-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pvp-postgame-badge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(201, 88, 79, 0.18);
+  border: 1px solid rgba(201, 88, 79, 0.42);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pvp-postgame-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.pvp-postgame-opp-ready {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #22c55e;
+}
+
+.app-root[data-theme='light'] .pvp-postgame-opp-ready {
+  color: #15803d;
+}
+
+.pvp-postgame-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pvp-postgame-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.pvp-preset-chip.compact {
+  background: var(--bg-input);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.pvp-preset-chip.compact.active {
+  background: #b8372a;
+  border-color: #9b2c20;
+  color: #ffffff;
+}
+
+/* Batch L: Tiantian-Xiangqi Low-Time Avatar Countdown Animation */
+.avatar-wrap {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.avatar-wrap.is-low-time::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 2px solid #ef4444;
+  box-shadow: 0 0 12px rgba(239, 68, 68, 0.72);
+  pointer-events: none;
+  animation: avatar-low-time-ring 1s ease-out infinite;
+}
+
+.avatar-wrap.is-urgent-time::after {
+  border-width: 2.5px;
+  border-color: #ff2e2e;
+  box-shadow: 0 0 16px rgba(255, 46, 46, 0.92);
+  animation-duration: 0.65s;
+}
+
+.avatar-countdown-badge {
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  background: rgba(185, 28, 28, 0.84);
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85), 0 0 14px rgba(239, 68, 68, 0.85);
+  pointer-events: none;
+  animation: avatar-countdown-pop 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.avatar-countdown-badge.urgent {
+  background: rgba(220, 38, 38, 0.94);
+  font-size: 18px;
+}
+
+.clock-area.is-low-time {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.2);
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  color: #fecaca;
+  font-weight: 700;
+  animation: clock-low-pulse 1s ease-in-out infinite;
+}
+
+.app-root[data-theme='light'] .clock-area.is-low-time {
+  background: rgba(220, 38, 38, 0.14);
+  color: #b91c1c;
+}
+
+.clock-area.is-urgent-time {
+  animation-duration: 0.6s;
+}
+
+@keyframes avatar-low-time-ring {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.95;
+  }
+  70% {
+    transform: scale(1.24);
+    opacity: 0.15;
+  }
+  100% {
+    transform: scale(1.28);
+    opacity: 0;
+  }
+}
+
+@keyframes avatar-countdown-pop {
+  0% {
+    transform: scale(1.38);
+    opacity: 0.72;
+  }
+  65% {
+    transform: scale(0.95);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes clock-low-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 10px 2px rgba(239, 68, 68, 0.55);
   }
 }
 </style>

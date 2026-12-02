@@ -89,6 +89,12 @@ const (
 	CmdUseItemResp uint32 = 320
 	// CmdAnalyzeCancelReq 取消当前进行中的复盘局面 AI 分析任务。
 	CmdAnalyzeCancelReq uint32 = 321
+	// CmdRoomReadyReq 切换 PVP 房间准备状态（赛前准备或终局再来一局）。
+	CmdRoomReadyReq uint32 = 322
+	// CmdRoomConfigReq 房主在非对局阶段修改房间局时/步时配置。
+	CmdRoomConfigReq uint32 = 323
+	// CmdRoomLobbyNotify 推送 PVP 房间准备态、局时/步时配置与阶段变化。
+	CmdRoomLobbyNotify uint32 = 324
 
 	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
 	CmdShopListReq uint32 = 401
@@ -299,9 +305,42 @@ type LeaderboardResp struct {
 
 // RoomCreateReq 表示手动创建房间请求。
 type RoomCreateReq struct {
-	RoomID        string       `json:"room_id,omitempty"`
-	Mode          rpc.GameMode `json:"mode,omitempty"`
-	StepTimeoutMs int64        `json:"step_timeout_ms,omitempty"`
+	RoomID         string       `json:"room_id,omitempty"`
+	Mode           rpc.GameMode `json:"mode,omitempty"`
+	StepTimeoutMs  int64        `json:"step_timeout_ms,omitempty"`
+	TotalTimeoutMs int64        `json:"total_timeout_ms,omitempty"`
+	RequireReady   bool         `json:"require_ready,omitempty"`
+}
+
+// RoomReadyReq 表示 PVP 房间内玩家切换准备状态请求（赛前准备或终局再来一局）。
+type RoomReadyReq struct {
+	RoomID string `json:"room_id,omitempty"`
+	Ready  bool   `json:"ready"`
+}
+
+// RoomConfigReq 表示房主在非对局阶段调整房间局时与步时请求。
+type RoomConfigReq struct {
+	RoomID         string `json:"room_id,omitempty"`
+	TotalTimeoutMs int64  `json:"total_timeout_ms"`
+	StepTimeoutMs  int64  `json:"step_timeout_ms"`
+}
+
+// RoomLobbyNotify 表示 PVP 房间赛前/赛后准备态与时间配置的同步推送。
+type RoomLobbyNotify struct {
+	RoomID         string `json:"room_id"`
+	HostUID        int64  `json:"host_uid"`
+	RedUID         int64  `json:"red_uid"`
+	RedNickname    string `json:"red_nickname,omitempty"`
+	RedReady       bool   `json:"red_ready"`
+	BlackUID       int64  `json:"black_uid"`
+	BlackNickname  string `json:"black_nickname,omitempty"`
+	BlackReady     bool   `json:"black_ready"`
+	TotalTimeoutMs int64  `json:"total_timeout_ms"`
+	StepTimeoutMs  int64  `json:"step_timeout_ms"`
+	Phase          string `json:"phase"`
+	RoundNum       int32  `json:"round_num"`
+	ConfigChanged  bool   `json:"config_changed,omitempty"`
+	Notice         string `json:"notice,omitempty"`
 }
 
 // RoomJoinReq 表示手动加入房间请求。

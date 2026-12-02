@@ -3040,3 +3040,239 @@ func TestGatewayAnalyzeCancelAbortsInflightAI(t *testing.T) {
 		t.Fatalf("unexpected next analyze resp: %+v", resp)
 	}
 }
+
+func isSixDigitWithPrefix(roomID string, prefix byte) bool {
+	if len(roomID) != 6 || roomID[0] != prefix {
+		return false
+	}
+	for i := 0; i < len(roomID); i++ {
+		if roomID[i] < '0' || roomID[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func TestGatewaySixDigitRoomIDAllocation(t *testing.T) {
+	_, _, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	if env := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "六位房号测试"}); env.Code != ErrOK {
+		t.Fatalf("login failed: %+v", env)
+	}
+
+	// 1. 好友建房 PVP 必须分配 1xxxxx 6位纯数字房号。
+	createEnv := wsSendAndRead(t, conn, CmdRoomCreateReq, 2, RoomCreateReq{RequireReady: true})
+	if createEnv.Cmd != CmdRoomSnapshotNotify || createEnv.Code != ErrOK {
+		t.Fatalf("create pvp room failed: %+v", createEnv)
+	}
+	var pvpSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &pvpSnap)
+	if !isSixDigitWithPrefix(pvpSnap.RoomID, '1') {
+		t.Fatalf("pvp room_id = %q, want 6-digit starting with '1'", pvpSnap.RoomID)
+	}
+	_ = wsReadEnv(t, conn) // CmdRoomLobbyNotify
+
+	// 退出好友房，再开启人机房。
+	leaveEnv := wsSendAndRead(t, conn, CmdLeaveRoomReq, 3, LeaveRoomReq{RoomID: pvpSnap.RoomID})
+	if leaveEnv.Cmd != CmdLeaveRoomResp || leaveEnv.Code != ErrOK {
+		t.Fatalf("leave pvp room failed: %+v", leaveEnv)
+	}
+
+	// 2. 人机对弈必须分配 8xxxxx 6位纯数字房号。
+	_ = wsSendAndRead(t, conn, CmdMatchStartReq, 4, MatchStartReq{
+		Mode:         rpc.GameModeJieqi,
+		MatchType:    MatchTypePvEAI,
+		AIDifficulty: rpc.AIDifficultyEasy,
+	})
+	foundEnv := wsReadEnv(t, conn)
+	if foundEnv.Cmd != CmdMatchFoundNotify {
+		t.Fatalf("expected MatchFoundNotify, got %+v", foundEnv)
+	}
+	var mf MatchFoundNotify
+	_ = json.Unmarshal(foundEnv.Payload, &mf)
+	if !isSixDigitWithPrefix(mf.RoomID, '8') {
+		t.Fatalf("pve room_id = %q, want 6-digit starting with '8'", mf.RoomID)
+	}
+}
+
+func TestGatewayPVPLobbyReadyConfigAndRematchFlow(t *testing.T) {
+	_, _, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	hostConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	defer hostConn.Close()
+
+	guestConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial guest: %v", err)
+	}
+	defer guestConn.Close()
+
+	hostLoginEnv := wsSendAndRead(t, hostConn, CmdLoginReq, 1, LoginReq{Nickname: "房主甲"})
+	var hostLogin LoginResp
+	_ = json.Unmarshal(hostLoginEnv.Payload, &hostLogin)
+
+	guestLoginEnv := wsSendAndRead(t, guestConn, CmdLoginReq, 1, LoginReq{Nickname: "好友乙"})
+	var guestLogin LoginResp
+	_ = json.Unmarshal(guestLoginEnv.Payload, &guestLogin)
+
+	// 1. 房主建房（RequireReady=true），收到 6 位房号与 pregame 准备态通知。
+	createSnapEnv := wsSendAndRead(t, hostConn, CmdRoomCreateReq, 2, RoomCreateReq{
+		RequireReady:   true,
+		TotalTimeoutMs: 10 * 60 * 1000,
+		StepTimeoutMs:  60 * 1000,
+	})
+	if createSnapEnv.Cmd != CmdRoomSnapshotNotify || createSnapEnv.Code != ErrOK {
+		t.Fatalf("host create failed: %+v", createSnapEnv)
+	}
+	var initSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(createSnapEnv.Payload, &initSnap)
+	roomID := initSnap.RoomID
+	if !isSixDigitWithPrefix(roomID, '1') {
+		t.Fatalf("roomID = %q, want 1xxxxx", roomID)
+	}
+	lobbyEnv1 := wsReadEnv(t, hostConn)
+	if lobbyEnv1.Cmd != CmdRoomLobbyNotify {
+		t.Fatalf("expected RoomLobbyNotify after create, got %+v", lobbyEnv1)
+	}
+	var lobby1 RoomLobbyNotify
+	_ = json.Unmarshal(lobbyEnv1.Payload, &lobby1)
+	if lobby1.Phase != "pregame" || lobby1.HostUID != hostLogin.UID {
+		t.Fatalf("unexpected lobby1: %+v", lobby1)
+	}
+
+	// 2. 好友输入 6 位房号加入，此时仍在 pregame，不会直接开局计时。
+	joinSnapEnv := wsSendAndRead(t, guestConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: roomID})
+	if joinSnapEnv.Cmd != CmdRoomSnapshotNotify || joinSnapEnv.Code != ErrOK {
+		t.Fatalf("guest join failed: %+v", joinSnapEnv)
+	}
+	var guestJoinSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(joinSnapEnv.Payload, &guestJoinSnap)
+	if guestJoinSnap.State != rpc.RoomStateWaiting {
+		t.Fatalf("guest join state = %d, want RoomStateWaiting", guestJoinSnap.State)
+	}
+	guestLobbyJoin := wsReadEnv(t, guestConn)
+	if guestLobbyJoin.Cmd != CmdRoomLobbyNotify {
+		t.Fatalf("expected guest RoomLobbyNotify, got %+v", guestLobbyJoin)
+	}
+	// 消费房主收到的更新快照和准备态通知。
+	_ = wsReadEnv(t, hostConn) // RoomSnapshotNotify
+	_ = wsReadEnv(t, hostConn) // RoomLobbyNotify
+
+	// 3. 好友先点击准备 -> BlackReady=true。
+	guestReadyEnv := wsSendAndRead(t, guestConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	if guestReadyEnv.Cmd != CmdRoomLobbyNotify || guestReadyEnv.Code != ErrOK {
+		t.Fatalf("guest ready failed: %+v", guestReadyEnv)
+	}
+	var afterGuestReady RoomLobbyNotify
+	_ = json.Unmarshal(guestReadyEnv.Payload, &afterGuestReady)
+	if !afterGuestReady.BlackReady || afterGuestReady.RedReady {
+		t.Fatalf("unexpected ready state: %+v", afterGuestReady)
+	}
+	_ = wsReadEnv(t, hostConn) // host receives guest ready broadcast
+
+	// 4. 非房主尝试修改局时/步时必须被拒绝。
+	badCfg := wsSendAndRead(t, guestConn, CmdRoomConfigReq, 4, RoomConfigReq{
+		RoomID:         roomID,
+		TotalTimeoutMs: 15 * 60 * 1000,
+		StepTimeoutMs:  60 * 1000,
+	})
+	if badCfg.Code != ErrUnauthorized {
+		t.Fatalf("non-host config code = %d, want ErrUnauthorized", badCfg.Code)
+	}
+
+	// 5. 房主修改局时/步时为 15分/60秒 -> 双方收到同步通知且准备态重置。
+	hostCfgEnv := wsSendAndRead(t, hostConn, CmdRoomConfigReq, 3, RoomConfigReq{
+		RoomID:         roomID,
+		TotalTimeoutMs: 15 * 60 * 1000,
+		StepTimeoutMs:  60 * 1000,
+	})
+	if hostCfgEnv.Cmd != CmdRoomLobbyNotify || hostCfgEnv.Code != ErrOK {
+		t.Fatalf("host config failed: %+v", hostCfgEnv)
+	}
+	var cfgLobby RoomLobbyNotify
+	_ = json.Unmarshal(hostCfgEnv.Payload, &cfgLobby)
+	if !cfgLobby.ConfigChanged || cfgLobby.TotalTimeoutMs != 15*60*1000 || cfgLobby.BlackReady {
+		t.Fatalf("unexpected cfgLobby: %+v", cfgLobby)
+	}
+	_ = wsReadEnv(t, guestConn) // guest receives config change broadcast
+
+	// 6. 双方均点击准备 -> 自动开局（RoundNum=1）。
+	_ = wsSendAndRead(t, hostConn, CmdRoomReadyReq, 4, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, guestConn) // guest receives host ready
+
+	startSnapGuest := wsSendAndRead(t, guestConn, CmdRoomReadyReq, 5, RoomReadyReq{RoomID: roomID, Ready: true})
+	if startSnapGuest.Cmd != CmdRoomSnapshotNotify || startSnapGuest.Code != ErrOK {
+		t.Fatalf("expected RoomSnapshotNotify on both ready, got %+v", startSnapGuest)
+	}
+	var playingSnap1 rpc.RoomSnapshot
+	_ = json.Unmarshal(startSnapGuest.Payload, &playingSnap1)
+	if playingSnap1.State != rpc.RoomStatePlaying || playingSnap1.RedPlayer.UID != hostLogin.UID || playingSnap1.BlackPlayer.UID != guestLogin.UID {
+		t.Fatalf("unexpected round 1 playing snap: %+v", playingSnap1)
+	}
+	_ = wsReadEnv(t, guestConn) // RoomLobbyNotify(playing)
+	_ = wsReadEnv(t, hostConn)  // RoomSnapshotNotify
+	_ = wsReadEnv(t, hostConn)  // RoomLobbyNotify(playing)
+
+	// 7. 局内发送聊天消息，随后黑方认输 -> 房间保持 postgame 不销毁。
+	chatFrame, _ := MarshalEnvelope(CmdChatSendReq, 5, ErrOK, "", ChatSendReq{
+		Channel: lobby.ChatChannelRoom,
+		RoomID:  roomID,
+		Content: "第一局好棋",
+	})
+	_ = hostConn.WriteMessage(websocket.TextMessage, chatFrame)
+	_ = wsReadEnv(t, hostConn)
+	_ = wsReadEnv(t, guestConn)
+
+	resignEnv := wsSendAndRead(t, guestConn, CmdResignReq, 6, ResignReq{RoomID: roomID})
+	if resignEnv.Cmd != CmdGameOverNotify && resignEnv.Cmd != CmdRoomLobbyNotify {
+		t.Fatalf("unexpected resign response: %+v", resignEnv)
+	}
+	// 读取另一条终局/postgame通知
+	secondGuestEv := wsReadEnv(t, guestConn)
+	var postLobby RoomLobbyNotify
+	if resignEnv.Cmd == CmdRoomLobbyNotify {
+		_ = json.Unmarshal(resignEnv.Payload, &postLobby)
+	} else {
+		_ = json.Unmarshal(secondGuestEv.Payload, &postLobby)
+	}
+	if postLobby.Phase != "postgame" {
+		t.Fatalf("expected postgame phase after resign, got %+v", postLobby)
+	}
+	_ = wsReadEnv(t, hostConn) // GameOverNotify
+	_ = wsReadEnv(t, hostConn) // RoomLobbyNotify(postgame)
+
+	// 8. 双方点击「再来一局」（CmdRoomReadyReq）-> 同房号开第2局且红黑互换。
+	_ = wsSendAndRead(t, hostConn, CmdRoomReadyReq, 6, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, guestConn)
+
+	rematchSnapEnv := wsSendAndRead(t, guestConn, CmdRoomReadyReq, 7, RoomReadyReq{RoomID: roomID, Ready: true})
+	if rematchSnapEnv.Cmd != CmdRoomSnapshotNotify || rematchSnapEnv.Code != ErrOK {
+		t.Fatalf("expected RoomSnapshotNotify on rematch, got %+v", rematchSnapEnv)
+	}
+	var playingSnap2 rpc.RoomSnapshot
+	_ = json.Unmarshal(rematchSnapEnv.Payload, &playingSnap2)
+	if playingSnap2.RoomID != roomID || playingSnap2.State != rpc.RoomStatePlaying {
+		t.Fatalf("unexpected round 2 snap: %+v", playingSnap2)
+	}
+	if playingSnap2.RedPlayer.UID != guestLogin.UID || playingSnap2.BlackPlayer.UID != hostLogin.UID {
+		t.Fatalf("expected swapped sides on rematch: red=%d black=%d, want red=%d black=%d",
+			playingSnap2.RedPlayer.UID, playingSnap2.BlackPlayer.UID, guestLogin.UID, hostLogin.UID)
+	}
+	rematchLobbyEnv := wsReadEnv(t, guestConn)
+	var rematchLobby RoomLobbyNotify
+	_ = json.Unmarshal(rematchLobbyEnv.Payload, &rematchLobby)
+	if rematchLobby.RoundNum != 2 || rematchLobby.Phase != "playing" {
+		t.Fatalf("unexpected rematchLobby: %+v", rematchLobby)
+	}
+}

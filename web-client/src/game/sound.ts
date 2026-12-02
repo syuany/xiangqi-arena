@@ -109,6 +109,16 @@ export class SoundEngine {
     this.playSample(ctx, 'select');
   }
 
+  /** Plays a crisp low-time countdown tick (pitched higher under 5 seconds). */
+  playCountdownTick(urgent = false): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    this.playSample(ctx, 'select', {
+      gain: urgent ? 0.44 : 0.28,
+      playbackRate: urgent ? 1.42 : 1.18,
+    });
+  }
+
   /** Plays a crisp hardwood placement click ("da") for a standard move. */
   playMove(): void {
     const ctx = this.ensureContext();

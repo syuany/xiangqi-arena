@@ -320,7 +320,9 @@ func (p *Pool) MatchOnce(now time.Time) []Result {
 func (p *Pool) nextIDs(now time.Time) (roomID, matchID string) {
 	seq := p.matchSeq.Add(1)
 	ts := now.UnixMilli()
-	return fmt.Sprintf("room-%d-%d", ts, seq), fmt.Sprintf("match-%d-%d", ts, seq)
+	// 6-digit analytics-friendly room code: leading digit '2' denotes matched PVP room.
+	suffix := rand.IntN(100000)
+	return fmt.Sprintf("2%05d", suffix), fmt.Sprintf("match-%d-%d", ts, seq)
 }
 
 func (p *Pool) buildPvPResult(now time.Time, a, b *Ticket) Result {

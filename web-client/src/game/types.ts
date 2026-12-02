@@ -45,6 +45,9 @@ export const CmdId = {
   USE_ITEM_REQ: 319,
   USE_ITEM_RESP: 320,
   ANALYZE_CANCEL_REQ: 321,
+  ROOM_READY_REQ: 322,
+  ROOM_CONFIG_REQ: 323,
+  ROOM_LOBBY_NOTIFY: 324,
   SHOP_LIST_REQ: 401,
   SHOP_LIST_RESP: 402,
   SHOP_BUY_REQ: 403,
@@ -446,6 +449,24 @@ export interface AnalyzeResp {
 export interface LeaveRoomResp {
   room_id?: string;
   left: boolean;
+}
+
+/** Synced PVP room pre-game / post-game ready & time-control state. */
+export interface RoomLobbyNotify {
+  room_id: string;
+  host_uid: number;
+  red_uid: number;
+  red_nickname?: string;
+  red_ready: boolean;
+  black_uid: number;
+  black_nickname?: string;
+  black_ready: boolean;
+  total_timeout_ms: number;
+  step_timeout_ms: number;
+  phase: 'pregame' | 'playing' | 'postgame' | 'closed';
+  round_num: number;
+  config_changed?: boolean;
+  notice?: string;
 }
 
 /** Unified WebSocket JSON envelope. */
