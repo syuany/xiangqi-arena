@@ -1049,8 +1049,8 @@ func TestGatewayShopBuyIdempotencyEquipAndSnapshotSync(t *testing.T) {
 	}
 	var listResp ShopListResp
 	_ = json.Unmarshal(listEnv.Payload, &listResp)
-	if listResp.CurrentPoints != 15000 || len(listResp.Items) != 14 {
-		t.Fatalf("shop list = (points=%d, items=%d), want (15000, 14)", listResp.CurrentPoints, len(listResp.Items))
+	if listResp.CurrentPoints != 15000 || len(listResp.Items) != 15 {
+		t.Fatalf("shop list = (points=%d, items=%d), want (15000, 15)", listResp.CurrentPoints, len(listResp.Items))
 	}
 
 	// 2. 幂等兑换皮肤 4（12,000 积分），重复提交同一 client_order_no 不二次扣款
@@ -2232,8 +2232,8 @@ func TestGatewayUpdateProfileAndAnalyze(t *testing.T) {
 	}
 	var loginResp LoginResp
 	_ = json.Unmarshal(loginEnv.Payload, &loginResp)
-	if loginResp.RemainingRenames != lobby.MaxDailyRenames {
-		t.Fatalf("initial remaining_renames = %d, want %d", loginResp.RemainingRenames, lobby.MaxDailyRenames)
+	if loginResp.RemainingRenames != lobby.WeeklyFreeRenames {
+		t.Fatalf("initial remaining_renames = %d, want %d", loginResp.RemainingRenames, lobby.WeeklyFreeRenames)
 	}
 
 	// 1. 仅更新头像（预设 + 自定义 DataURL），均不消耗改名次数
@@ -2243,7 +2243,7 @@ func TestGatewayUpdateProfileAndAnalyze(t *testing.T) {
 	}
 	var upd1 UpdateProfileResp
 	_ = json.Unmarshal(upd1Env.Payload, &upd1)
-	if upd1.AvatarID != "gold_dragon" || upd1.RemainingRenames != lobby.MaxDailyRenames {
+	if upd1.AvatarID != "gold_dragon" || upd1.RemainingRenames != lobby.WeeklyFreeRenames {
 		t.Fatalf("avatar update resp = %+v", upd1)
 	}
 
@@ -2254,7 +2254,7 @@ func TestGatewayUpdateProfileAndAnalyze(t *testing.T) {
 	}
 	var upd1b UpdateProfileResp
 	_ = json.Unmarshal(upd1bEnv.Payload, &upd1b)
-	if upd1b.AvatarID != customDataURL || upd1b.RemainingRenames != lobby.MaxDailyRenames {
+	if upd1b.AvatarID != customDataURL || upd1b.RemainingRenames != lobby.WeeklyFreeRenames {
 		t.Fatalf("custom avatar update resp = %+v", upd1b)
 	}
 
@@ -2264,14 +2264,14 @@ func TestGatewayUpdateProfileAndAnalyze(t *testing.T) {
 		t.Fatalf("svg avatar update = %+v, want ErrInvalidParam", badSvgEnv)
 	}
 
-	// 2. 修改昵称，消耗 1 次改名额度
+	// 2. 修改昵称，消耗 1 次本周免费改名额度
 	upd2Env := wsSendAndRead(t, conn, CmdUpdateProfileReq, 3, UpdateProfileReq{Nickname: "新棋手名"})
 	if upd2Env.Cmd != CmdUpdateProfileResp || upd2Env.Code != ErrOK {
 		t.Fatalf("nickname update failed: %+v", upd2Env)
 	}
 	var upd2 UpdateProfileResp
 	_ = json.Unmarshal(upd2Env.Payload, &upd2)
-	if upd2.Nickname != "新棋手名" || upd2.RemainingRenames != lobby.MaxDailyRenames-1 {
+	if upd2.Nickname != "新棋手名" || upd2.RemainingRenames != lobby.WeeklyFreeRenames-1 {
 		t.Fatalf("nickname update resp = %+v", upd2)
 	}
 
@@ -2745,5 +2745,103 @@ func TestGatewayLeavePvERoomDoesNotAffectStats(t *testing.T) {
 		t.Fatalf("leaving PvE room altered user stats: got (elo=%d,w=%d,l=%d,d=%d,pve=%+v), want (%d,%d,%d,%d,%+v)",
 			u.ELO, u.Wins, u.Losses, u.Draws, u.PvEStats,
 			initialELO, initialWins, initialLosses, initialDraws, initialPvEStats)
+	}
+}
+
+func TestGatewayUseRenameCardItem(t *testing.T) {
+	_, _, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	defer conn.Close()
+
+	// 1. 正式账号登录（默认 1000 积分，每周 1 次免费改名）。
+	loginEnv := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "改名卡测试员"})
+	if loginEnv.Code != ErrOK {
+		t.Fatalf("login failed: %+v", loginEnv)
+	}
+	var loginResp LoginResp
+	_ = json.Unmarshal(loginEnv.Payload, &loginResp)
+	if loginResp.RemainingRenames != lobby.WeeklyFreeRenames {
+		t.Fatalf("initial remaining_renames = %d, want %d", loginResp.RemainingRenames, lobby.WeeklyFreeRenames)
+	}
+
+	// 2. 连续兑换 2 张改名卡（每张 500 积分 -> 剩余 0 积分）。
+	buy1 := wsSendAndRead(t, conn, CmdShopBuyReq, 2, ShopBuyReq{
+		SkinID:        shop.RenameCardSkinID,
+		ClientOrderNo: "gw-rc-1",
+	})
+	if buy1.Cmd != CmdShopBuyResp || buy1.Code != ErrOK {
+		t.Fatalf("buy rename card #1 failed: %+v", buy1)
+	}
+	buy2 := wsSendAndRead(t, conn, CmdShopBuyReq, 3, ShopBuyReq{
+		SkinID:        shop.RenameCardSkinID,
+		ClientOrderNo: "gw-rc-2",
+	})
+	if buy2.Cmd != CmdShopBuyResp || buy2.Code != ErrOK {
+		t.Fatalf("buy rename card #2 failed: %+v", buy2)
+	}
+
+	// 3. 仍有可用改名次数（1 > 0）时使用改名卡必须被拒绝，且不消耗卡片。
+	useEarly := wsSendAndRead(t, conn, CmdUseItemReq, 4, UseItemReq{ItemID: shop.RenameCardSkinID})
+	if useEarly.Cmd != CmdUseItemResp || useEarly.Code != ErrInvalidParam {
+		t.Fatalf("use rename card with remaining>0 = %+v, want ErrInvalidParam", useEarly)
+	}
+	if !strings.Contains(useEarly.Message, "仍有可用改名次数") {
+		t.Fatalf("useEarly message = %q, want mention 仍有可用改名次数", useEarly.Message)
+	}
+
+	// 4. 消耗本周免费改名机会（剩余 0），再改名失败。
+	ren1 := wsSendAndRead(t, conn, CmdUpdateProfileReq, 5, UpdateProfileReq{Nickname: "改名一次"})
+	if ren1.Cmd != CmdUpdateProfileResp || ren1.Code != ErrOK {
+		t.Fatalf("first rename failed: %+v", ren1)
+	}
+	var ren1Resp UpdateProfileResp
+	_ = json.Unmarshal(ren1.Payload, &ren1Resp)
+	if ren1Resp.RemainingRenames != 0 {
+		t.Fatalf("remaining after 1st rename = %d, want 0", ren1Resp.RemainingRenames)
+	}
+	renBlocked := wsSendAndRead(t, conn, CmdUpdateProfileReq, 6, UpdateProfileReq{Nickname: "改名被拒"})
+	if renBlocked.Cmd != CmdUpdateProfileResp || renBlocked.Code != ErrInvalidParam {
+		t.Fatalf("2nd rename without card = %+v, want ErrInvalidParam", renBlocked)
+	}
+
+	// 5. 剩余 0 次时使用改名卡成功：卡片数量 2 -> 1，可用改名次数 0 -> 1。
+	useOK := wsSendAndRead(t, conn, CmdUseItemReq, 7, UseItemReq{ItemID: shop.RenameCardSkinID})
+	if useOK.Cmd != CmdUseItemResp || useOK.Code != ErrOK {
+		t.Fatalf("use rename card when remaining==0 failed: %+v", useOK)
+	}
+	var useResp UseItemResp
+	_ = json.Unmarshal(useOK.Payload, &useResp)
+	if useResp.ItemID != shop.RenameCardSkinID || useResp.RemainingCount != 1 || useResp.RemainingRenames != 1 {
+		t.Fatalf("useResp = %+v, want item=%d count=1 renames=1", useResp, shop.RenameCardSkinID)
+	}
+
+	// 6. 使用改名卡获得额度后，再次改名成功。
+	ren2 := wsSendAndRead(t, conn, CmdUpdateProfileReq, 8, UpdateProfileReq{Nickname: "改名卡生效"})
+	if ren2.Cmd != CmdUpdateProfileResp || ren2.Code != ErrOK {
+		t.Fatalf("rename after card failed: %+v", ren2)
+	}
+	var ren2Resp UpdateProfileResp
+	_ = json.Unmarshal(ren2.Payload, &ren2Resp)
+	if ren2Resp.Nickname != "改名卡生效" || ren2Resp.RemainingRenames != 0 {
+		t.Fatalf("ren2Resp = %+v, want nickname=改名卡生效 remaining=0", ren2Resp)
+	}
+
+	// 7. 游客账号尝试使用道具必须返回 ErrUnauthorized。
+	guestConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial guest: %v", err)
+	}
+	defer guestConn.Close()
+	if gLogin := wsSendAndRead(t, guestConn, CmdLoginReq, 1, LoginReq{Nickname: "游客_9901", IsGuest: true}); gLogin.Code != ErrOK {
+		t.Fatalf("guest login failed: %+v", gLogin)
+	}
+	gUse := wsSendAndRead(t, guestConn, CmdUseItemReq, 2, UseItemReq{ItemID: shop.RenameCardSkinID})
+	if gUse.Cmd != CmdUseItemResp || gUse.Code != ErrUnauthorized {
+		t.Fatalf("guest use item = %+v, want ErrUnauthorized", gUse)
 	}
 }

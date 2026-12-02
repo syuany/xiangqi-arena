@@ -9,6 +9,7 @@ enum SkinCategory {
   SKIN_CATEGORY_BOARD = 1;        // 棋盘皮肤
   SKIN_CATEGORY_PIECE = 2;        // 棋子皮肤
   SKIN_CATEGORY_AVATAR_FRAME = 3; // 头像框
+  SKIN_CATEGORY_ITEM = 4;         // 消耗品道具
 }
 
 message SkinItem {

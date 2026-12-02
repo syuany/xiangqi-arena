@@ -41,6 +41,8 @@ export const CmdId = {
   ANALYZE_RESP: 316,
   LEAVE_ROOM_REQ: 317,
   LEAVE_ROOM_RESP: 318,
+  USE_ITEM_REQ: 319,
+  USE_ITEM_RESP: 320,
   SHOP_LIST_REQ: 401,
   SHOP_LIST_RESP: 402,
   SHOP_BUY_REQ: 403,
@@ -85,19 +87,21 @@ export const AiDifficulty = {
 
 export type AiDifficultyValue = (typeof AiDifficulty)[keyof typeof AiDifficulty];
 
-/** Cosmetic skin categories aligned with `proto/client/shop.proto`. */
+/** Cosmetic skin and item categories aligned with `proto/client/shop.proto`. */
 export const SkinCategory = {
   UNSPECIFIED: 0,
   BOARD: 1,
   PIECE: 2,
   AVATAR_FRAME: 3,
+  ITEM: 4,
 } as const;
 
 export type SkinCategoryValue = (typeof SkinCategory)[keyof typeof SkinCategory];
 
-/** Default equipped cosmetic skin identifiers. */
+/** Default equipped cosmetic skin and item identifiers. */
 export const DEFAULT_BOARD_SKIN_ID = 1;
 export const DEFAULT_PIECE_SKIN_ID = 101;
+export const RENAME_CARD_SKIN_ID = 3001;
 export const DEFAULT_INITIAL_POINTS = 1000;
 
 /** Supported chess game modes. */
@@ -308,7 +312,7 @@ export interface UpdateProfileResp {
   remaining_renames: number;
 }
 
-/** Single shop catalog item with ownership and equip status. */
+/** Single shop catalog skin or utility item with ownership and equip status. */
 export interface SkinItem {
   skin_id: number;
   name: string;
@@ -317,6 +321,16 @@ export interface SkinItem {
   asset_key: string;
   owned: boolean;
   equipped: boolean;
+  consumable?: boolean;
+  owned_count?: number;
+  description?: string;
+}
+
+/** Response payload confirming consumption of a backpack utility item. */
+export interface UseItemResp {
+  item_id: number;
+  remaining_count: number;
+  remaining_renames: number;
 }
 
 /** Response payload for shop skin list query. */

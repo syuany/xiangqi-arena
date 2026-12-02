@@ -25,6 +25,8 @@ const (
 	CategoryPiece SkinCategory = 2
 	// CategoryAvatarFrame identifies avatar frame cosmetics.
 	CategoryAvatarFrame SkinCategory = 3
+	// CategoryItem identifies consumable utility items (e.g., rename card).
+	CategoryItem SkinCategory = 4
 )
 
 const (
@@ -36,6 +38,8 @@ const (
 	DefaultBoardSkinID int64 = 1
 	// DefaultPieceSkinID is the default owned and equipped piece theme.
 	DefaultPieceSkinID int64 = 101
+	// RenameCardSkinID is the catalog identifier for the consumable rename card item.
+	RenameCardSkinID int64 = 3001
 
 	// RewardWinPoints is the default (Master) match settlement points reward for a win.
 	RewardWinPoints int64 = 100
@@ -91,7 +95,7 @@ var (
 	ErrDuplicateOrder = errors.New("duplicate order number")
 )
 
-// SkinItem describes a shop catalog skin along with the viewer's ownership state.
+// SkinItem describes a shop catalog skin or item along with the viewer's ownership state.
 type SkinItem struct {
 	SkinID      int64        `json:"skin_id"`
 	Name        string       `json:"name"`
@@ -100,6 +104,9 @@ type SkinItem struct {
 	AssetKey    string       `json:"asset_key"`
 	Owned       bool         `json:"owned"`
 	Equipped    bool         `json:"equipped"`
+	Consumable  bool         `json:"consumable,omitempty"`
+	OwnedCount  int          `json:"owned_count,omitempty"`
+	Description string       `json:"description,omitempty"`
 }
 
 // Loadout represents a player's currently equipped cosmetic skin IDs.
@@ -144,6 +151,8 @@ type Repository interface {
 	ListSkins(ctx context.Context, uid int64, category SkinCategory) (int64, []SkinItem, error)
 	BuySkinTx(ctx context.Context, req BuyRequest) (Order, error)
 	EquipSkinTx(ctx context.Context, uid, skinID int64) (SkinCategory, Loadout, error)
+	ConsumeItemTx(ctx context.Context, uid, itemID int64) (int, error)
+	RestoreItemTx(ctx context.Context, uid, itemID int64) (int, error)
 	GetLoadout(ctx context.Context, uid int64) (Loadout, error)
 	GetPoints(ctx context.Context, uid int64) (int64, error)
 	EnsureMinPoints(ctx context.Context, uid, minPoints int64) (int64, error)
@@ -157,10 +166,12 @@ type skinCatalogEntry struct {
 	Category    SkinCategory
 	PricePoints int64
 	AssetKey    string
+	Consumable  bool
+	Description string
 	Active      bool
 }
 
-// defaultCatalogSkins mirrors deploy/sql/001_init.sql seed data.
+// defaultCatalogSkins mirrors deploy/sql/001_init.sql seed data plus consumable items.
 func defaultCatalogSkins() []skinCatalogEntry {
 	return []skinCatalogEntry{
 		{SkinID: 1, Name: "经典红木棋盘", Category: CategoryBoard, PricePoints: 0, AssetKey: "board_classic_wood", Active: true},
@@ -177,19 +188,31 @@ func defaultCatalogSkins() []skinCatalogEntry {
 		{SkinID: 105, Name: "林间石径棋子", Category: CategoryPiece, PricePoints: 12000, AssetKey: "piece_forest_stone", Active: true},
 		{SkinID: 106, Name: "烽火棋驹棋子", Category: CategoryPiece, PricePoints: 16500, AssetKey: "piece_beacon_gold", Active: true},
 		{SkinID: 107, Name: "墨染武当棋子", Category: CategoryPiece, PricePoints: 20000, AssetKey: "piece_wudang_ink", Active: true},
+		{
+			SkinID:      RenameCardSkinID,
+			Name:        "改名卡",
+			Category:    CategoryItem,
+			PricePoints: 500,
+			AssetKey:    "item_rename_card",
+			Consumable:  true,
+			Description: "可改名次数为 0 时使用，增加 1 次改名机会",
+			Active:      true,
+		},
 	}
 }
 
 type memoryUserAccount struct {
-	points   int64
-	owned    map[int64]bool
-	equipped map[SkinCategory]int64
+	points     int64
+	owned      map[int64]bool
+	itemCounts map[int64]int
+	equipped   map[SkinCategory]int64
 }
 
 type persistedShopAccount struct {
-	Points   int64                  `json:"points"`
-	Owned    []int64                `json:"owned"`
-	Equipped map[SkinCategory]int64 `json:"equipped"`
+	Points     int64                  `json:"points"`
+	Owned      []int64                `json:"owned"`
+	ItemCounts map[int64]int          `json:"item_counts,omitempty"`
+	Equipped   map[SkinCategory]int64 `json:"equipped"`
 }
 
 type persistedShopState struct {
@@ -272,20 +295,27 @@ func (r *MemoryRepository) loadFromDisk() error {
 				owned[sid] = true
 			}
 		}
+		itemCounts := make(map[int64]int, len(pa.ItemCounts))
+		for itemID, count := range pa.ItemCounts {
+			if itemID > 0 && count > 0 {
+				itemCounts[itemID] = count
+			}
+		}
 		equipped := make(map[SkinCategory]int64, len(pa.Equipped)+2)
 		equipped[CategoryBoard] = DefaultBoardSkinID
 		equipped[CategoryPiece] = DefaultPieceSkinID
 		for cat, sid := range pa.Equipped {
 			if sid > 0 && owned[sid] {
-				if entry, exists := r.catalog[sid]; exists && entry.Active && entry.Category == cat {
+				if entry, exists := r.catalog[sid]; exists && entry.Active && !entry.Consumable && entry.Category == cat {
 					equipped[cat] = sid
 				}
 			}
 		}
 		r.accounts[uid] = &memoryUserAccount{
-			points:   pa.Points,
-			owned:    owned,
-			equipped: equipped,
+			points:     pa.Points,
+			owned:      owned,
+			itemCounts: itemCounts,
+			equipped:   equipped,
 		}
 	}
 	for ordNo, ord := range st.Orders {
@@ -318,14 +348,24 @@ func (r *MemoryRepository) persistLocked() error {
 			}
 		}
 		sort.Slice(owned, func(i, j int) bool { return owned[i] < owned[j] })
+		var itemCounts map[int64]int
+		if len(acc.itemCounts) > 0 {
+			itemCounts = make(map[int64]int, len(acc.itemCounts))
+			for itemID, count := range acc.itemCounts {
+				if count > 0 {
+					itemCounts[itemID] = count
+				}
+			}
+		}
 		equipped := make(map[SkinCategory]int64, len(acc.equipped))
 		for cat, sid := range acc.equipped {
 			equipped[cat] = sid
 		}
 		st.Accounts[uid] = persistedShopAccount{
-			Points:   acc.points,
-			Owned:    owned,
-			Equipped: equipped,
+			Points:     acc.points,
+			Owned:      owned,
+			ItemCounts: itemCounts,
+			Equipped:   equipped,
 		}
 	}
 	for k, v := range r.orders {
@@ -385,6 +425,7 @@ func (r *MemoryRepository) ensureAccountLocked(uid int64) (*memoryUserAccount, b
 				DefaultBoardSkinID: true,
 				DefaultPieceSkinID: true,
 			},
+			itemCounts: make(map[int64]int),
 			equipped: map[SkinCategory]int64{
 				CategoryBoard: DefaultBoardSkinID,
 				CategoryPiece: DefaultPieceSkinID,
@@ -392,6 +433,9 @@ func (r *MemoryRepository) ensureAccountLocked(uid int64) (*memoryUserAccount, b
 		}
 		r.accounts[uid] = acc
 		return acc, true
+	}
+	if acc.itemCounts == nil {
+		acc.itemCounts = make(map[int64]int)
 	}
 	return acc, false
 }
@@ -449,15 +493,23 @@ func (r *MemoryRepository) ListSkins(_ context.Context, uid int64, category Skin
 			continue
 		}
 		equipped := false
-		switch entry.Category {
-		case CategoryBoard:
-			equipped = loadout.BoardSkinID == entry.SkinID
-		case CategoryPiece:
-			equipped = loadout.PieceSkinID == entry.SkinID
-		case CategoryAvatarFrame:
-			equipped = loadout.AvatarFrameID == entry.SkinID
-		default:
-			equipped = acc.equipped[entry.Category] == entry.SkinID
+		if !entry.Consumable {
+			switch entry.Category {
+			case CategoryBoard:
+				equipped = loadout.BoardSkinID == entry.SkinID
+			case CategoryPiece:
+				equipped = loadout.PieceSkinID == entry.SkinID
+			case CategoryAvatarFrame:
+				equipped = loadout.AvatarFrameID == entry.SkinID
+			default:
+				equipped = acc.equipped[entry.Category] == entry.SkinID
+			}
+		}
+		owned := acc.owned[entry.SkinID]
+		ownedCount := 0
+		if entry.Consumable {
+			ownedCount = acc.itemCounts[entry.SkinID]
+			owned = ownedCount > 0
 		}
 		items = append(items, SkinItem{
 			SkinID:      entry.SkinID,
@@ -465,8 +517,11 @@ func (r *MemoryRepository) ListSkins(_ context.Context, uid int64, category Skin
 			Category:    entry.Category,
 			PricePoints: entry.PricePoints,
 			AssetKey:    entry.AssetKey,
-			Owned:       acc.owned[entry.SkinID],
+			Owned:       owned,
 			Equipped:    equipped,
+			Consumable:  entry.Consumable,
+			OwnedCount:  ownedCount,
+			Description: entry.Description,
 		})
 	}
 	return acc.points, items, nil
@@ -498,7 +553,7 @@ func (r *MemoryRepository) BuySkinTx(_ context.Context, req BuyRequest) (Order, 
 	if !ok || !skin.Active {
 		return Order{}, ErrSkinNotFound
 	}
-	if acc.owned[req.SkinID] {
+	if !skin.Consumable && acc.owned[req.SkinID] {
 		return Order{}, ErrSkinAlreadyOwned
 	}
 	if acc.points < skin.PricePoints {
@@ -506,7 +561,11 @@ func (r *MemoryRepository) BuySkinTx(_ context.Context, req BuyRequest) (Order, 
 	}
 
 	acc.points -= skin.PricePoints
-	acc.owned[req.SkinID] = true
+	if skin.Consumable {
+		acc.itemCounts[req.SkinID]++
+	} else {
+		acc.owned[req.SkinID] = true
+	}
 
 	order := Order{
 		OrderNo:         req.ClientOrderNo,
@@ -536,6 +595,9 @@ func (r *MemoryRepository) EquipSkinTx(_ context.Context, uid, skinID int64) (Sk
 	if !ok || !skin.Active {
 		return CategoryUnspecified, Loadout{}, ErrSkinNotFound
 	}
+	if skin.Consumable || skin.Category == CategoryItem {
+		return CategoryUnspecified, Loadout{}, ErrInvalidParam
+	}
 	if !acc.owned[skinID] {
 		return CategoryUnspecified, Loadout{}, ErrSkinNotOwned
 	}
@@ -544,6 +606,68 @@ func (r *MemoryRepository) EquipSkinTx(_ context.Context, uid, skinID int64) (Sk
 		return CategoryUnspecified, Loadout{}, err
 	}
 	return skin.Category, r.loadoutLocked(acc), nil
+}
+
+// ConsumeItemTx atomically verifies ownership of a consumable item, decrements
+// its count by 1, persists state, and returns the remaining owned count.
+func (r *MemoryRepository) ConsumeItemTx(_ context.Context, uid, itemID int64) (int, error) {
+	if uid <= 0 || itemID <= 0 {
+		return 0, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	skin, ok := r.catalog[itemID]
+	if !ok || !skin.Active {
+		return 0, ErrSkinNotFound
+	}
+	if !skin.Consumable {
+		return 0, ErrInvalidParam
+	}
+	acc, _ := r.ensureAccountLocked(uid)
+	if acc.itemCounts[itemID] <= 0 {
+		return 0, ErrSkinNotOwned
+	}
+	acc.itemCounts[itemID]--
+	remaining := acc.itemCounts[itemID]
+	if remaining == 0 {
+		delete(acc.itemCounts, itemID)
+	}
+	if err := r.persistLocked(); err != nil {
+		acc.itemCounts[itemID] = remaining + 1
+		return 0, err
+	}
+	return remaining, nil
+}
+
+// RestoreItemTx atomically increments a consumable item's count by 1 (used as
+// compensation when a downstream side effect fails after consumption) and
+// persists the updated inventory.
+func (r *MemoryRepository) RestoreItemTx(_ context.Context, uid, itemID int64) (int, error) {
+	if uid <= 0 || itemID <= 0 {
+		return 0, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	skin, ok := r.catalog[itemID]
+	if !ok || !skin.Active {
+		return 0, ErrSkinNotFound
+	}
+	if !skin.Consumable {
+		return 0, ErrInvalidParam
+	}
+	acc, _ := r.ensureAccountLocked(uid)
+	acc.itemCounts[itemID]++
+	updated := acc.itemCounts[itemID]
+	if err := r.persistLocked(); err != nil {
+		acc.itemCounts[itemID]--
+		if acc.itemCounts[itemID] <= 0 {
+			delete(acc.itemCounts, itemID)
+		}
+		return 0, err
+	}
+	return updated, nil
 }
 
 // GetLoadout returns the user's equipped board and piece skin IDs.
@@ -916,6 +1040,22 @@ func (r *MySQLRepository) EquipSkinTx(ctx context.Context, uid, skinID int64) (S
 		return CategoryUnspecified, Loadout{}, err
 	}
 	return SkinCategory(cat), loadout, nil
+}
+
+// ConsumeItemTx decrements a consumable item in MySQL inventory (placeholder for SQL schema).
+func (r *MySQLRepository) ConsumeItemTx(_ context.Context, uid, itemID int64) (int, error) {
+	if r.db == nil || uid <= 0 || itemID <= 0 {
+		return 0, ErrInvalidParam
+	}
+	return 0, ErrSkinNotOwned
+}
+
+// RestoreItemTx increments a consumable item in MySQL inventory (placeholder for SQL schema).
+func (r *MySQLRepository) RestoreItemTx(_ context.Context, uid, itemID int64) (int, error) {
+	if r.db == nil || uid <= 0 || itemID <= 0 {
+		return 0, ErrInvalidParam
+	}
+	return 0, ErrInvalidParam
 }
 
 // GetLoadout queries the user's equipped board and piece skin IDs from MySQL.

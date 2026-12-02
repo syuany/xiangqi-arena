@@ -81,6 +81,10 @@ const (
 	CmdLeaveRoomReq uint32 = 317
 	// CmdLeaveRoomResp 返回退出房间结果。
 	CmdLeaveRoomResp uint32 = 318
+	// CmdUseItemReq 请求使用背包中的消耗品道具（如改名卡）。
+	CmdUseItemReq uint32 = 319
+	// CmdUseItemResp 返回使用道具后的剩余数量与最新可用改名次数。
+	CmdUseItemResp uint32 = 320
 
 	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
 	CmdShopListReq uint32 = 401
@@ -442,4 +446,16 @@ type SkinEquipResp struct {
 	SkinID   int64             `json:"skin_id"`
 	Category shop.SkinCategory `json:"category"`
 	Skins    rpc.SkinLoadout   `json:"skins"`
+}
+
+// UseItemReq 表示使用背包消耗品道具请求。
+type UseItemReq struct {
+	ItemID int64 `json:"item_id"`
+}
+
+// UseItemResp 表示使用背包消耗品道具成功响应。
+type UseItemResp struct {
+	ItemID           int64 `json:"item_id"`
+	RemainingCount   int   `json:"remaining_count"`
+	RemainingRenames int   `json:"remaining_renames"`
 }

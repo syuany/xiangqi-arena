@@ -21,8 +21,8 @@ func TestListSkinsAndStarterLoadout(t *testing.T) {
 	if points != DefaultInitialPoints {
 		t.Fatalf("initial points = %d, want %d", points, DefaultInitialPoints)
 	}
-	if len(allSkins) != 14 {
-		t.Fatalf("len(allSkins) = %d, want 14", len(allSkins))
+	if len(allSkins) != 15 {
+		t.Fatalf("len(allSkins) = %d, want 15", len(allSkins))
 	}
 
 	loadout, err := svc.GetLoadout(ctx, 1001)
@@ -47,6 +47,81 @@ func TestListSkinsAndStarterLoadout(t *testing.T) {
 	}
 	if len(pieceSkins) != 5 {
 		t.Fatalf("len(pieceSkins) = %d, want 5", len(pieceSkins))
+	}
+
+	_, utilityItems, err := svc.ListSkins(ctx, 1001, CategoryItem)
+	if err != nil {
+		t.Fatalf("ListSkins(CategoryItem) error = %v, want nil", err)
+	}
+	if len(utilityItems) != 1 || utilityItems[0].SkinID != RenameCardSkinID || !utilityItems[0].Consumable || utilityItems[0].PricePoints != 500 {
+		t.Fatalf("utilityItems = %+v, want single consumable RenameCardSkinID (500 pts)", utilityItems)
+	}
+}
+
+func TestConsumableRenameCardRepeatableBuyConsumeAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	statePath := filepath.Join(t.TempDir(), "state", "shop_consumable.json")
+	repo, err := NewFileBackedRepository(statePath)
+	if err != nil {
+		t.Fatalf("NewFileBackedRepository() error = %v", err)
+	}
+	svc := NewService(WithRepository(repo))
+	const uid int64 = 7701
+
+	// Initial balance is 1000 points -> can buy 2 rename cards (500 pts each).
+	ord1, err := svc.BuySkin(ctx, BuyRequest{UID: uid, SkinID: RenameCardSkinID, ClientOrderNo: "rc-ord-1"})
+	if err != nil || ord1.RemainingPoints != 500 || ord1.IdempotentHit {
+		t.Fatalf("buy rename card #1 = (%+v, %v), want remaining=500", ord1, err)
+	}
+	// Idempotent replay does not double-charge or double-grant.
+	ord1Replay, err := svc.BuySkin(ctx, BuyRequest{UID: uid, SkinID: RenameCardSkinID, ClientOrderNo: "rc-ord-1"})
+	if err != nil || !ord1Replay.IdempotentHit || ord1Replay.RemainingPoints != 500 {
+		t.Fatalf("buy rename card #1 replay = (%+v, %v), want idempotent hit", ord1Replay, err)
+	}
+	// Second distinct purchase succeeds and stacks OwnedCount to 2.
+	ord2, err := svc.BuySkin(ctx, BuyRequest{UID: uid, SkinID: RenameCardSkinID, ClientOrderNo: "rc-ord-2"})
+	if err != nil || ord2.RemainingPoints != 0 {
+		t.Fatalf("buy rename card #2 = (%+v, %v), want remaining=0", ord2, err)
+	}
+	// Third purchase fails with insufficient points.
+	if _, err := svc.BuySkin(ctx, BuyRequest{UID: uid, SkinID: RenameCardSkinID, ClientOrderNo: "rc-ord-3"}); !errors.Is(err, ErrInsufficientPoints) {
+		t.Fatalf("buy rename card #3 error = %v, want %v", err, ErrInsufficientPoints)
+	}
+	// Equipping a consumable item is rejected.
+	if _, _, err := svc.EquipSkin(ctx, uid, RenameCardSkinID); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("EquipSkin(RenameCardSkinID) error = %v, want %v", err, ErrInvalidParam)
+	}
+
+	// Reload from disk and verify count == 2 persists.
+	repo2, err := NewFileBackedRepository(statePath)
+	if err != nil {
+		t.Fatalf("reload NewFileBackedRepository() error = %v", err)
+	}
+	svc2 := NewService(WithRepository(repo2))
+	_, items, err := svc2.ListSkins(ctx, uid, CategoryItem)
+	if err != nil || len(items) != 1 || !items[0].Owned || items[0].OwnedCount != 2 {
+		t.Fatalf("reloaded items = (%+v, %v), want Owned=true OwnedCount=2", items, err)
+	}
+
+	// Consume twice, then 3rd consume fails with ErrSkinNotOwned.
+	rem1, err := svc2.ConsumeItem(ctx, uid, RenameCardSkinID)
+	if err != nil || rem1 != 1 {
+		t.Fatalf("ConsumeItem #1 = (%d, %v), want (1, nil)", rem1, err)
+	}
+	rem2, err := svc2.ConsumeItem(ctx, uid, RenameCardSkinID)
+	if err != nil || rem2 != 0 {
+		t.Fatalf("ConsumeItem #2 = (%d, %v), want (0, nil)", rem2, err)
+	}
+	if _, err := svc2.ConsumeItem(ctx, uid, RenameCardSkinID); !errors.Is(err, ErrSkinNotOwned) {
+		t.Fatalf("ConsumeItem #3 error = %v, want %v", err, ErrSkinNotOwned)
+	}
+	// RestoreItem restores count to 1 and persists.
+	restored, err := svc2.RestoreItem(ctx, uid, RenameCardSkinID)
+	if err != nil || restored != 1 {
+		t.Fatalf("RestoreItem = (%d, %v), want (1, nil)", restored, err)
+	}
+	if _, err := svc2.RestoreItem(ctx, uid, DefaultBoardSkinID); !errors.Is(err, ErrInvalidParam) {
+		t.Fatalf("RestoreItem(non-consumable) error = %v, want %v", err, ErrInvalidParam)
 	}
 }
 

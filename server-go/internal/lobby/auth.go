@@ -39,8 +39,11 @@ const (
 	MinPasswordRunes = 6
 	MaxPasswordRunes = 64
 
-	// MaxDailyRenames 限制每个自然日最多改名次数。
-	MaxDailyRenames = 5
+	// WeeklyFreeRenames 限制每个自然周（周一 05:00 刷新）免费改名次数。
+	WeeklyFreeRenames = 1
+
+	// renameResetHour 为每周免费改名额度刷新的小时数（周一 05:00）。
+	renameResetHour = 5
 
 	// MaxPresetAvatarRunes 是预设头像 ID 允许的最大字符数。
 	MaxPresetAvatarRunes = 32
@@ -93,8 +96,11 @@ var (
 	// ErrNicknameTaken 表示目标昵称已被其他玩家占用。
 	ErrNicknameTaken = errors.New("该昵称已被使用")
 
-	// ErrRenameLimitExceeded 表示当日改名次数已达上限。
-	ErrRenameLimitExceeded = errors.New("今日改名次数已用完（每日限 5 次）")
+	// ErrRenameLimitExceeded 表示本周免费改名次数已用完且无额外改名卡额度。
+	ErrRenameLimitExceeded = errors.New("本周免费改名次数已用完（每周一 05:00 刷新），可在商城兑换改名卡")
+
+	// ErrInvalidRenameCredit 表示发放的额外改名次数不合法（必须大于 0）。
+	ErrInvalidRenameCredit = errors.New("invalid rename credit delta")
 
 	// ErrUserNotFound 表示用户不存在。
 	ErrUserNotFound = errors.New("user not found")
@@ -266,21 +272,22 @@ type PvEStats struct {
 
 // User 表示大厅中存储的玩家基础档案与战绩。
 type User struct {
-	UID              int64            `json:"uid"`
-	Username         string           `json:"username,omitempty"`
-	PasswordHash     string           `json:"password_hash,omitempty"`
-	Nickname         string           `json:"nickname"`
-	IsGuest          bool             `json:"is_guest,omitempty"`
-	AvatarID         string           `json:"avatar_id,omitempty"`
-	ELO              int32            `json:"elo"`
-	Wins             int32            `json:"wins"`
-	Losses           int32            `json:"losses"`
-	Draws            int32            `json:"draws"`
-	PvEStats         PvEStats         `json:"pve_stats,omitempty"`
-	PvPStats         DifficultyRecord `json:"pvp_stats,omitempty"`
-	LastActiveAt     int64            `json:"last_active_at,omitempty"`
-	RenameDate       string           `json:"rename_date,omitempty"`
-	RenameCountToday int              `json:"rename_count_today,omitempty"`
+	UID                int64            `json:"uid"`
+	Username           string           `json:"username,omitempty"`
+	PasswordHash       string           `json:"password_hash,omitempty"`
+	Nickname           string           `json:"nickname"`
+	IsGuest            bool             `json:"is_guest,omitempty"`
+	AvatarID           string           `json:"avatar_id,omitempty"`
+	ELO                int32            `json:"elo"`
+	Wins               int32            `json:"wins"`
+	Losses             int32            `json:"losses"`
+	Draws              int32            `json:"draws"`
+	PvEStats           PvEStats         `json:"pve_stats,omitempty"`
+	PvPStats           DifficultyRecord `json:"pvp_stats,omitempty"`
+	LastActiveAt       int64            `json:"last_active_at,omitempty"`
+	RenameWeek         string           `json:"rename_week,omitempty"`
+	RenameUsedThisWeek bool             `json:"rename_used_this_week,omitempty"`
+	ExtraRenameCredits int              `json:"extra_rename_credits,omitempty"`
 }
 
 // DeletedGuestRecord 表示过期游客被清理前写入归档日志（JSONL）的完整用户快照。
@@ -1365,23 +1372,64 @@ func (s *UserStore) RecordPvPResult(uid int64, outcome int32) (DifficultyRecord,
 	return u.PvPStats, true
 }
 
-// RemainingRenamesToday 返回指定玩家今日剩余可改名次数。
-func (s *UserStore) RemainingRenamesToday(uid int64) int {
+var renameResetZone = time.FixedZone("CST", 8*3600)
+
+// renameWeekKey 返回指定时间所属的改名周期键（以北京时间 UTC+8 每周一 05:00 刷新，格式为该周周一的 "2006-01-02"）。
+func renameWeekKey(t time.Time) string {
+	shifted := t.In(renameResetZone).Add(-time.Duration(renameResetHour) * time.Hour)
+	offset := (int(shifted.Weekday()) + 6) % 7 // Monday=0 .. Sunday=6
+	monday := time.Date(shifted.Year(), shifted.Month(), shifted.Day()-offset, 0, 0, 0, 0, renameResetZone)
+	return monday.Format("2006-01-02")
+}
+
+func (s *UserStore) remainingRenamesLocked(u *User, now time.Time) int {
+	free := WeeklyFreeRenames
+	if u.RenameWeek == renameWeekKey(now) && u.RenameUsedThisWeek {
+		free = 0
+	}
+	extra := u.ExtraRenameCredits
+	if extra < 0 {
+		extra = 0
+	}
+	return free + extra
+}
+
+// RemainingRenames 返回指定玩家当前可用改名总次数（本周剩余免费次数 + 改名卡额外次数）。
+func (s *UserStore) RemainingRenames(uid int64) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	u, ok := s.byUID[uid]
 	if !ok {
-		return MaxDailyRenames
+		return WeeklyFreeRenames
 	}
-	today := s.nowFunc().Format("2006-01-02")
-	if u.RenameDate != today {
-		return MaxDailyRenames
+	return s.remainingRenamesLocked(u, s.nowFunc())
+}
+
+// RemainingRenamesToday 为 RemainingRenames 的兼容别名。
+func (s *UserStore) RemainingRenamesToday(uid int64) int {
+	return s.RemainingRenames(uid)
+}
+
+// GrantRenameCredit 为指定玩家增加 delta 次额外改名机会（如使用改名卡），并返回最新剩余改名总次数。
+func (s *UserStore) GrantRenameCredit(uid int64, delta int) (int, error) {
+	if uid <= 0 {
+		return 0, ErrUserNotFound
 	}
-	rem := MaxDailyRenames - u.RenameCountToday
-	if rem < 0 {
-		return 0
+	if delta <= 0 {
+		return 0, ErrInvalidRenameCredit
 	}
-	return rem
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	u, ok := s.byUID[uid]
+	if !ok {
+		return 0, ErrUserNotFound
+	}
+	now := s.nowFunc()
+	u.ExtraRenameCredits += delta
+	u.LastActiveAt = now.UnixMilli()
+	_ = s.persistLocked()
+	return s.remainingRenamesLocked(u, now), nil
 }
 
 // validateAvatarID 校验头像标识：支持安全的预设国风头像 ID 或
@@ -1447,7 +1495,7 @@ func validateAvatarID(avatar string) error {
 }
 
 // UpdateProfile 更新玩家昵称与/或头像（支持预设头像 ID 或安全校验后的自定义图片 DataURL）。
-// 改名每日最多 5 次；仅更换头像或昵称未变化时不消耗改名次数。
+// 改名每周一 05:00 刷新 1 次免费额度，用完后可消耗改名卡额度；仅更换头像或昵称未变化时不消耗改名次数。
 func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (User, int, error) {
 	if uid <= 0 {
 		return User{}, 0, ErrUserNotFound
@@ -1456,7 +1504,7 @@ func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (U
 	trimmedAvatar := strings.TrimSpace(newAvatarID)
 	if trimmedAvatar != "" {
 		if err := validateAvatarID(trimmedAvatar); err != nil {
-			return User{}, s.RemainingRenamesToday(uid), err
+			return User{}, s.RemainingRenames(uid), err
 		}
 	}
 
@@ -1469,21 +1517,25 @@ func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (U
 	}
 
 	now := s.nowFunc()
-	today := now.Format("2006-01-02")
-	if u.RenameDate != today {
-		u.RenameDate = today
-		u.RenameCountToday = 0
+	weekKey := renameWeekKey(now)
+	if u.RenameWeek != weekKey {
+		u.RenameWeek = weekKey
+		u.RenameUsedThisWeek = false
 	}
 
 	if trimmedNick != "" && trimmedNick != u.Nickname {
 		runeLen := utf8.RuneCountInString(trimmedNick)
 		if runeLen < MinRenameRunes || runeLen > MaxRenameRunes {
-			return User{}, MaxDailyRenames - u.RenameCountToday, ErrInvalidNickname
+			return User{}, s.remainingRenamesLocked(u, now), ErrInvalidNickname
 		}
 		if existingUID, taken := s.byNickname[trimmedNick]; taken && existingUID != uid {
-			return User{}, MaxDailyRenames - u.RenameCountToday, ErrNicknameTaken
+			return User{}, s.remainingRenamesLocked(u, now), ErrNicknameTaken
 		}
-		if u.RenameCountToday >= MaxDailyRenames {
+		if !u.RenameUsedThisWeek {
+			u.RenameUsedThisWeek = true
+		} else if u.ExtraRenameCredits > 0 {
+			u.ExtraRenameCredits--
+		} else {
 			return User{}, 0, ErrRenameLimitExceeded
 		}
 		if curUID, exists := s.byNickname[u.Nickname]; exists && curUID == uid {
@@ -1491,7 +1543,6 @@ func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (U
 		}
 		u.Nickname = trimmedNick
 		s.byNickname[trimmedNick] = uid
-		u.RenameCountToday++
 	}
 
 	if trimmedAvatar != "" {
@@ -1501,9 +1552,5 @@ func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (U
 	u.LastActiveAt = now.UnixMilli()
 	_ = s.persistLocked()
 
-	remaining := MaxDailyRenames - u.RenameCountToday
-	if remaining < 0 {
-		remaining = 0
-	}
-	return *u, remaining, nil
+	return *u, s.remainingRenamesLocked(u, now), nil
 }

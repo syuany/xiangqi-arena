@@ -132,6 +132,39 @@ func (s *Service) EquipSkin(ctx context.Context, uid, skinID int64) (SkinCategor
 	return cat, loadout, nil
 }
 
+// ConsumeItem acquires the per-user lock, verifies the player holds at least
+// one instance of the consumable item, decrements its count, and returns the
+// remaining count.
+func (s *Service) ConsumeItem(ctx context.Context, uid, itemID int64) (int, error) {
+	if uid <= 0 || itemID <= 0 {
+		return 0, ErrInvalidParam
+	}
+
+	unlock, err := s.locker.Lock(ctx, fmt.Sprintf("%s%d", userLockPrefix, uid), s.lockTTL)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
+	return s.repo.ConsumeItemTx(ctx, uid, itemID)
+}
+
+// RestoreItem acquires the per-user lock and restores one instance of the
+// specified consumable item (used for compensation when a post-consume step fails).
+func (s *Service) RestoreItem(ctx context.Context, uid, itemID int64) (int, error) {
+	if uid <= 0 || itemID <= 0 {
+		return 0, ErrInvalidParam
+	}
+
+	unlock, err := s.locker.Lock(ctx, fmt.Sprintf("%s%d", userLockPrefix, uid), s.lockTTL)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
+	return s.repo.RestoreItemTx(ctx, uid, itemID)
+}
+
 // GetLoadout returns the player's currently equipped skin loadout, consulting
 // the Redis cache when configured.
 func (s *Service) GetLoadout(ctx context.Context, uid int64) (Loadout, error) {

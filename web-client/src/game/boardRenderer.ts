@@ -21,8 +21,8 @@ const PIECE_DRAW_RATIO = 0.94;
 const LAST_MOVE_ORIGIN_RATIO = 0.22;
 const LAST_MOVE_ORIGIN_DOT_RATIO = 0.082;
 const LAST_MOVE_DEST_RATIO = 0.395;
-const LEGAL_DOT_RADIUS_RATIO = 0.135;
-const LEGAL_DOT_MIN_RADIUS_PX = 5.5;
+const LEGAL_DOT_RADIUS_RATIO = 0.16;
+const LEGAL_DOT_MIN_RADIUS_PX = 4.5;
 const LEGAL_CAPTURE_RING_RATIO = 0.43;
 const MAX_DPR = 2.5;
 const SKINS_BASE_PATH = '/assets/skins';
@@ -1580,36 +1580,32 @@ export class BoardRenderer {
     for (const target of targets) {
       const pt = this.toDisplayCoords(target, perspective);
       if (occupiedKeys.has(posKey(target))) {
-        // Capturable enemy piece: crisp white target ring with subtle dark outer halo
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.38)';
-        ctx.shadowBlur = 4;
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.42)';
-        ctx.lineWidth = 4.4;
+        // Capturable enemy piece: refined soft translucent white target ring
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.24)';
+        ctx.shadowBlur = 3;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+        ctx.lineWidth = 2.0;
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, captureRingRadius, 0, Math.PI * 2);
         ctx.stroke();
-
         ctx.shadowBlur = 0;
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-        ctx.lineWidth = 2.4;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, captureRingRadius, 0, Math.PI * 2);
-        ctx.stroke();
       } else {
-        // Empty legal intersection: crisp white dot with subtle dark halo for light/dark contrast
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
-        ctx.shadowBlur = 4;
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        // Empty legal intersection: smaller translucent white radial-gradient glow
+        const grad = ctx.createRadialGradient(
+          pt.x,
+          pt.y,
+          0,
+          pt.x,
+          pt.y,
+          dotRadius,
+        );
+        grad.addColorStop(0, 'rgba(255, 255, 255, 0.85)');
+        grad.addColorStop(0.55, 'rgba(255, 255, 255, 0.35)');
+        grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, dotRadius, 0, Math.PI * 2);
         ctx.fill();
-
-        ctx.shadowBlur = 0;
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.34)';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, dotRadius, 0, Math.PI * 2);
-        ctx.stroke();
       }
     }
     ctx.restore();

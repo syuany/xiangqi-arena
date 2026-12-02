@@ -372,8 +372,10 @@ func TestMemoryLeaderboardRankingAndSelfRank(t *testing.T) {
 	}
 }
 
-func TestUserStoreGuestCleanupAndDailyRenameQuota(t *testing.T) {
-	now := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+func TestUserStoreGuestCleanupAndWeeklyRenameQuota(t *testing.T) {
+	// 2026-11-01 是周日 10:00 CST（UTC+8），属于 2026-10-26 周一 05:00 开始的周期。
+	cst := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 11, 1, 10, 0, 0, 0, cst)
 	statePath := t.TempDir() + "/users.json"
 
 	store := NewUserStore(
@@ -401,32 +403,53 @@ func TestUserStoreGuestCleanupAndDailyRenameQuota(t *testing.T) {
 
 	// 1. 仅更换头像不消耗改名次数
 	updated, rem, err := store.UpdateProfile(regUser.UID, "", "ink_jade")
-	if err != nil || updated.AvatarID != "ink_jade" || rem != MaxDailyRenames {
-		t.Fatalf("avatar-only update = (%+v, rem=%d, err=%v), want avatar=ink_jade rem=%d", updated, rem, err, MaxDailyRenames)
+	if err != nil || updated.AvatarID != "ink_jade" || rem != WeeklyFreeRenames {
+		t.Fatalf("avatar-only update = (%+v, rem=%d, err=%v), want avatar=ink_jade rem=%d", updated, rem, err, WeeklyFreeRenames)
 	}
 
-	// 2. 同日连续改名 5 次应成功，第 6 次触发每日限额
-	for i := 1; i <= MaxDailyRenames; i++ {
-		nick := fmt.Sprintf("棋客%d号", i)
-		u, r, uErr := store.UpdateProfile(regUser.UID, nick, "")
-		if uErr != nil || u.Nickname != nick || r != MaxDailyRenames-i {
-			t.Fatalf("rename #%d = (%+v, rem=%d, err=%v)", i, u, r, uErr)
-		}
+	// 2. 本周首次改名成功（剩余 0），第二次触发每周限额
+	u, r, uErr := store.UpdateProfile(regUser.UID, "棋客1号", "")
+	if uErr != nil || u.Nickname != "棋客1号" || r != 0 {
+		t.Fatalf("1st rename = (%+v, rem=%d, err=%v), want rem=0", u, r, uErr)
 	}
-	if _, _, err := store.UpdateProfile(regUser.UID, "棋客6号", ""); !errors.Is(err, ErrRenameLimitExceeded) {
-		t.Fatalf("6th rename error = %v, want %v", err, ErrRenameLimitExceeded)
+	if _, _, err := store.UpdateProfile(regUser.UID, "棋客2号", ""); !errors.Is(err, ErrRenameLimitExceeded) {
+		t.Fatalf("2nd rename error = %v, want %v", err, ErrRenameLimitExceeded)
 	}
 
-	// 3. 跨天后改名次数自动重置
-	now = now.Add(25 * time.Hour)
-	if rem := store.RemainingRenamesToday(regUser.UID); rem != MaxDailyRenames {
-		t.Fatalf("next-day remaining renames = %d, want %d", rem, MaxDailyRenames)
+	// 3. 北京时间周一 04:59:59（即周日 20:59:59 UTC）尚未刷新，仍为 0 次
+	now = time.Date(2026, 11, 1, 20, 59, 59, 0, time.UTC)
+	if rem := store.RemainingRenames(regUser.UID); rem != 0 {
+		t.Fatalf("Monday 04:59:59 CST remaining renames = %d, want 0", rem)
 	}
-	if _, rem, err := store.UpdateProfile(regUser.UID, "次日棋客", ""); err != nil || rem != MaxDailyRenames-1 {
-		t.Fatalf("next-day rename = (rem=%d, err=%v), want (%d, nil)", rem, err, MaxDailyRenames-1)
+	if _, _, err := store.UpdateProfile(regUser.UID, "棋客早鸟", ""); !errors.Is(err, ErrRenameLimitExceeded) {
+		t.Fatalf("Monday 04:59:59 CST rename error = %v, want %v", err, ErrRenameLimitExceeded)
 	}
 
-	// 4. 超过 7 天未活跃：仅游客被清理，正式账号与受保护的 dev 账号均永不过期
+	// 4. 北京时间周一 05:00:00（即周日 21:00:00 UTC）整点刷新为 1 次免费改名
+	now = time.Date(2026, 11, 1, 21, 0, 0, 0, time.UTC)
+	if rem := store.RemainingRenames(regUser.UID); rem != WeeklyFreeRenames {
+		t.Fatalf("Monday 05:00:00 CST remaining renames = %d, want %d", rem, WeeklyFreeRenames)
+	}
+	if _, rem, err := store.UpdateProfile(regUser.UID, "新周棋客", ""); err != nil || rem != 0 {
+		t.Fatalf("Monday 05:00:00 CST rename = (rem=%d, err=%v), want (0, nil)", rem, err)
+	}
+
+	// 5. 发放改名卡额外额度（GrantRenameCredit）后可再次改名，且持久化不丢失
+	if _, err := store.GrantRenameCredit(regUser.UID, 0); !errors.Is(err, ErrInvalidRenameCredit) {
+		t.Fatalf("GrantRenameCredit(0) error = %v, want %v", err, ErrInvalidRenameCredit)
+	}
+	afterGrant, err := store.GrantRenameCredit(regUser.UID, 1)
+	if err != nil || afterGrant != 1 {
+		t.Fatalf("GrantRenameCredit(1) = (%d, %v), want (1, nil)", afterGrant, err)
+	}
+	if _, rem, err := store.UpdateProfile(regUser.UID, "改名卡棋客", ""); err != nil || rem != 0 {
+		t.Fatalf("rename with credit = (rem=%d, err=%v), want (0, nil)", rem, err)
+	}
+	if _, _, err := store.UpdateProfile(regUser.UID, "超额棋客", ""); !errors.Is(err, ErrRenameLimitExceeded) {
+		t.Fatalf("rename after credit spent error = %v, want %v", err, ErrRenameLimitExceeded)
+	}
+
+	// 6. 超过 7 天未活跃：仅游客被清理，正式账号与受保护的 dev 账号均永不过期
 	now = now.Add(8 * 24 * time.Hour)
 	removed := store.CleanupInactiveGuests()
 	if removed != 1 {
@@ -458,19 +481,19 @@ func TestUserStoreCustomAvatarDataURLValidationAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateProfile(valid webp) error = %v", err)
 	}
-	if updated.AvatarID != validWebP || rem != MaxDailyRenames {
-		t.Fatalf("UpdateProfile(valid webp) = (avatar=%q, rem=%d), want (%q, %d)", updated.AvatarID, rem, validWebP, MaxDailyRenames)
+	if updated.AvatarID != validWebP || rem != WeeklyFreeRenames {
+		t.Fatalf("UpdateProfile(valid webp) = (avatar=%q, rem=%d), want (%q, %d)", updated.AvatarID, rem, validWebP, WeeklyFreeRenames)
 	}
 
 	validPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00})
 	updated, rem, err = store.UpdateProfile(u.UID, "", validPNG)
-	if err != nil || updated.AvatarID != validPNG || rem != MaxDailyRenames {
+	if err != nil || updated.AvatarID != validPNG || rem != WeeklyFreeRenames {
 		t.Fatalf("UpdateProfile(valid png) = (avatar=%q, rem=%d, err=%v)", updated.AvatarID, rem, err)
 	}
 
 	validJPEG := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10})
 	updated, rem, err = store.UpdateProfile(u.UID, "", validJPEG)
-	if err != nil || updated.AvatarID != validJPEG || rem != MaxDailyRenames {
+	if err != nil || updated.AvatarID != validJPEG || rem != WeeklyFreeRenames {
 		t.Fatalf("UpdateProfile(valid jpeg) = (avatar=%q, rem=%d, err=%v)", updated.AvatarID, rem, err)
 	}
 
@@ -515,8 +538,8 @@ func TestUserStoreCustomAvatarDataURLValidationAndPersistence(t *testing.T) {
 	if after.AvatarID != validJPEG {
 		t.Errorf("avatar after rejected updates = %q, want %q", after.AvatarID, validJPEG)
 	}
-	if gotRem := store.RemainingRenamesToday(u.UID); gotRem != MaxDailyRenames {
-		t.Errorf("remaining renames after avatar updates = %d, want %d", gotRem, MaxDailyRenames)
+	if gotRem := store.RemainingRenames(u.UID); gotRem != WeeklyFreeRenames {
+		t.Errorf("remaining renames after avatar updates = %d, want %d", gotRem, WeeklyFreeRenames)
 	}
 }
 

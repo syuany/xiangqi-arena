@@ -353,6 +353,8 @@ type Server struct {
 	analyzeMu       sync.Mutex
 	analyzeInflight map[int64]bool
 
+	useItemMu sync.Mutex
+
 	worldChatCancel func()
 
 	ctx    context.Context
@@ -559,6 +561,7 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdShopListReq, s.handleShopList)
 	s.router.Handle(CmdShopBuyReq, s.handleShopBuy)
 	s.router.Handle(CmdSkinEquipReq, s.handleSkinEquip)
+	s.router.Handle(CmdUseItemReq, s.handleUseItem)
 }
 
 // ServeWS 处理单个客户端的 WebSocket 升级与读写主循环。
@@ -733,7 +736,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		Nickname:         user.Nickname,
 		IsGuest:          user.IsGuest,
 		AvatarID:         user.AvatarID,
-		RemainingRenames: s.users.RemainingRenamesToday(user.UID),
+		RemainingRenames: s.users.RemainingRenames(user.UID),
 		Token:            token,
 		ELO:              user.ELO,
 		RankTitle:        match.RankTitle(user.ELO),
@@ -2900,6 +2903,69 @@ func (s *Server) handleSkinEquip(ctx context.Context, sess Session, seq uint64, 
 		}
 	}
 	return nil
+}
+
+func (s *Server) handleUseItem(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if s.shop == nil || s.users == nil {
+		s.sendError(sess, CmdUseItemResp, seq, ErrInternal, "item service unavailable")
+		return nil
+	}
+	if _, ok := s.requireRegisteredUser(sess, CmdUseItemResp, seq); !ok {
+		return nil
+	}
+	var req UseItemReq
+	if err := json.Unmarshal(payload, &req); err != nil {
+		s.sendError(sess, CmdUseItemResp, seq, ErrInvalidParam, "invalid use item payload")
+		return nil
+	}
+	if req.ItemID <= 0 {
+		s.sendError(sess, CmdUseItemResp, seq, ErrInvalidParam, "invalid item_id")
+		return nil
+	}
+
+	switch req.ItemID {
+	case shop.RenameCardSkinID:
+		uid := sess.UID()
+		s.useItemMu.Lock()
+		if s.users.RemainingRenames(uid) > 0 {
+			s.useItemMu.Unlock()
+			s.sendError(sess, CmdUseItemResp, seq, ErrInvalidParam, "当前仍有可用改名次数，无需使用改名卡")
+			return nil
+		}
+		remainingCount, err := s.shop.ConsumeItem(ctx, uid, shop.RenameCardSkinID)
+		if err != nil {
+			s.useItemMu.Unlock()
+			s.sendError(sess, CmdUseItemResp, seq, mapShopError(err), err.Error())
+			return nil
+		}
+		remainingRenames, err := s.users.GrantRenameCredit(uid, 1)
+		if err != nil {
+			if _, restoreErr := s.shop.RestoreItem(ctx, uid, shop.RenameCardSkinID); restoreErr != nil {
+				s.logger.Error("failed to restore rename card after grant credit failure",
+					zap.Int64("uid", uid),
+					zap.Int64("item_id", shop.RenameCardSkinID),
+					zap.Error(restoreErr),
+				)
+			}
+			s.useItemMu.Unlock()
+			s.sendError(sess, CmdUseItemResp, seq, ErrInternal, err.Error())
+			return nil
+		}
+		s.useItemMu.Unlock()
+		frame, err := MarshalEnvelope(CmdUseItemResp, seq, ErrOK, "", UseItemResp{
+			ItemID:           req.ItemID,
+			RemainingCount:   remainingCount,
+			RemainingRenames: remainingRenames,
+		})
+		if err != nil {
+			return err
+		}
+		_ = sess.Send(frame)
+		return nil
+	default:
+		s.sendError(sess, CmdUseItemResp, seq, ErrInvalidParam, "不支持使用该道具")
+		return nil
+	}
 }
 
 func (s *Server) userPoints(ctx context.Context, uid int64) int64 {

@@ -83,6 +83,7 @@ import {
   type SkinItem,
   type SkinLoadout,
   type UpdateProfileResp,
+  type UseItemResp,
   type VisiblePiece,
   type WsEnvelope,
   pieceLabel,
@@ -111,7 +112,14 @@ import {
 } from './game/wallpapers';
 
 type ThemeMode = 'dark' | 'light';
-type DrawerTab = 'create' | 'join' | 'rank' | 'chat' | 'shop' | 'replay';
+type DrawerTab =
+  | 'create'
+  | 'join'
+  | 'rank'
+  | 'chat'
+  | 'shop'
+  | 'backpack'
+  | 'replay';
 type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename';
 type AppView = 'home' | 'xiangqi' | 'jieqi' | 'banqi' | 'game' | 'auth';
 type AuthViewMode = 'login' | 'register' | 'upgrade';
@@ -121,6 +129,7 @@ type LobbyFriendMode = null | 'create' | 'join';
 const GUEST_NICKNAME_PREFIX = '游客';
 const MIN_RENAME_RUNES = 2;
 const MAX_RENAME_RUNES = 16;
+const WEEKLY_FREE_RENAMES = 1;
 const MIN_USERNAME_LEN = 3;
 const MAX_USERNAME_LEN = 20;
 const MIN_PASSWORD_LEN = 6;
@@ -275,8 +284,9 @@ const authShowConfirmPassword = ref(false);
 const authSubmitting = ref(false);
 const authLoadingCaptcha = ref(false);
 const authError = ref('');
-const remainingRenames = ref<number>(5);
+const remainingRenames = ref<number>(WEEKLY_FREE_RENAMES);
 const isUpdatingProfile = ref(false);
+const isUsingItem = ref(false);
 const accountWrapRef = ref<HTMLElement | null>(null);
 const avatarFileInputRef = ref<HTMLInputElement | null>(null);
 const accountPopoverOpen = ref(false);
@@ -403,6 +413,7 @@ const aiSkinPickerRef = ref<HTMLElement | null>(null);
 const replayFileInputRef = ref<HTMLInputElement | null>(null);
 const aiPieceSkinId = ref<number>(0);
 const shopCategory = ref<SkinCategoryValue>(SkinCategory.UNSPECIFIED);
+const backpackCategory = ref<SkinCategoryValue>(SkinCategory.PIECE);
 const shopItems = ref<SkinItem[]>([]);
 const pendingOrderNos = ref<Record<number, string>>({});
 
@@ -1011,7 +1022,7 @@ function toggleDrawer(tab: DrawerTab): void {
   activeDrawer.value = tab;
   if (tab === 'rank' && loggedIn.value) {
     requestLeaderboard();
-  } else if (tab === 'shop' && loggedIn.value) {
+  } else if ((tab === 'shop' || tab === 'backpack') && loggedIn.value) {
     requestShopList();
   }
 }
@@ -1438,6 +1449,18 @@ const visibleShopItems = computed<SkinItem[]>(() => {
   return shopItems.value.filter((item) => item.category === shopCategory.value);
 });
 
+const visibleBackpackItems = computed<SkinItem[]>(() =>
+  shopItems.value.filter((item) => {
+    if (item.category !== backpackCategory.value) {
+      return false;
+    }
+    if (item.consumable) {
+      return (item.owned_count ?? 0) > 0;
+    }
+    return item.owned;
+  }),
+);
+
 const ownedPieceSkins = computed<SkinItem[]>(() => {
   const owned = shopItems.value.filter(
     (item) => item.category === SkinCategory.PIECE && item.owned,
@@ -1746,6 +1769,16 @@ function handleEquipSkin(skinId: number): void {
   wsClient.send(CmdId.SKIN_EQUIP_REQ, { skin_id: skinId });
 }
 
+function handleUseItem(itemId: number): void {
+  if (!loggedIn.value || isUsingItem.value) return;
+  if (isGuest.value) {
+    showToast('游客账号暂不支持使用道具，请先注册正式账号');
+    return;
+  }
+  isUsingItem.value = true;
+  wsClient.send(CmdId.USE_ITEM_REQ, { item_id: itemId });
+}
+
 function requestLeaderboard(): void {
   if (!wsClient.isOpen()) return;
   wsClient.send(CmdId.LEADERBOARD_REQ, {
@@ -1808,6 +1841,9 @@ function handleEnvelope(env: WsEnvelope): void {
     if (env.cmd === CmdId.UPDATE_PROFILE_REQ || env.cmd === CmdId.UPDATE_PROFILE_RESP) {
       isUpdatingProfile.value = false;
     }
+    if (env.cmd === CmdId.USE_ITEM_REQ || env.cmd === CmdId.USE_ITEM_RESP) {
+      isUsingItem.value = false;
+    }
     if (env.cmd === CmdId.LEAVE_ROOM_REQ || env.cmd === CmdId.LEAVE_ROOM_RESP) {
       if (pendingReloadAfterLeave) {
         pendingReloadAfterLeave = false;
@@ -1866,7 +1902,7 @@ function handleEnvelope(env: WsEnvelope): void {
       isGuest.value =
         data.is_guest ?? data.nickname.startsWith(GUEST_NICKNAME_PREFIX);
       myAvatarId.value = data.avatar_id || '';
-      remainingRenames.value = data.remaining_renames ?? 5;
+      remainingRenames.value = data.remaining_renames ?? WEEKLY_FREE_RENAMES;
       renameInput.value = data.nickname;
       savedReplays.value = loadUserReplays(data.uid);
       myToken.value = data.token;
@@ -2439,6 +2475,24 @@ function handleEnvelope(env: WsEnvelope): void {
       break;
     }
 
+    case CmdId.USE_ITEM_RESP: {
+      const resp = env.payload as UseItemResp;
+      isUsingItem.value = false;
+      remainingRenames.value = resp.remaining_renames;
+      shopItems.value = shopItems.value.map((item) =>
+        item.skin_id === resp.item_id
+          ? {
+              ...item,
+              owned_count: resp.remaining_count,
+              owned: resp.remaining_count > 0,
+            }
+          : item,
+      );
+      showToast('已使用改名卡，获得 1 次改名机会');
+      requestShopList();
+      break;
+    }
+
     case CmdId.KICK_OUT_NOTIFY: {
       clearPveReadyTimer();
       pveReadyStage.value = 'none';
@@ -2450,6 +2504,7 @@ function handleEnvelope(env: WsEnvelope): void {
       isRequestingHint.value = false;
       pendingHintContext.value = null;
       isOfferingDraw.value = false;
+      isUsingItem.value = false;
       stopMatchTimer();
       connNotice.value = env.message || '账号已在其他设备登录';
       break;
@@ -2468,6 +2523,7 @@ const wsClient = new WsClient({
       isRequestingHint.value = false;
       pendingHintContext.value = null;
       isOfferingDraw.value = false;
+      isUsingItem.value = false;
       stopMatchTimer();
       return;
     }
@@ -2756,6 +2812,7 @@ function handleLogout(): void {
   settlePendingAuthLogin(false);
   loggedIn.value = false;
   isGuest.value = false;
+  isUsingItem.value = false;
   myUid.value = 0;
   myUsername.value = '';
   myNickname.value = '';
@@ -3395,7 +3452,7 @@ function handleRename(): void {
     return;
   }
   if (remainingRenames.value <= 0) {
-    showToast('今日改名次数已用完（每日限 5 次）');
+    showToast('本周免费改名次数已用完（每周一 05:00 刷新），可在商城兑换改名卡');
     return;
   }
   isUpdatingProfile.value = true;
@@ -4336,7 +4393,7 @@ onBeforeUnmount(() => {
                           {{
                             isInPlayingMatch
                               ? '对局中不可改'
-                              : `剩余 ${remainingRenames}/5`
+                              : `剩余 ${remainingRenames} 次`
                           }}
                         </span>
                         <span class="account-menu-chevron" aria-hidden="true">›</span>
@@ -4373,6 +4430,9 @@ onBeforeUnmount(() => {
                           保存
                         </button>
                       </div>
+                      <p class="account-rename-info">
+                        剩余改名次数：{{ remainingRenames }} 次（每周一 05:00 免费刷新 1 次）
+                      </p>
                       <p v-if="isInPlayingMatch" class="account-rename-lock">
                         对局进行中暂不可改名
                       </p>
@@ -5987,6 +6047,27 @@ onBeforeUnmount(() => {
         </svg>
         <span>商城</span>
       </button>
+
+      <button
+        class="rail-item"
+        :class="{ active: activeDrawer === 'backpack' }"
+        @click="toggleDrawer('backpack')"
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M9 6V5a3 3 0 0 1 6 0v1" />
+          <rect x="4" y="6" width="16" height="15" rx="3" />
+          <path d="M4 12h16" />
+          <path d="M9 12v3a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-3" />
+        </svg>
+        <span>背包</span>
+      </button>
     </nav>
 
     <!-- Restrained translucent side drawer -->
@@ -6004,7 +6085,9 @@ onBeforeUnmount(() => {
                     ? '聊天'
                     : activeDrawer === 'replay'
                       ? '复盘分析'
-                      : '积分商城'
+                      : activeDrawer === 'backpack'
+                        ? '我的背包'
+                        : '积分商城'
           }}
         </span>
         <button
@@ -6313,6 +6396,13 @@ onBeforeUnmount(() => {
           </button>
           <button
             class="seg-btn"
+            :class="{ active: shopCategory === SkinCategory.PIECE }"
+            @click="shopCategory = SkinCategory.PIECE"
+          >
+            棋子
+          </button>
+          <button
+            class="seg-btn"
             :class="{ active: shopCategory === SkinCategory.BOARD }"
             @click="shopCategory = SkinCategory.BOARD"
           >
@@ -6320,10 +6410,10 @@ onBeforeUnmount(() => {
           </button>
           <button
             class="seg-btn"
-            :class="{ active: shopCategory === SkinCategory.PIECE }"
-            @click="shopCategory = SkinCategory.PIECE"
+            :class="{ active: shopCategory === SkinCategory.ITEM }"
+            @click="shopCategory = SkinCategory.ITEM"
           >
-            棋子
+            道具
           </button>
         </div>
 
@@ -6332,29 +6422,57 @@ onBeforeUnmount(() => {
             v-for="item in visibleShopItems"
             :key="item.skin_id"
             class="shop-row"
-            :class="{ equipped: item.equipped }"
           >
+            <div
+              v-if="item.category === SkinCategory.ITEM"
+              class="shop-thumb item-thumb"
+              aria-hidden="true"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <rect x="3" y="5" width="18" height="14" rx="2.5" />
+                <path d="M7 10h6" />
+                <path d="M7 14h4" />
+                <path d="M15.5 13.5l2-2 1.5 1.5-2 2-2 .5.5-2z" />
+              </svg>
+            </div>
             <img
+              v-else
               :src="getSkinPreviewImageUrl(item.skin_id)"
               :alt="item.name"
               class="shop-thumb"
               :class="{ round: item.category === SkinCategory.PIECE }"
             />
             <div class="shop-info">
-              <div class="shop-name">{{ item.name }}</div>
+              <div class="shop-name-row">
+                <span class="shop-name">{{ item.name }}</span>
+                <span
+                  v-if="item.consumable && (item.owned_count ?? 0) > 0"
+                  class="shop-owned-badge"
+                >
+                  持有 ×{{ item.owned_count }}
+                </span>
+              </div>
               <div class="shop-price">
                 {{ item.price_points === 0 ? '免费' : `${item.price_points} 积分` }}
               </div>
+              <div v-if="item.description" class="shop-desc">
+                {{ item.description }}
+              </div>
             </div>
             <div class="shop-action">
-              <span v-if="item.equipped" class="equipped-text">使用中</span>
-              <button
-                v-else-if="item.owned"
-                class="ghost-btn"
-                @click="handleEquipSkin(item.skin_id)"
+              <span
+                v-if="!item.consumable && item.owned"
+                class="owned-status-text"
               >
-                使用
-              </button>
+                已拥有
+              </span>
               <button
                 v-else
                 class="solid-btn compact"
@@ -6362,6 +6480,115 @@ onBeforeUnmount(() => {
                 @click="handleBuySkin(item.skin_id)"
               >
                 兑换
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Backpack drawer -->
+      <div v-else-if="activeDrawer === 'backpack'" class="drawer-body">
+        <div class="drawer-toolbar">
+          <span class="muted-text">
+            已拥有：<strong>{{ visibleBackpackItems.length }}</strong>
+          </span>
+          <button class="ghost-btn" :disabled="!loggedIn" @click="requestShopList">
+            刷新
+          </button>
+        </div>
+
+        <div class="segmented">
+          <button
+            class="seg-btn"
+            :class="{ active: backpackCategory === SkinCategory.PIECE }"
+            @click="backpackCategory = SkinCategory.PIECE"
+          >
+            棋子
+          </button>
+          <button
+            class="seg-btn"
+            :class="{ active: backpackCategory === SkinCategory.BOARD }"
+            @click="backpackCategory = SkinCategory.BOARD"
+          >
+            棋盘
+          </button>
+          <button
+            class="seg-btn"
+            :class="{ active: backpackCategory === SkinCategory.ITEM }"
+            @click="backpackCategory = SkinCategory.ITEM"
+          >
+            道具
+          </button>
+        </div>
+
+        <div v-if="visibleBackpackItems.length === 0" class="drawer-desc">
+          {{
+            backpackCategory === SkinCategory.ITEM
+              ? '暂无道具，可前往商城兑换改名卡'
+              : '暂无已拥有装扮，可前往商城兑换'
+          }}
+        </div>
+
+        <div v-else class="shop-list">
+          <div
+            v-for="item in visibleBackpackItems"
+            :key="item.skin_id"
+            class="shop-row"
+            :class="{ equipped: !item.consumable && item.equipped }"
+          >
+            <div
+              v-if="item.category === SkinCategory.ITEM"
+              class="shop-thumb item-thumb"
+              aria-hidden="true"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <rect x="3" y="5" width="18" height="14" rx="2.5" />
+                <path d="M7 10h6" />
+                <path d="M7 14h4" />
+                <path d="M15.5 13.5l2-2 1.5 1.5-2 2-2 .5.5-2z" />
+              </svg>
+            </div>
+            <img
+              v-else
+              :src="getSkinPreviewImageUrl(item.skin_id)"
+              :alt="item.name"
+              class="shop-thumb"
+              :class="{ round: item.category === SkinCategory.PIECE }"
+            />
+            <div class="shop-info">
+              <div class="shop-name-row">
+                <span class="shop-name">{{ item.name }}</span>
+                <span v-if="item.consumable" class="shop-owned-badge">
+                  ×{{ item.owned_count }}
+                </span>
+              </div>
+              <div v-if="item.description" class="shop-desc">
+                {{ item.description }}
+              </div>
+            </div>
+            <div class="shop-action">
+              <button
+                v-if="item.consumable"
+                class="ghost-btn"
+                :disabled="isUsingItem"
+                @click="handleUseItem(item.skin_id)"
+              >
+                使用
+              </button>
+              <span v-else-if="item.equipped" class="equipped-text">使用中</span>
+              <button
+                v-else
+                class="ghost-btn"
+                @click="handleEquipSkin(item.skin_id)"
+              >
+                使用
               </button>
             </div>
           </div>
@@ -8928,6 +9155,45 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+.drawer-body::-webkit-scrollbar,
+.wp-grid-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.drawer-body::-webkit-scrollbar-track,
+.wp-grid-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.drawer-body::-webkit-scrollbar-thumb,
+.wp-grid-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+.drawer-body::-webkit-scrollbar-thumb:hover,
+.wp-grid-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+:root[data-theme='light'] .drawer-body,
+:root[data-theme='light'] .wp-grid-scroll {
+  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+
+:root[data-theme='light'] .drawer-body::-webkit-scrollbar-thumb,
+:root[data-theme='light'] .wp-grid-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+}
+
+:root[data-theme='light'] .drawer-body::-webkit-scrollbar-thumb:hover,
+:root[data-theme='light'] .wp-grid-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.35);
 }
 
 .drawer-desc {
@@ -9566,9 +9832,33 @@ onBeforeUnmount(() => {
   border-radius: 50%;
 }
 
+.shop-thumb.item-thumb {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.shop-thumb.item-thumb svg {
+  width: 22px;
+  height: 22px;
+}
+
 .shop-info {
   flex: 1;
   min-width: 0;
+}
+
+.shop-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .shop-name {
@@ -9577,8 +9867,28 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
 }
 
+.shop-owned-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
 .shop-price {
   font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.shop-desc {
+  font-size: 11px;
+  line-height: 1.4;
   color: var(--text-muted);
   margin-top: 2px;
 }
@@ -9593,7 +9903,8 @@ onBeforeUnmount(() => {
 
 .shop-action .ghost-btn,
 .shop-action .solid-btn.compact,
-.shop-action .equipped-text {
+.shop-action .equipped-text,
+.shop-action .owned-status-text {
   width: 72px;
   height: 28px;
   padding: 0;
@@ -9608,6 +9919,20 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--text-secondary);
   white-space: nowrap;
+}
+
+.owned-status-text {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.account-rename-info {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
 }
 
 @media (max-width: 780px) {
@@ -10335,6 +10660,8 @@ onBeforeUnmount(() => {
   flex: 1;
   overflow-y: auto;
   padding: 14px 16px 18px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
 }
 
 .wp-grid {
