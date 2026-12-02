@@ -38,6 +38,7 @@ const (
 	defaultJWTSecret         = "dev-change-me-in-prod"
 	defaultTopN              = 20
 	maxTopN                  = 100
+	maxRoomChatHistory       = 100
 	undoPenaltyPointsDivisor = 2
 )
 
@@ -159,6 +160,11 @@ type roomBinding struct {
 	lastDrawOfferAt  time.Time
 	drawOfferPending bool
 	undoUsed         bool
+}
+
+type analyzeTask struct {
+	token  uint64
+	cancel context.CancelFunc
 }
 
 // ServerOption 用于自定义 Gateway Server 的鉴权、匹配、聊天、排行榜与 Bot 参数。
@@ -346,12 +352,14 @@ type Server struct {
 	uidRoom         map[int64]string
 	rooms           map[string]*roomBinding
 	roomChatCancels map[string]func()
+	roomChatHistory map[string][]lobby.ChatMessage
 
 	botMu sync.Mutex
 	bots  map[string]*botRunner
 
-	analyzeMu       sync.Mutex
-	analyzeInflight map[int64]bool
+	analyzeMu      sync.Mutex
+	analyzeTasks   map[int64]analyzeTask
+	analyzeNextSeq uint64
 
 	useItemMu sync.Mutex
 
@@ -386,8 +394,9 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		uidRoom:          make(map[int64]string),
 		rooms:            make(map[string]*roomBinding),
 		roomChatCancels:  make(map[string]func()),
+		roomChatHistory:  make(map[string][]lobby.ChatMessage),
 		bots:             make(map[string]*botRunner),
-		analyzeInflight:  make(map[int64]bool),
+		analyzeTasks:     make(map[int64]analyzeTask),
 		ctx:              ctx,
 		cancel:           cancel,
 		upgrader: websocket.Upgrader{
@@ -557,6 +566,7 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdHintReq, s.handleHint)
 	s.router.Handle(CmdDrawOfferReq, s.handleDrawOffer)
 	s.router.Handle(CmdAnalyzeReq, s.handleAnalyze)
+	s.router.Handle(CmdAnalyzeCancelReq, s.handleAnalyzeCancel)
 	s.router.Handle(CmdLeaveRoomReq, s.handleLeaveRoom)
 	s.router.Handle(CmdShopListReq, s.handleShopList)
 	s.router.Handle(CmdShopBuyReq, s.handleShopBuy)
@@ -584,6 +594,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 		// 顶号被踢的旧连接退出时 removed==false，绝不误取消新连接匹配或误标离线。
 		if removed && uid != 0 {
 			s.matchPool.Cancel(uid)
+			s.cancelAnalyzeForUID(uid)
 			if roomID := s.roomOfUID(uid); roomID != "" && s.battle != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				_ = s.battle.UpdatePresence(ctx, roomID, uid, false)
@@ -764,6 +775,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitized); mErr == nil {
 				_ = sess.Send(snapFrame)
 			}
+			s.sendRoomChatHistory(sess, activeRoom)
 		}
 	}
 	return nil
@@ -1419,11 +1431,52 @@ func (s *Server) onWorldChat(msg lobby.ChatMessage) {
 }
 
 func (s *Server) onRoomChat(msg lobby.ChatMessage) {
+	s.recordRoomChat(msg)
 	frame, err := MarshalEnvelope(CmdChatBroadcast, 0, ErrOK, "", msg)
 	if err != nil {
 		return
 	}
 	s.broadcastToRoom(msg.RoomID, frame)
+}
+
+func (s *Server) recordRoomChat(msg lobby.ChatMessage) {
+	if msg.RoomID == "" {
+		return
+	}
+	s.roomMu.Lock()
+	defer s.roomMu.Unlock()
+	if _, active := s.rooms[msg.RoomID]; !active {
+		return
+	}
+	hist := append(s.roomChatHistory[msg.RoomID], msg)
+	if len(hist) > maxRoomChatHistory {
+		hist = append([]lobby.ChatMessage(nil), hist[len(hist)-maxRoomChatHistory:]...)
+	}
+	s.roomChatHistory[msg.RoomID] = hist
+}
+
+func (s *Server) sendRoomChatHistory(sess Session, roomID string) {
+	if sess == nil || roomID == "" {
+		return
+	}
+	s.roomMu.RLock()
+	src := s.roomChatHistory[roomID]
+	if len(src) == 0 {
+		s.roomMu.RUnlock()
+		return
+	}
+	hist := make([]lobby.ChatMessage, len(src))
+	copy(hist, src)
+	s.roomMu.RUnlock()
+
+	frame, err := MarshalEnvelope(CmdChatHistoryNotify, 0, ErrOK, "", ChatHistoryNotify{
+		RoomID:   roomID,
+		Messages: hist,
+	})
+	if err != nil {
+		return
+	}
+	_ = sess.Send(frame)
 }
 
 func (s *Server) handleLeaderboard(ctx context.Context, sess Session, seq uint64, payload []byte) error {
@@ -1574,6 +1627,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 				return mErr
 			}
 			_ = sess.Send(frame)
+			s.sendRoomChatHistory(sess, roomID)
 			return nil
 		}
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, err.Error())
@@ -1587,6 +1641,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 	}
 	s.attachSnapshotSkins(ctx, snap)
 	s.broadcastRoomSnapshotForRoom(ctx, roomID, sess.UID(), seq, snap)
+	s.sendRoomChatHistory(sess, roomID)
 	return nil
 }
 
@@ -1625,6 +1680,7 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 		return err
 	}
 	_ = sess.Send(frame)
+	s.sendRoomChatHistory(sess, roomID)
 	return nil
 }
 
@@ -2154,13 +2210,14 @@ func (s *Server) handleAnalyze(_ context.Context, sess Session, seq uint64, payl
 	}
 
 	uid := sess.UID()
+	taskCtx, taskCancel := context.WithCancel(s.ctx)
 	s.analyzeMu.Lock()
-	if s.analyzeInflight[uid] {
-		s.analyzeMu.Unlock()
-		s.sendError(sess, CmdAnalyzeResp, seq, ErrInvalidParam, "已有分析任务进行中，请稍候")
-		return nil
+	if prev, exists := s.analyzeTasks[uid]; exists && prev.cancel != nil {
+		prev.cancel()
 	}
-	s.analyzeInflight[uid] = true
+	s.analyzeNextSeq++
+	taskToken := s.analyzeNextSeq
+	s.analyzeTasks[uid] = analyzeTask{token: taskToken, cancel: taskCancel}
 	s.analyzeMu.Unlock()
 
 	sanitizedSnap := &rpc.RoomSnapshot{
@@ -2175,9 +2232,12 @@ func (s *Server) handleAnalyze(_ context.Context, sess Session, seq uint64, payl
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer taskCancel()
 		defer func() {
 			s.analyzeMu.Lock()
-			delete(s.analyzeInflight, uid)
+			if cur, ok := s.analyzeTasks[uid]; ok && cur.token == taskToken {
+				delete(s.analyzeTasks, uid)
+			}
 			s.analyzeMu.Unlock()
 		}()
 
@@ -2192,7 +2252,7 @@ func (s *Server) handleAnalyze(_ context.Context, sess Session, seq uint64, payl
 				budgetMs = s.aiTimeBudgetMs
 			}
 			aiTimeout := time.Duration(budgetMs)*time.Millisecond + 3*time.Second
-			aiCtx, aiCancel := context.WithTimeout(s.ctx, aiTimeout)
+			aiCtx, aiCancel := context.WithTimeout(taskCtx, aiTimeout)
 			aiRes, aiErr := s.ai.ComputeAIMove(aiCtx, rpc.AIMoveRequest{
 				RoomID:        "REPLAY-ANALYZE",
 				Snapshot:      sanitizedSnap,
@@ -2211,7 +2271,7 @@ func (s *Server) handleAnalyze(_ context.Context, sess Session, seq uint64, payl
 			}
 		}
 
-		if s.ctx.Err() != nil {
+		if taskCtx.Err() != nil {
 			return
 		}
 
@@ -2236,6 +2296,29 @@ func (s *Server) handleAnalyze(_ context.Context, sess Session, seq uint64, payl
 		_ = sess.Send(frame)
 	}()
 	return nil
+}
+
+func (s *Server) handleAnalyzeCancel(_ context.Context, sess Session, _ uint64, _ []byte) error {
+	if sess.UID() == 0 {
+		return nil
+	}
+	s.cancelAnalyzeForUID(sess.UID())
+	return nil
+}
+
+func (s *Server) cancelAnalyzeForUID(uid int64) {
+	if uid == 0 {
+		return
+	}
+	s.analyzeMu.Lock()
+	task, ok := s.analyzeTasks[uid]
+	if ok {
+		delete(s.analyzeTasks, uid)
+	}
+	s.analyzeMu.Unlock()
+	if ok && task.cancel != nil {
+		task.cancel()
+	}
 }
 
 func (s *Server) consumeBattleEvents() {
@@ -2666,6 +2749,7 @@ func (s *Server) reserveRoom(roomID string, redUID int64) bool {
 func (s *Server) releaseRoomReservation(roomID string) {
 	s.roomMu.Lock()
 	delete(s.rooms, roomID)
+	delete(s.roomChatHistory, roomID)
 	roomCount := len(s.rooms)
 	s.roomMu.Unlock()
 	s.setActiveRoomsMetric(roomCount)
@@ -2768,6 +2852,7 @@ func (s *Server) unbindRoom(roomID string) {
 		cancelChat = fn
 		delete(s.roomChatCancels, roomID)
 	}
+	delete(s.roomChatHistory, roomID)
 	roomCount := len(s.rooms)
 	s.roomMu.Unlock()
 	s.setActiveRoomsMetric(roomCount)

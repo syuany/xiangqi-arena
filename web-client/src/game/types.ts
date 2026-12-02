@@ -22,6 +22,7 @@ export const CmdId = {
   MATCH_FOUND_NOTIFY: 205,
   CHAT_SEND_REQ: 210,
   CHAT_BROADCAST: 211,
+  CHAT_HISTORY_NOTIFY: 212,
   LEADERBOARD_REQ: 220,
   LEADERBOARD_RESP: 221,
   ROOM_CREATE_REQ: 300,
@@ -43,6 +44,7 @@ export const CmdId = {
   LEAVE_ROOM_RESP: 318,
   USE_ITEM_REQ: 319,
   USE_ITEM_RESP: 320,
+  ANALYZE_CANCEL_REQ: 321,
   SHOP_LIST_REQ: 401,
   SHOP_LIST_RESP: 402,
   SHOP_BUY_REQ: 403,
@@ -391,6 +393,12 @@ export interface ChatBroadcast {
   sender_nickname: string;
   content: string;
   sent_at_ms: number;
+}
+
+/** Synced recent room chat history sent on reconnect / rejoin. */
+export interface ChatHistoryNotify {
+  room_id: string;
+  messages: ChatBroadcast[];
 }
 
 /** Single row in the ELO leaderboard response. */

@@ -47,6 +47,7 @@ import {
   type AnalyzeResp,
   type ChatBroadcast,
   ChatChannel,
+  type ChatHistoryNotify,
   CmdId,
   DEFAULT_BOARD_SKIN_ID,
   DEFAULT_INITIAL_POINTS,
@@ -459,6 +460,7 @@ const activeReplay = ref<SavedReplay | null>(null);
 const replayStepIndex = ref(0);
 const isAnalyzingStep = ref(false);
 const isBatchAnalyzing = ref(false);
+const analyzingStepIndex = ref<number | null>(null);
 let batchAnalyzeCancelled = false;
 let pendingAnalyzeWaiter: {
   requestId: string;
@@ -1867,6 +1869,25 @@ function formatTimeMs(tsMs: number): string {
   return `${hours}:${minutes}`;
 }
 
+function chatMessageKey(msg: ChatBroadcast): string {
+  return `${msg.sender_uid}:${msg.sent_at_ms}:${msg.content}`;
+}
+
+function mergeRoomMessages(incoming: readonly ChatBroadcast[]): void {
+  if (!incoming.length) return;
+  const seen = new Set<string>();
+  const merged: ChatBroadcast[] = [];
+  for (const msg of [...roomMessages.value, ...incoming]) {
+    if (msg.channel !== ChatChannel.ROOM) continue;
+    const key = chatMessageKey(msg);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(msg);
+  }
+  merged.sort((a, b) => a.sent_at_ms - b.sent_at_ms);
+  roomMessages.value = merged.slice(-MAX_CHAT_HISTORY);
+}
+
 function startMatchTimer(): void {
   stopMatchTimer();
   matchElapsedSec.value = 0;
@@ -1923,6 +1944,30 @@ const currentReplayNextMove = computed<Move | null>(() => {
 const currentReplayAnalysis = computed<StepAnalysis | null>(() => {
   if (!activeReplay.value) return null;
   return activeReplay.value.analysis?.[replayStepIndex.value] ?? null;
+});
+
+const replayTotalAnalyzableSteps = computed<number>(() => {
+  if (!activeReplay.value) return 0;
+  return Math.max(0, activeReplay.value.frames.length - 1);
+});
+
+const replayAnalyzedCount = computed<number>(() => {
+  const replay = activeReplay.value;
+  if (!replay || !replay.analysis) return 0;
+  const total = Math.max(0, replay.frames.length - 1);
+  let count = 0;
+  for (let i = 0; i < total; i++) {
+    if (replay.analysis[i]) {
+      count += 1;
+    }
+  }
+  return count;
+});
+
+const replayAnalysisPercent = computed<number>(() => {
+  const total = replayTotalAnalyzableSteps.value;
+  if (total <= 0) return 0;
+  return Math.min(100, Math.round((replayAnalyzedCount.value / total) * 100));
 });
 
 const selectedLegalTargets = computed<Position[]>(() => {
@@ -2283,13 +2328,35 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.CHAT_BROADCAST: {
       const msg = env.payload as ChatBroadcast;
       if (msg.channel === ChatChannel.ROOM) {
-        roomMessages.value = [...roomMessages.value, msg].slice(
-          -MAX_CHAT_HISTORY,
+        const key = chatMessageKey(msg);
+        const alreadyExists = roomMessages.value.some(
+          (existing) => chatMessageKey(existing) === key,
         );
+        if (!alreadyExists) {
+          roomMessages.value = [...roomMessages.value, msg].slice(
+            -MAX_CHAT_HISTORY,
+          );
+          if (chatPopoverOpen.value) {
+            scrollChatFeedToBottom();
+          } else if (msg.sender_uid !== myUid.value) {
+            unreadChatCount.value += 1;
+          }
+        }
+      }
+      break;
+    }
+
+    case CmdId.CHAT_HISTORY_NOTIFY: {
+      const hist = env.payload as ChatHistoryNotify;
+      if (
+        hist &&
+        Array.isArray(hist.messages) &&
+        snapshot.value?.room_id &&
+        hist.room_id === snapshot.value.room_id
+      ) {
+        mergeRoomMessages(hist.messages);
         if (chatPopoverOpen.value) {
           scrollChatFeedToBottom();
-        } else if (msg.sender_uid !== myUid.value) {
-          unreadChatCount.value += 1;
         }
       }
       break;
@@ -3969,8 +4036,43 @@ async function analyzeWholeReplay(): Promise<void> {
   }
   isBatchAnalyzing.value = true;
   batchAnalyzeCancelled = false;
-  try {
+  const attemptedFailed = new Set<number>();
+  let pausedByDisconnect = false;
+
+  const pickNextStepIndex = (): number | null => {
+    const curReplay = activeReplay.value;
+    if (!curReplay || curReplay.id !== replay.id) return null;
+    const analysisMap = curReplay.analysis ?? {};
+    // Prioritize the ply currently viewed by the user so they get instant feedback while browsing.
+    const viewedIdx = replayStepIndex.value;
+    if (
+      viewedIdx >= 0 &&
+      viewedIdx < totalStepsToAnalyze &&
+      !analysisMap[viewedIdx] &&
+      !attemptedFailed.has(viewedIdx)
+    ) {
+      return viewedIdx;
+    }
     for (let idx = 0; idx < totalStepsToAnalyze; idx++) {
+      if (!analysisMap[idx] && !attemptedFailed.has(idx)) {
+        return idx;
+      }
+    }
+    return null;
+  };
+
+  try {
+    while (!batchAnalyzeCancelled && !unmounted) {
+      if (!wsClient.isOpen() || !loggedIn.value) {
+        pausedByDisconnect = true;
+        break;
+      }
+      const nextIdx = pickNextStepIndex();
+      if (nextIdx === null || !activeReplay.value || activeReplay.value.id !== replay.id) {
+        break;
+      }
+      analyzingStepIndex.value = nextIdx;
+      const res = await requestStepAnalysis(activeReplay.value, nextIdx);
       if (
         batchAnalyzeCancelled ||
         unmounted ||
@@ -3979,22 +4081,8 @@ async function analyzeWholeReplay(): Promise<void> {
       ) {
         break;
       }
-      if (activeReplay.value.analysis?.[idx]) {
-        continue;
-      }
-      if (replayStepIndex.value !== idx) {
-        setReplayStep(idx, false);
-      } else {
-        renderer?.cancelAnimations();
-        redrawBoard();
-      }
-      const res = await requestStepAnalysis(activeReplay.value, idx);
-      if (
-        batchAnalyzeCancelled ||
-        unmounted ||
-        !activeReplay.value ||
-        activeReplay.value.id !== replay.id
-      ) {
+      if (!res && (!wsClient.isOpen() || !loggedIn.value)) {
+        pausedByDisconnect = true;
         break;
       }
       if (res) {
@@ -4002,34 +4090,53 @@ async function analyzeWholeReplay(): Promise<void> {
           ...activeReplay.value,
           analysis: {
             ...(activeReplay.value.analysis || {}),
-            [idx]: res,
+            [nextIdx]: res,
           },
         };
         savedReplays.value = updateReplayStepAnalysis(
           myUid.value,
           replay.id,
-          idx,
+          nextIdx,
           res,
         );
-        redrawBoard();
+        if (replayStepIndex.value === nextIdx) {
+          redrawBoard();
+        }
+      } else {
+        attemptedFailed.add(nextIdx);
       }
     }
-    if (!batchAnalyzeCancelled && !unmounted) {
-      showToast('整局 AI 逐手分析完成');
+    if (!batchAnalyzeCancelled && !unmounted && activeReplay.value?.id === replay.id) {
+      if (pausedByDisconnect) {
+        showToast('连接已断开，分析已暂停');
+      } else if (attemptedFailed.size > 0) {
+        showToast('部分局面分析失败，可点击继续分析重试');
+      } else {
+        showToast('整局 AI 逐手分析完成');
+      }
     }
   } finally {
     isBatchAnalyzing.value = false;
+    analyzingStepIndex.value = null;
   }
 }
 
 function stopBatchAnalysis(): void {
+  const hadInflight = isBatchAnalyzing.value || isAnalyzingStep.value || pendingAnalyzeWaiter !== null;
+  const inflightReqId = pendingAnalyzeWaiter?.requestId ?? '';
   batchAnalyzeCancelled = true;
   isBatchAnalyzing.value = false;
   isAnalyzingStep.value = false;
+  analyzingStepIndex.value = null;
   if (pendingAnalyzeWaiter) {
     const waiter = pendingAnalyzeWaiter;
     pendingAnalyzeWaiter = null;
     waiter.resolve(null);
+  }
+  if (hadInflight && wsClient.isOpen() && loggedIn.value) {
+    wsClient.send(CmdId.ANALYZE_CANCEL_REQ, {
+      request_id: inflightReqId,
+    });
   }
 }
 
@@ -5861,16 +5968,37 @@ onBeforeUnmount(() => {
                     胜率：<strong>{{ Math.round(currentReplayAnalysis.winrateEstimate * 100) }}%</strong>
                   </span>
                 </template>
+                <span
+                  v-else-if="isBatchAnalyzing && replayStepIndex < replayTotalAnalyzableSteps"
+                  class="replay-analyzing-hint"
+                >
+                  {{
+                    analyzingStepIndex === replayStepIndex
+                      ? '当前步分析中…'
+                      : '等待分析当前步…'
+                  }}
+                </span>
               </div>
               <div class="replay-analysis-btns">
                 <button
                   v-if="!isBatchAnalyzing"
                   class="solid-btn compact"
                   type="button"
-                  :disabled="isAnalyzingStep"
+                  :disabled="
+                    isAnalyzingStep ||
+                    (replayTotalAnalyzableSteps > 0 &&
+                      replayAnalyzedCount >= replayTotalAnalyzableSteps)
+                  "
                   @click="analyzeWholeReplay"
                 >
-                  分析全局
+                  {{
+                    replayTotalAnalyzableSteps > 0 &&
+                    replayAnalyzedCount >= replayTotalAnalyzableSteps
+                      ? '已分析全盘'
+                      : replayAnalyzedCount > 0
+                        ? `继续分析 (${replayAnalyzedCount}/${replayTotalAnalyzableSteps})`
+                        : '分析全局'
+                  }}
                 </button>
                 <button
                   v-else
@@ -5880,6 +6008,24 @@ onBeforeUnmount(() => {
                 >
                   停止分析
                 </button>
+              </div>
+            </div>
+            <div v-if="isBatchAnalyzing" class="replay-analysis-progress">
+              <div class="replay-analysis-progress-meta">
+                <span>后台分析中 {{ replayAnalyzedCount }}/{{ replayTotalAnalyzableSteps }} 步（可自由浏览）</span>
+                <span>{{ replayAnalysisPercent }}%</span>
+              </div>
+              <div
+                class="replay-analysis-progress-track"
+                role="progressbar"
+                :aria-valuenow="replayAnalysisPercent"
+                aria-valuemin="0"
+                aria-valuemax="100"
+              >
+                <div
+                  class="replay-analysis-progress-fill"
+                  :style="{ width: `${replayAnalysisPercent}%` }"
+                />
               </div>
             </div>
           </div>
@@ -9989,6 +10135,51 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.replay-analyzing-hint {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.replay-analysis-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.replay-analysis-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.replay-analysis-progress-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.replay-analysis-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #22c55e);
+  transition: width 0.25s ease;
+}
+
+.app-root[data-theme='light'].has-battle-wallpaper .replay-analysis-progress-meta {
+  color: #2f3542;
+}
+
+.app-root[data-theme='light'].has-battle-wallpaper .replay-analysis-progress-track {
+  background: rgba(15, 23, 42, 0.14);
 }
 
 /* Saved replays list inside drawer */

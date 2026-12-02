@@ -41,6 +41,8 @@ const (
 	CmdChatSendReq uint32 = 210
 	// CmdChatBroadcast 广播脱敏后的世界/房间聊天消息。
 	CmdChatBroadcast uint32 = 211
+	// CmdChatHistoryNotify 同步房间近期聊天记录（用于刷新/重连后恢复对局聊天）。
+	CmdChatHistoryNotify uint32 = 212
 
 	// CmdLeaderboardReq 请求查询 ELO 排行榜与自身排名。
 	CmdLeaderboardReq uint32 = 220
@@ -85,6 +87,8 @@ const (
 	CmdUseItemReq uint32 = 319
 	// CmdUseItemResp 返回使用道具后的剩余数量与最新可用改名次数。
 	CmdUseItemResp uint32 = 320
+	// CmdAnalyzeCancelReq 取消当前进行中的复盘局面 AI 分析任务。
+	CmdAnalyzeCancelReq uint32 = 321
 
 	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
 	CmdShopListReq uint32 = 401
@@ -275,6 +279,12 @@ type ChatSendReq struct {
 	Content string `json:"content"`
 }
 
+// ChatHistoryNotify 表示向客户端同步房间近期聊天历史记录的推送载荷。
+type ChatHistoryNotify struct {
+	RoomID   string              `json:"room_id"`
+	Messages []lobby.ChatMessage `json:"messages"`
+}
+
 // LeaderboardReq 表示排行榜查询请求。
 type LeaderboardReq struct {
 	Mode rpc.GameMode `json:"mode,omitempty"`
@@ -375,6 +385,11 @@ type AnalyzeResp struct {
 	From            rpc.Position `json:"from"`
 	To              rpc.Position `json:"to"`
 	WinrateEstimate float64      `json:"winrate_estimate"`
+}
+
+// AnalyzeCancelReq 表示取消进行中的复盘 AI 分析请求。
+type AnalyzeCancelReq struct {
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // LeaveRoomReq 表示主动退出房间请求。

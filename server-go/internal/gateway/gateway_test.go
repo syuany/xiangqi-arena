@@ -2845,3 +2845,198 @@ func TestGatewayUseRenameCardItem(t *testing.T) {
 		t.Fatalf("guest use item = %+v, want ErrUnauthorized", gUse)
 	}
 }
+
+func TestGatewayRoomChatHistoryPersistsAcrossReconnect(t *testing.T) {
+	_, _, wsURL, cleanup := dialTestGateway(t)
+	defer cleanup()
+
+	redConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial red: %v", err)
+	}
+	blackConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		redConn.Close()
+		t.Fatalf("dial black: %v", err)
+	}
+	defer blackConn.Close()
+
+	redLoginEnv := wsSendAndRead(t, redConn, CmdLoginReq, 1, LoginReq{Nickname: "红方聊天测试"})
+	if redLoginEnv.Code != ErrOK {
+		t.Fatalf("red login failed: %+v", redLoginEnv)
+	}
+	var redLogin LoginResp
+	_ = json.Unmarshal(redLoginEnv.Payload, &redLogin)
+
+	blackLoginEnv := wsSendAndRead(t, blackConn, CmdLoginReq, 1, LoginReq{Nickname: "黑方聊天测试"})
+	if blackLoginEnv.Code != ErrOK {
+		t.Fatalf("black login failed: %+v", blackLoginEnv)
+	}
+
+	// 1. 创建并加入房间 CHAT-HIST-1。
+	if env := wsSendAndRead(t, redConn, CmdRoomCreateReq, 2, RoomCreateReq{RoomID: "CHAT-HIST-1"}); env.Code != ErrOK {
+		t.Fatalf("create room failed: %+v", env)
+	}
+	if env := wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "CHAT-HIST-1"}); env.Code != ErrOK {
+		t.Fatalf("join room failed: %+v", env)
+	}
+	_ = wsReadEnv(t, redConn) // red receives updated room snapshot after black joins
+
+	// 2. 双方各发一条房间聊天消息。
+	sendChat := func(conn *websocket.Conn, seq uint64, content string) {
+		frame, _ := MarshalEnvelope(CmdChatSendReq, seq, ErrOK, "", ChatSendReq{
+			Channel: lobby.ChatChannelRoom,
+			RoomID:  "CHAT-HIST-1",
+			Content: content,
+		})
+		if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
+			t.Fatalf("send chat %q: %v", content, err)
+		}
+		evRed := wsReadEnv(t, redConn)
+		evBlack := wsReadEnv(t, blackConn)
+		if evRed.Cmd != CmdChatBroadcast || evBlack.Cmd != CmdChatBroadcast {
+			t.Fatalf("expected ChatBroadcast on both clients, got red=%d black=%d", evRed.Cmd, evBlack.Cmd)
+		}
+	}
+	sendChat(redConn, 3, "请多指教")
+	sendChat(blackConn, 3, "好的，开局！")
+
+	// 3. 红方断开后携原 Token 重连登录，应依次收到 LoginResp、RoomSnapshotNotify 和 ChatHistoryNotify。
+	_ = redConn.Close()
+	time.Sleep(30 * time.Millisecond)
+
+	redReconn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("red reconnect dial: %v", err)
+	}
+	defer redReconn.Close()
+
+	reloginEnv := wsSendAndRead(t, redReconn, CmdLoginReq, 1, LoginReq{Token: redLogin.Token})
+	if reloginEnv.Cmd != CmdLoginResp || reloginEnv.Code != ErrOK {
+		t.Fatalf("red relogin = %+v, want ErrOK", reloginEnv)
+	}
+	snapEnv := wsReadEnv(t, redReconn)
+	if snapEnv.Cmd != CmdRoomSnapshotNotify || snapEnv.Code != ErrOK {
+		t.Fatalf("expected RoomSnapshotNotify on reconnect, got %+v", snapEnv)
+	}
+	histEnv := wsReadEnv(t, redReconn)
+	if histEnv.Cmd != CmdChatHistoryNotify || histEnv.Code != ErrOK {
+		t.Fatalf("expected ChatHistoryNotify on reconnect, got %+v", histEnv)
+	}
+	var hist ChatHistoryNotify
+	if err := json.Unmarshal(histEnv.Payload, &hist); err != nil {
+		t.Fatalf("unmarshal ChatHistoryNotify: %v", err)
+	}
+	if hist.RoomID != "CHAT-HIST-1" || len(hist.Messages) != 2 {
+		t.Fatalf("unexpected chat history: %+v", hist)
+	}
+	if hist.Messages[0].Content != "请多指教" || hist.Messages[1].Content != "好的，开局！" {
+		t.Fatalf("chat history order/content mismatch: %+v", hist.Messages)
+	}
+
+	// 4. 通过 CmdRoomJoinReq 主动重进房间也应同步聊天记录。
+	rejoinSnap := wsSendAndRead(t, redReconn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: "CHAT-HIST-1"})
+	if rejoinSnap.Cmd != CmdRoomSnapshotNotify || rejoinSnap.Code != ErrOK {
+		t.Fatalf("rejoin snap = %+v, want RoomSnapshotNotify", rejoinSnap)
+	}
+	rejoinHistEnv := wsReadEnv(t, redReconn)
+	if rejoinHistEnv.Cmd != CmdChatHistoryNotify {
+		t.Fatalf("expected ChatHistoryNotify on rejoin, got cmd=%d", rejoinHistEnv.Cmd)
+	}
+}
+
+type blockingCancelAI struct {
+	started   chan struct{}
+	cancelled chan struct{}
+	blockNext atomic.Bool
+}
+
+func (b *blockingCancelAI) Target() string {
+	return "blocking-cancel-ai-mock"
+}
+
+func (b *blockingCancelAI) Close() error {
+	return nil
+}
+
+func (b *blockingCancelAI) ComputeAIMove(ctx context.Context, _ rpc.AIMoveRequest) (*rpc.AIMoveResult, error) {
+	if b.blockNext.Swap(false) {
+		close(b.started)
+		<-ctx.Done()
+		close(b.cancelled)
+		return nil, ctx.Err()
+	}
+	return &rpc.AIMoveResult{
+		BestMove:        rpc.Move{From: rpc.Position{Row: 9, Col: 4}, To: rpc.Position{Row: 8, Col: 4}},
+		WinrateEstimate: 0.62,
+	}, nil
+}
+
+func TestGatewayAnalyzeCancelAbortsInflightAI(t *testing.T) {
+	aiMock := &blockingCancelAI{
+		started:   make(chan struct{}),
+		cancelled: make(chan struct{}),
+	}
+	aiMock.blockNext.Store(true)
+
+	_, _, wsURL, cleanup := dialTestGateway(t, WithAIBackend(aiMock))
+	defer cleanup()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	if env := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "复盘取消测试"}); env.Code != ErrOK {
+		t.Fatalf("login failed: %+v", env)
+	}
+
+	samplePieces := []rpc.VisiblePiece{
+		{PieceID: 1, Side: rpc.SideRed, Type: rpc.PieceGeneral, Row: 9, Col: 4, IsHidden: false},
+		{PieceID: 2, Side: rpc.SideBlack, Type: rpc.PieceGeneral, Row: 0, Col: 4, IsHidden: false},
+	}
+
+	// 1. 发起耗时分析请求，等待 AI 引擎进入计算。
+	reqFrame, _ := MarshalEnvelope(CmdAnalyzeReq, 2, ErrOK, "", AnalyzeReq{
+		RequestID:   "cancel-step-0",
+		Mode:        rpc.GameModeJieqi,
+		CurrentTurn: rpc.SideRed,
+		Pieces:      samplePieces,
+	})
+	if err := conn.WriteMessage(websocket.TextMessage, reqFrame); err != nil {
+		t.Fatalf("send analyze req: %v", err)
+	}
+	select {
+	case <-aiMock.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AI analysis to start")
+	}
+
+	// 2. 发送取消命令，后端必须立刻取消 AI 上下文。
+	cancelFrame, _ := MarshalEnvelope(CmdAnalyzeCancelReq, 3, ErrOK, "", AnalyzeCancelReq{RequestID: "cancel-step-0"})
+	if err := conn.WriteMessage(websocket.TextMessage, cancelFrame); err != nil {
+		t.Fatalf("send analyze cancel: %v", err)
+	}
+	select {
+	case <-aiMock.cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AI analysis context cancellation")
+	}
+
+	// 3. 取消后再次发起新分析请求必须立即正常返回。
+	nextEnv := wsSendAndRead(t, conn, CmdAnalyzeReq, 4, AnalyzeReq{
+		RequestID:   "fresh-step-1",
+		Mode:        rpc.GameModeJieqi,
+		CurrentTurn: rpc.SideRed,
+		Pieces:      samplePieces,
+	})
+	if nextEnv.Cmd != CmdAnalyzeResp || nextEnv.Code != ErrOK {
+		t.Fatalf("next analyze resp = %+v, want ErrOK", nextEnv)
+	}
+	var resp AnalyzeResp
+	_ = json.Unmarshal(nextEnv.Payload, &resp)
+	if resp.RequestID != "fresh-step-1" || resp.WinrateEstimate < 0.60 {
+		t.Fatalf("unexpected next analyze resp: %+v", resp)
+	}
+}
