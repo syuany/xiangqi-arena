@@ -661,9 +661,6 @@ func TestUserStoreGuestUpgradePreservesUIDAndPreventsExpiry(t *testing.T) {
 	if _, err := store.UpgradeGuest(guest.UID, "a"); !errors.Is(err, ErrInvalidNickname) {
 		t.Fatalf("UpgradeGuest(short) = %v, want %v", err, ErrInvalidNickname)
 	}
-	if _, err := store.UpgradeGuest(guest.UID, "游客_9999"); !errors.Is(err, ErrInvalidNickname) {
-		t.Fatalf("UpgradeGuest(guest prefix) = %v, want %v", err, ErrInvalidNickname)
-	}
 	if _, err := store.UpgradeGuest(guest.UID, existing.Nickname); !errors.Is(err, ErrNicknameTaken) {
 		t.Fatalf("UpgradeGuest(taken) = %v, want %v", err, ErrNicknameTaken)
 	}
@@ -701,8 +698,8 @@ func TestUserStorePasswordRegisterLoginAndPersistence(t *testing.T) {
 			t.Errorf("RegisterWithPassword(user=%q) = %v, want %v", badUser, err, ErrInvalidUsername)
 		}
 	}
-	if _, err := store.RegisterWithPassword("valid_user", "游客_999", "secret123"); !errors.Is(err, ErrInvalidNickname) {
-		t.Errorf("RegisterWithPassword(guest nick) = %v, want %v", err, ErrInvalidNickname)
+	if _, err := store.RegisterWithPassword("valid_user", "a", "secret123"); !errors.Is(err, ErrInvalidNickname) {
+		t.Errorf("RegisterWithPassword(short nick) = %v, want %v", err, ErrInvalidNickname)
 	}
 	if _, err := store.RegisterWithPassword("valid_user", "合法昵称", "12345"); !errors.Is(err, ErrInvalidPassword) {
 		t.Errorf("RegisterWithPassword(short pass) = %v, want %v", err, ErrInvalidPassword)
@@ -724,12 +721,12 @@ func TestUserStorePasswordRegisterLoginAndPersistence(t *testing.T) {
 		t.Errorf("duplicate nickname = %v, want %v", err, ErrNicknameTaken)
 	}
 
-	// 大小写不敏感用户名登录与昵称登录均应成功，错误密码必须拒绝。
+	// 仅允许大小写不敏感用户名登录，昵称登录与错误密码均必须拒绝。
 	if got, err := store.AuthenticateWithPassword("PLAYER_01", "secret123"); err != nil || got.UID != u.UID {
 		t.Fatalf("AuthenticateWithPassword(username) = (%+v, %v), want UID=%d", got, err, u.UID)
 	}
-	if got, err := store.AuthenticateWithPassword("棋坛新秀", "secret123"); err != nil || got.UID != u.UID {
-		t.Fatalf("AuthenticateWithPassword(nickname) = (%+v, %v), want UID=%d", got, err, u.UID)
+	if _, err := store.AuthenticateWithPassword("棋坛新秀", "secret123"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("AuthenticateWithPassword(nickname) = %v, want %v", err, ErrInvalidCredentials)
 	}
 	if _, err := store.AuthenticateWithPassword("player_01", "wrongpass"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Errorf("AuthenticateWithPassword(wrong pass) = %v, want %v", err, ErrInvalidCredentials)
@@ -749,26 +746,64 @@ func TestUserStorePasswordRegisterLoginAndPersistence(t *testing.T) {
 }
 
 func TestUserStoreLegacyPasswordlessMigration(t *testing.T) {
-	store := NewUserStore()
-	dev, err := store.LoginOrRegister("dev")
-	if err != nil {
-		t.Fatalf("LoginOrRegister(dev) error = %v", err)
+	statePath := filepath.Join(t.TempDir(), "users.json")
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+	// 写入 schema_version=1 且不含 username/password_hash 的历史正式账号（如 Dev、Sean）与游客账号。
+	legacyV1 := fmt.Sprintf(`{
+  "schema_version": 1,
+  "next_uid": 10005,
+  "users": [
+    {"uid": 10001, "nickname": "Dev", "elo": 1500, "last_active_at": %d},
+    {"uid": 10002, "nickname": "中文旧号", "elo": 1200, "last_active_at": %d},
+    {"uid": 10003, "nickname": "游客_7777", "is_guest": true, "elo": 1200, "last_active_at": %d}
+  ],
+  "settled": {}
+}`, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	if err := os.WriteFile(statePath, []byte(legacyV1), 0o644); err != nil {
+		t.Fatalf("write legacy v1 users.json: %v", err)
 	}
-	guest, err := store.LoginAsGuest("游客_7777")
+
+	store := NewUserStore(
+		WithStateFile(statePath),
+		WithUserStoreNowFunc(func() time.Time { return now }),
+	)
+	if err := store.LoadErr(); err != nil {
+		t.Fatalf("LoadErr = %v, want nil", err)
+	}
+
+	dev, ok := store.GetByUID(10001)
+	if !ok || dev.Username != "dev" || dev.Nickname != "Dev" || dev.IsGuest {
+		t.Fatalf("migrated Dev = (%+v, ok=%v), want Username=dev Nickname=Dev IsGuest=false", dev, ok)
+	}
+	cnUser, ok := store.GetByUID(10002)
+	if !ok || cnUser.Username != "" {
+		t.Fatalf("migrated cnUser = (%+v, ok=%v), want empty Username", cnUser, ok)
+	}
+
+	// 校验已持久化 schema_version=2 及回填后的 username。
+	raw, err := os.ReadFile(statePath)
 	if err != nil {
-		t.Fatalf("LoginAsGuest error = %v", err)
+		t.Fatalf("read migrated users.json: %v", err)
+	}
+	var persisted persistedUserStore
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatalf("unmarshal migrated users.json: %v", err)
+	}
+	if persisted.SchemaVersion != CurrentUserStoreSchemaVersion {
+		t.Fatalf("persisted schema_version = %d, want %d", persisted.SchemaVersion, CurrentUserStoreSchemaVersion)
 	}
 
 	// 游客不允许走旧账号平滑迁移。
-	if _, err := store.AuthenticateWithPassword(guest.Nickname, "guestpass"); !errors.Is(err, ErrInvalidCredentials) {
+	if _, err := store.AuthenticateWithPassword("游客_7777", "guestpass"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("AuthenticateWithPassword(guest) = %v, want %v", err, ErrInvalidCredentials)
 	}
-	// 旧正式账号首次密码登录时，密码过短必须拒绝。
+	// 旧正式账号首次凭回填用户名登录时，密码过短必须拒绝。
 	if _, err := store.AuthenticateWithPassword("dev", "123"); !errors.Is(err, ErrInvalidPassword) {
 		t.Fatalf("AuthenticateWithPassword(legacy short pass) = %v, want %v", err, ErrInvalidPassword)
 	}
-	// 首次合法密码登录自动绑定 bcrypt 哈希与 username。
-	migrated, err := store.AuthenticateWithPassword("dev", "devpass123")
+	// 首次合法密码登录自动绑定 bcrypt 哈希（大小写不敏感匹配 backfilled username）。
+	migrated, err := store.AuthenticateWithPassword("Dev", "devpass123")
 	if err != nil {
 		t.Fatalf("AuthenticateWithPassword(legacy bind) error = %v", err)
 	}
@@ -799,8 +834,8 @@ func TestUserStoreUpgradeGuestWithPassword(t *testing.T) {
 	if _, err := store.UpgradeGuestWithPassword(guest.UID, "taken_user", "新昵称", "secret123"); !errors.Is(err, ErrUsernameTaken) {
 		t.Errorf("UpgradeGuestWithPassword(taken user) = %v, want %v", err, ErrUsernameTaken)
 	}
-	if _, err := store.UpgradeGuestWithPassword(guest.UID, "guest_up", "游客_888", "secret123"); !errors.Is(err, ErrInvalidNickname) {
-		t.Errorf("UpgradeGuestWithPassword(guest nick) = %v, want %v", err, ErrInvalidNickname)
+	if _, err := store.UpgradeGuestWithPassword(guest.UID, "guest_up", "a", "secret123"); !errors.Is(err, ErrInvalidNickname) {
+		t.Errorf("UpgradeGuestWithPassword(short nick) = %v, want %v", err, ErrInvalidNickname)
 	}
 	if _, err := store.UpgradeGuestWithPassword(guest.UID, "guest_up", "升级棋王", "123"); !errors.Is(err, ErrInvalidPassword) {
 		t.Errorf("UpgradeGuestWithPassword(short pass) = %v, want %v", err, ErrInvalidPassword)
@@ -821,5 +856,47 @@ func TestUserStoreUpgradeGuestWithPassword(t *testing.T) {
 	}
 	if got, err := store.AuthenticateWithPassword("GUEST_UP", "upgrade123"); err != nil || got.UID != guest.UID {
 		t.Fatalf("AuthenticateWithPassword after upgrade = (%+v, %v), want UID=%d", got, err, guest.UID)
+	}
+}
+
+func TestUserStoreRegisteredGuestPrefixedNicknameNeverExpires(t *testing.T) {
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	statePath := filepath.Join(t.TempDir(), "users.json")
+	store := NewUserStore(
+		WithStateFile(statePath),
+		WithUserStoreNowFunc(func() time.Time { return now }),
+		WithGuestInactiveTTL(7*24*time.Hour),
+	)
+
+	reg, err := store.RegisterWithPassword("traveler_01", "游客棋圣", "secret123")
+	if err != nil {
+		t.Fatalf("RegisterWithPassword(guest-prefixed nick) error = %v", err)
+	}
+	if reg.IsGuest || reg.Nickname != "游客棋圣" {
+		t.Fatalf("registered user = %+v, want IsGuest=false Nickname=游客棋圣", reg)
+	}
+
+	guest, err := store.LoginAsGuest("游客_6666")
+	if err != nil {
+		t.Fatalf("LoginAsGuest error = %v", err)
+	}
+	upgraded, err := store.UpgradeGuestWithPassword(guest.UID, "traveler_02", "游客转正号", "secret123")
+	if err != nil {
+		t.Fatalf("UpgradeGuestWithPassword(guest-prefixed nick) error = %v", err)
+	}
+	if upgraded.IsGuest || upgraded.Nickname != "游客转正号" {
+		t.Fatalf("upgraded user = %+v, want IsGuest=false Nickname=游客转正号", upgraded)
+	}
+
+	// 30 天未活跃后，以「游客」开头的正式账号绝不被当作游客清理。
+	now = now.Add(30 * 24 * time.Hour)
+	if removed := store.CleanupInactiveGuests(); removed != 0 {
+		t.Fatalf("CleanupInactiveGuests removed = %d, want 0", removed)
+	}
+	if _, ok := store.GetByUID(reg.UID); !ok {
+		t.Fatalf("registered user UID %d with guest-prefixed nickname must NEVER expire", reg.UID)
+	}
+	if _, ok := store.GetByUID(upgraded.UID); !ok {
+		t.Fatalf("upgraded user UID %d with guest-prefixed nickname must NEVER expire", upgraded.UID)
 	}
 }

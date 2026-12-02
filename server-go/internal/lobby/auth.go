@@ -52,7 +52,7 @@ const (
 	DefaultGuestInactiveTTL = 7 * 24 * time.Hour
 
 	// CurrentUserStoreSchemaVersion 表示当前 users.json 持久化结构版本号。
-	CurrentUserStoreSchemaVersion = 1
+	CurrentUserStoreSchemaVersion = 2
 
 	guestNicknamePrefix                = "游客"
 	initialUserUID         int64       = 10001
@@ -84,7 +84,7 @@ var (
 	// ErrInvalidPassword 表示密码长度不满足 6~64 位要求或超过 bcrypt 字节上限。
 	ErrInvalidPassword = errors.New("invalid password")
 
-	// ErrInvalidCredentials 表示用户名/昵称不存在或密码校验失败。
+	// ErrInvalidCredentials 表示用户名不存在或密码校验失败。
 	ErrInvalidCredentials = errors.New("invalid username or password")
 
 	// ErrInvalidAvatar 表示头像 ID 或自定义图片 DataURL 格式不合法或超出大小限制。
@@ -441,16 +441,18 @@ func (s *UserStore) loadFromDisk() error {
 	if st.NextUID > s.nextUID {
 		s.nextUID = st.NextUID
 	}
-	migrated := st.SchemaVersion < CurrentUserStoreSchemaVersion
+	migratedV1 := st.SchemaVersion < 1
+	migratedV2 := st.SchemaVersion < CurrentUserStoreSchemaVersion
 	now := s.nowFunc()
 	nowMs := now.UnixMilli()
 	pruned := false
+	loadedUIDs := make([]int64, 0, len(st.Users))
 	for _, u := range st.Users {
 		if u.UID <= 0 {
 			continue
 		}
 		cp := u
-		if migrated {
+		if migratedV1 {
 			cp.IsGuest = IsGuestNickname(cp.Nickname) && !s.isProtectedNickLocked(cp.Nickname)
 		}
 		if cp.ELO <= 0 {
@@ -469,6 +471,7 @@ func (s *UserStore) loadFromDisk() error {
 			}
 		}
 		s.byUID[cp.UID] = &cp
+		loadedUIDs = append(loadedUIDs, cp.UID)
 		if cp.Nickname != "" {
 			if _, taken := s.byNickname[cp.Nickname]; !taken {
 				s.byNickname[cp.Nickname] = cp.UID
@@ -480,12 +483,28 @@ func (s *UserStore) loadFromDisk() error {
 			}
 		}
 	}
+	if migratedV2 {
+		for _, uid := range loadedUIDs {
+			u := s.byUID[uid]
+			if u == nil || u.IsGuest || u.Username != "" {
+				continue
+			}
+			if _, vErr := ValidateUsername(u.Nickname); vErr != nil {
+				continue
+			}
+			normUser := normalizeUsername(u.Nickname)
+			if _, taken := s.byUsername[normUser]; !taken {
+				u.Username = normUser
+				s.byUsername[normUser] = u.UID
+			}
+		}
+	}
 	for matchID, settlement := range st.Settled {
 		if matchID != "" {
 			s.settled[matchID] = settlement
 		}
 	}
-	if pruned || migrated {
+	if pruned || migratedV1 || migratedV2 {
 		_ = s.persistLocked()
 	}
 	return nil
@@ -800,9 +819,6 @@ func (s *UserStore) UpgradeGuest(uid int64, newNickname string) (User, error) {
 	if runeLen < MinRenameRunes || runeLen > MaxRenameRunes {
 		return User{}, ErrInvalidNickname
 	}
-	if IsGuestNickname(trimmed) {
-		return User{}, fmt.Errorf("%w: formal nickname must not start with guest prefix", ErrInvalidNickname)
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -871,9 +887,6 @@ func validateFormalNickname(nickname string) (string, error) {
 	if runeLen < MinRenameRunes || runeLen > MaxRenameRunes {
 		return "", ErrInvalidNickname
 	}
-	if IsGuestNickname(trimmed) {
-		return "", fmt.Errorf("%w: formal nickname must not start with guest prefix", ErrInvalidNickname)
-	}
 	return trimmed, nil
 }
 
@@ -938,14 +951,13 @@ func (s *UserStore) RegisterWithPassword(username, nickname, password string) (U
 	return *u, nil
 }
 
-// AuthenticateWithPassword 使用用户名（不区分大小写）或历史昵称与密码完成登录校验。
+// AuthenticateWithPassword 仅使用用户名（不区分大小写）与密码完成登录校验。
 //
 // 兼容旧版无密码正式账号的一次性平滑迁移策略：若目标账号为已存在的正式账号（!IsGuest）
-// 且 PasswordHash 为空（如升级前创建的 dev / Sean 等历史账号），仅当输入的 usernameOrNick
-// 精确匹配其现有 Nickname 且密码满足长度要求时，允许在本次首次密码登录时即时生成 bcrypt
-// 哈希并绑定（若 Username 为空且原昵称合法则同时绑定 Username）；绑定完成后立即永久受密码保护。
-func (s *UserStore) AuthenticateWithPassword(usernameOrNick, password string) (User, error) {
-	ident := strings.TrimSpace(usernameOrNick)
+// 且已通过 schema v2 迁移回填 Username 但 PasswordHash 为空（如历史账号 dev / Sean），
+// 首次凭用户名及合法密码登录时将即时生成 bcrypt 哈希并永久绑定。
+func (s *UserStore) AuthenticateWithPassword(username, password string) (User, error) {
+	ident := strings.TrimSpace(username)
 	if ident == "" || password == "" {
 		return User{}, ErrInvalidCredentials
 	}
@@ -953,9 +965,6 @@ func (s *UserStore) AuthenticateWithPassword(usernameOrNick, password string) (U
 
 	s.mu.RLock()
 	uid, found := s.byUsername[normIdent]
-	if !found {
-		uid, found = s.byNickname[ident]
-	}
 	if !found {
 		s.mu.RUnlock()
 		return User{}, ErrInvalidCredentials
@@ -983,8 +992,8 @@ func (s *UserStore) AuthenticateWithPassword(usernameOrNick, password string) (U
 		return *existing, nil
 	}
 
-	// 旧版无密码正式账号一次性迁移：必须是非游客账号且精确匹配现有昵称。
-	if snapshot.IsGuest || ident != snapshot.Nickname {
+	// 旧版无密码正式账号一次性迁移：仅允许非游客正式账号首次设置密码。
+	if snapshot.IsGuest {
 		return User{}, ErrInvalidCredentials
 	}
 	if err := validatePassword(password); err != nil {

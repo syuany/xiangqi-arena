@@ -119,7 +119,6 @@ const MIN_RENAME_RUNES = 2;
 const MAX_RENAME_RUNES = 16;
 const MIN_USERNAME_LEN = 3;
 const MAX_USERNAME_LEN = 20;
-const MAX_LOGIN_IDENT_LEN = 32;
 const MIN_PASSWORD_LEN = 6;
 const MAX_PASSWORD_LEN = 64;
 const MAX_PASSWORD_BYTES = 72;
@@ -2612,7 +2611,7 @@ async function handleAuthSubmit(): Promise<void> {
 
   if (mode === 'login') {
     if (!username) {
-      authError.value = '请输入用户名或昵称';
+      authError.value = '请输入用户名';
       return;
     }
     if (!password) {
@@ -2628,10 +2627,6 @@ async function handleAuthSubmit(): Promise<void> {
       const nickLen = Array.from(nickname).length;
       if (nickLen < MIN_RENAME_RUNES || nickLen > MAX_RENAME_RUNES) {
         authError.value = `昵称长度需在 ${MIN_RENAME_RUNES}~${MAX_RENAME_RUNES} 个字符之间`;
-        return;
-      }
-      if (nickname.startsWith(GUEST_NICKNAME_PREFIX)) {
-        authError.value = '正式账号昵称不能以「游客」开头';
         return;
       }
     }
@@ -4569,40 +4564,15 @@ onBeforeUnmount(() => {
     >
       <div class="home-aurora-ribs" aria-hidden="true" />
       <div class="auth-card">
-        <div class="auth-brand-header">
-          <div class="auth-seal" aria-hidden="true">弈</div>
-          <div class="auth-brand-copy">
-            <h1 class="auth-title">
-              {{
-                authMode === 'upgrade'
-                  ? '游客转正'
-                  : authMode === 'register'
-                    ? '注册正式账号'
-                    : '登录象棋竞技场'
-              }}
-            </h1>
-            <p class="auth-subtitle">
-              {{
-                authMode === 'upgrade'
-                  ? '保留当前战绩、棋力、积分与已购皮肤，永久绑定个人账号'
-                  : '楚汉对弈 · 同步战绩、段位排行榜与个性装扮'
-              }}
-            </p>
-          </div>
-        </div>
-
         <div v-if="authMode === 'upgrade'" class="auth-upgrade-banner">
           <div class="auth-upgrade-banner-title">
-            当前游客：<strong>{{ myNickname }}</strong>（棋力 {{ myElo }} · 积分 {{ myPoints }}）
-          </div>
-          <div class="auth-upgrade-banner-desc">
-            设置用户名与密码后立即转正，原有战绩与资产完整保留。
+            当前游客：<strong>{{ myNickname }}</strong>
             <button
               class="auth-inline-link"
               type="button"
               @click="switchAuthMode('login')"
             >
-              已有正式账号？去登录
+              已有账号？去登录
             </button>
           </div>
         </div>
@@ -4632,19 +4602,17 @@ onBeforeUnmount(() => {
 
         <form class="auth-form" @submit.prevent="handleAuthSubmit">
           <div class="auth-field">
-            <label class="auth-label" for="auth-username-input">
-              {{ authMode === 'login' ? '用户名 / 昵称' : '用户名' }}
-            </label>
+            <label class="auth-label" for="auth-username-input">用户名</label>
             <input
               id="auth-username-input"
               v-model="authUsername"
               class="field-input auth-input"
               type="text"
               autocomplete="username"
-              :maxlength="authMode === 'login' ? MAX_LOGIN_IDENT_LEN : MAX_USERNAME_LEN"
+              :maxlength="MAX_USERNAME_LEN"
               :placeholder="
                 authMode === 'login'
-                  ? '请输入用户名或历史昵称'
+                  ? '请输入用户名'
                   : '3~20 位字母、数字、下划线或连字符'
               "
               :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
@@ -4653,7 +4621,7 @@ onBeforeUnmount(() => {
 
           <div v-if="authMode !== 'login'" class="auth-field">
             <label class="auth-label" for="auth-nickname-input">
-              游戏昵称 <span class="auth-label-opt">（选填，留空自动同用户名）</span>
+              昵称 <span class="auth-label-opt">（选填）</span>
             </label>
             <input
               id="auth-nickname-input"
@@ -4661,7 +4629,7 @@ onBeforeUnmount(() => {
               class="field-input auth-input"
               type="text"
               :maxlength="MAX_RENAME_RUNES"
-              placeholder="2~16 个字符，不能以「游客」开头"
+              placeholder="2~16 个字符"
               :disabled="authSubmitting || (authMode === 'upgrade' && isInPlayingMatch)"
             />
           </div>
@@ -4765,7 +4733,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="auth-field">
-            <label class="auth-label" for="auth-captcha-input">图形验证码</label>
+            <label class="auth-label" for="auth-captcha-input">验证码</label>
             <div class="auth-captcha-row">
               <input
                 id="auth-captcha-input"
@@ -4803,7 +4771,7 @@ onBeforeUnmount(() => {
             class="auth-error-msg"
             role="alert"
           >
-            对局进行中暂不支持升级正式账号，请结束当前对局后再操作。
+            对局进行中暂不支持升级正式账号
           </p>
           <p v-else-if="authError" class="auth-error-msg" role="alert">
             {{ authError }}
@@ -4818,32 +4786,13 @@ onBeforeUnmount(() => {
               authSubmitting
                 ? '提交中…'
                 : authMode === 'upgrade'
-                  ? '确认转正并绑定账号'
+                  ? '升级账号'
                   : authMode === 'register'
-                    ? '立即注册并进入'
+                    ? '注册'
                     : '登录'
             }}
           </button>
         </form>
-
-        <div class="auth-footer-actions">
-          <button
-            class="ghost-btn auth-footer-btn"
-            type="button"
-            :disabled="authSubmitting"
-            @click="handleQuickGuestExperience"
-          >
-            以游客身份快速体验
-          </button>
-          <button
-            class="ghost-btn auth-footer-btn"
-            type="button"
-            :disabled="authSubmitting"
-            @click="goHome"
-          >
-            返回首页
-          </button>
-        </div>
       </div>
     </section>
 
@@ -10596,77 +10545,31 @@ onBeforeUnmount(() => {
 .auth-card {
   position: relative;
   z-index: 1;
-  width: min(430px, 100%);
-  padding: 28px 26px 24px;
+  width: min(400px, 100%);
+  padding: 24px 24px 22px;
   border-radius: 16px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   box-shadow: 0 20px 56px rgba(0, 0, 0, 0.24);
   display: flex;
   flex-direction: column;
-  gap: 18px;
-}
-
-.auth-brand-header {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
-.auth-seal {
-  width: 44px;
-  height: 44px;
-  border-radius: 11px;
-  background: var(--check-accent);
-  color: #f9f6f0;
-  font-family: 'STKaiti', 'KaiTi', 'Songti SC', serif;
-  font-size: 24px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
-}
-
-.auth-brand-copy {
-  min-width: 0;
-}
-
-.auth-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: var(--text-primary);
-  line-height: 1.25;
-}
-
-.auth-subtitle {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.45;
+  gap: 16px;
 }
 
 .auth-upgrade-banner {
-  padding: 12px 14px;
+  padding: 10px 12px;
   border-radius: 10px;
   background: var(--bg-input);
   border: 1px solid var(--border-strong);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
 }
 
 .auth-upgrade-banner-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 13px;
   color: var(--text-primary);
-}
-
-.auth-upgrade-banner-desc {
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.5;
 }
 
 .auth-inline-link {
@@ -10849,25 +10752,9 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.auth-footer-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  padding-top: 4px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.auth-footer-btn {
-  height: 36px;
-  font-size: 13px;
-}
-
 @media (max-width: 480px) {
   .auth-card {
-    padding: 22px 18px 20px;
-  }
-  .auth-footer-actions {
-    grid-template-columns: 1fr;
+    padding: 20px 18px 18px;
   }
 }
 </style>

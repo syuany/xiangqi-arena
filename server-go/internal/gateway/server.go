@@ -686,7 +686,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 			s.sendError(sess, CmdLoginResp, seq, ErrUnauthorized, "该账号已设置密码，请使用账号密码登录")
 			return nil
 		}
-		if req.IsGuest || lobby.IsGuestNickname(nickname) {
+		if req.IsGuest {
 			user, err = s.users.LoginAsGuest(nickname)
 		} else {
 			user, err = s.users.LoginOrRegister(nickname)

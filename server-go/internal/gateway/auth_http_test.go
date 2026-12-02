@@ -340,4 +340,45 @@ func TestHTTPAuthRegisterLoginUpgradeAndWSSecurity(t *testing.T) {
 	if !ok || gotUser.PvEStats.Master.Wins != 1 || gotUser.IsGuest {
 		t.Fatalf("upgraded stored user = (%+v, ok=%v), want Master.Wins=1 IsGuest=false", gotUser, ok)
 	}
+
+	// 7. 注册正式账号允许使用「游客」前缀昵称（is_guest 必须为 false），且登录严格只认用户名不认昵称。
+	gpCapID, gpCode, _, _ := captchaStore.generateWithCode()
+	gpBody, _ := json.Marshal(AuthRegisterReq{
+		Username:    "guest_named_pro",
+		Nickname:    "游客棋侠",
+		Password:    "propass123",
+		CaptchaID:   gpCapID,
+		CaptchaCode: gpCode,
+	})
+	gpResp, err := http.Post(ts.URL+"/api/auth/register", "application/json", bytes.NewReader(gpBody))
+	if err != nil {
+		t.Fatalf("POST register guest-prefixed nick error = %v", err)
+	}
+	defer gpResp.Body.Close()
+	if gpResp.StatusCode != http.StatusOK {
+		t.Fatalf("register guest-prefixed nick status = %d, want 200", gpResp.StatusCode)
+	}
+	var gpData AuthResp
+	if err := json.NewDecoder(gpResp.Body).Decode(&gpData); err != nil {
+		t.Fatalf("decode guest-prefixed register resp: %v", err)
+	}
+	if gpData.IsGuest || gpData.Nickname != "游客棋侠" {
+		t.Fatalf("guest-prefixed register resp = %+v, want IsGuest=false Nickname=游客棋侠", gpData)
+	}
+
+	nickLoginCapID, nickLoginCode, _, _ := captchaStore.generateWithCode()
+	nickLoginBody, _ := json.Marshal(AuthLoginReq{
+		Username:    "游客棋侠",
+		Password:    "propass123",
+		CaptchaID:   nickLoginCapID,
+		CaptchaCode: nickLoginCode,
+	})
+	nickLoginResp, err := http.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(nickLoginBody))
+	if err != nil {
+		t.Fatalf("POST nickname login error = %v", err)
+	}
+	_ = nickLoginResp.Body.Close()
+	if nickLoginResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("nickname-only login status = %d, want 401", nickLoginResp.StatusCode)
+	}
 }

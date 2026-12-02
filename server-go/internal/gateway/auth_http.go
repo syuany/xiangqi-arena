@@ -391,7 +391,7 @@ func mapAuthStoreError(err error) (int, string) {
 	case errors.Is(err, lobby.ErrUsernameTaken):
 		return http.StatusConflict, "该用户名已被注册"
 	case errors.Is(err, lobby.ErrInvalidNickname):
-		return http.StatusBadRequest, "昵称需为 2~16 个字符且不能以「游客」开头"
+		return http.StatusBadRequest, "昵称需为 2~16 个字符"
 	case errors.Is(err, lobby.ErrNicknameTaken):
 		return http.StatusConflict, "该昵称已被使用"
 	case errors.Is(err, lobby.ErrInvalidPassword):
@@ -469,7 +469,7 @@ func (s *Server) ServeAuthRegister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ServeAuthLogin 处理 POST /api/auth/login，校验图形验证码与用户名/昵称密码后签发 JWT。
+// ServeAuthLogin 处理 POST /api/auth/login，校验图形验证码与用户名密码后签发 JWT。
 func (s *Server) ServeAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeAuthError(w, http.StatusMethodNotAllowed, "method not allowed")
