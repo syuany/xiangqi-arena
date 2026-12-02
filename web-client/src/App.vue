@@ -24,6 +24,10 @@ import {
 } from './game/boardRenderer';
 import { getIdenticonDataUrl } from './game/identicon';
 import {
+  getJieqiLegalTargets,
+  isPositionInTargets,
+} from './game/jieqiRules';
+import {
   MAX_REPLAY_IMPORT_BYTES,
   type ReplayFrame,
   type SavedReplay,
@@ -210,6 +214,7 @@ const isFullscreen = ref(false);
 const isMuted = ref(soundEngine.isMuted());
 const isPreloadingAssets = ref(false);
 const showPreloadOverlay = ref(false);
+const preloadFailed = ref(false);
 const preloadProgress = ref<PreloadProgress>({
   loaded: 0,
   total: 0,
@@ -217,8 +222,10 @@ const preloadProgress = ref<PreloadProgress>({
   currentLabel: '正在准备棋盘与棋子资源…',
 });
 const PRELOAD_OVERLAY_DELAY_MS = 120;
+const PRELOAD_COMPLETE_SETTLE_MS = 140;
 const ROOM_RESTORE_TIMEOUT_MS = 5_000;
 let preloadOverlayTimer: number | null = null;
+let pendingPreloadRetryAction: (() => Promise<void>) | null = null;
 let pendingRoomRestoreId: string | null = null;
 let resolvePendingRoomRestore: (() => void) | null = null;
 let pendingRoomRestoreTimer: number | null = null;
@@ -1643,6 +1650,24 @@ const currentReplayAnalysis = computed<StepAnalysis | null>(() => {
   return activeReplay.value.analysis?.[replayStepIndex.value] ?? null;
 });
 
+const selectedLegalTargets = computed<Position[]>(() => {
+  if (
+    activeReplay.value ||
+    !snapshot.value ||
+    snapshot.value.state !== RoomState.PLAYING ||
+    !isMyTurn.value ||
+    !selectedPos.value ||
+    pendingOptimisticMove.value
+  ) {
+    return [];
+  }
+  return getJieqiLegalTargets(
+    snapshot.value.pieces,
+    selectedPos.value,
+    mySide.value,
+  );
+});
+
 function redrawBoard(): void {
   if (!renderer) return;
   if (activeReplay.value && currentReplayFrame.value) {
@@ -1679,6 +1704,7 @@ function redrawBoard(): void {
   renderer.render({
     pieces: displayPieces.value,
     selected: selectedPos.value,
+    legalTargets: selectedLegalTargets.value,
     lastMove: lastMove.value,
     hintMove: hintMove.value,
     perspective: perspective.value,
@@ -1798,20 +1824,26 @@ function handleEnvelope(env: WsEnvelope): void {
         waiter.resolve(null);
       }
     }
-    if (
-      (env.cmd === CmdId.MOVE_BROADCAST || env.cmd === CmdId.MOVE_REQ) &&
-      pendingOptimisticMove.value
-    ) {
-      const rejected = pendingOptimisticMove.value;
-      pendingOptimisticMove.value = null;
-      renderer?.rollbackOptimisticMove({
-        from: rejected.from,
-        to: rejected.to,
-        side: rejected.piece.side,
-        type: rejected.piece.type,
-        isHidden: rejected.piece.is_hidden,
-      });
-      redrawBoard();
+    const isMoveRejection =
+      env.cmd === CmdId.MOVE_BROADCAST ||
+      env.cmd === CmdId.MOVE_REQ ||
+      env.code === ErrorCode.ILLEGAL_MOVE ||
+      env.code === ErrorCode.NOT_YOUR_TURN;
+    if (isMoveRejection) {
+      if (pendingOptimisticMove.value) {
+        const rejected = pendingOptimisticMove.value;
+        pendingOptimisticMove.value = null;
+        renderer?.rollbackOptimisticMove({
+          from: rejected.from,
+          to: rejected.to,
+          side: rejected.piece.side,
+          type: rejected.piece.type,
+          isHidden: rejected.piece.is_hidden,
+        });
+        redrawBoard();
+      }
+      soundEngine.playInvalid();
+      return;
     }
     showToast(env.message || '操作失败');
     return;
@@ -2841,11 +2873,11 @@ async function handleEnterPvEReadyRoom(): Promise<void> {
     showToast('排位对局进行中，请先结束当前对局');
     return;
   }
-  const [authed] = await Promise.all([
+  const [authed, assetsOk] = await Promise.all([
     ensureAuthenticatedSession(),
-    ensureAssetsPreloaded(),
+    ensureAssetsPreloaded(undefined, handleEnterPvEReadyRoom),
   ]);
-  if (unmounted || !authed) return;
+  if (unmounted || !authed || !assetsOk) return;
   if (hasActiveRoom.value && isPvERoom.value) {
     pveReadyStage.value = 'none';
     enterGameLobby();
@@ -2890,10 +2922,15 @@ function enterGameLobby(): void {
 
 let activePreloadOps = 0;
 
-async function ensureAssetsPreloaded(extraWait?: Promise<void>): Promise<void> {
+async function ensureAssetsPreloaded(
+  extraWait?: Promise<void>,
+  onRetry?: () => Promise<void>,
+): Promise<boolean> {
   if (isAssetsPreloaded() && !extraWait) {
-    return;
+    return true;
   }
+  preloadFailed.value = false;
+  pendingPreloadRetryAction = onRetry ?? null;
   activePreloadOps += 1;
   isPreloadingAssets.value = true;
   if (!showPreloadOverlay.value && preloadOverlayTimer === null) {
@@ -2904,9 +2941,10 @@ async function ensureAssetsPreloaded(extraWait?: Promise<void>): Promise<void> {
       }
     }, PRELOAD_OVERLAY_DELAY_MS);
   }
+  let preloadOk = true;
   try {
     const assetTask = isAssetsPreloaded()
-      ? Promise.resolve()
+      ? Promise.resolve({ ok: true, failedCount: 0, failedUrls: [] })
       : preloadAllGameAssets(
           (progress) => {
             preloadProgress.value = progress;
@@ -2916,22 +2954,60 @@ async function ensureAssetsPreloaded(extraWait?: Promise<void>): Promise<void> {
             pieceSkinIds: [redPieceSkinId.value, blackPieceSkinId.value],
           },
         );
-    await Promise.all([assetTask, extraWait ?? Promise.resolve()]);
+    const [result] = await Promise.all([
+      assetTask,
+      extraWait ?? Promise.resolve(),
+    ]);
+    preloadOk = result.ok;
+    if (!preloadOk) {
+      if (!unmounted) {
+        clearPreloadOverlayTimer();
+        preloadFailed.value = true;
+        showPreloadOverlay.value = true;
+      }
+      return false;
+    }
+    pendingPreloadRetryAction = null;
     if (activePreloadOps === 1) {
       clearPreloadOverlayTimer();
       if (showPreloadOverlay.value && !unmounted) {
         await new Promise<void>((resolve) => {
-          window.setTimeout(resolve, 140);
+          window.setTimeout(resolve, PRELOAD_COMPLETE_SETTLE_MS);
         });
       }
     }
+    return true;
   } finally {
     activePreloadOps = Math.max(0, activePreloadOps - 1);
     if (activePreloadOps === 0) {
       clearPreloadOverlayTimer();
       isPreloadingAssets.value = false;
-      showPreloadOverlay.value = false;
+      if (preloadOk && !preloadFailed.value) {
+        showPreloadOverlay.value = false;
+      }
     }
+  }
+}
+
+function handleRetryPreload(): void {
+  if (isPreloadingAssets.value) return;
+  preloadFailed.value = false;
+  const retryAction = pendingPreloadRetryAction;
+  if (retryAction) {
+    void retryAction();
+    return;
+  }
+  void ensureAssetsPreloaded();
+}
+
+function handleDismissPreloadFailure(): void {
+  if (isPreloadingAssets.value) return;
+  clearPreloadOverlayTimer();
+  preloadFailed.value = false;
+  showPreloadOverlay.value = false;
+  pendingPreloadRetryAction = null;
+  if (currentView.value === 'game') {
+    goJieqiLobby();
   }
 }
 
@@ -2945,8 +3021,10 @@ async function restoreActiveRoomOnLogin(roomId: string): Promise<void> {
     }, ROOM_RESTORE_TIMEOUT_MS);
   });
   wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, { room_id: roomId });
-  await ensureAssetsPreloaded(snapshotReady);
-  if (unmounted) return;
+  const assetsOk = await ensureAssetsPreloaded(snapshotReady, () =>
+    restoreActiveRoomOnLogin(roomId),
+  );
+  if (unmounted || !assetsOk) return;
   enterGameLobby();
 }
 
@@ -2960,11 +3038,11 @@ async function handlePvEEntryWithPreload(): Promise<void> {
     showToast('排位对局进行中，请先结束当前对局');
     return;
   }
-  const [authed] = await Promise.all([
+  const [authed, assetsOk] = await Promise.all([
     ensureAuthenticatedSession(),
-    ensureAssetsPreloaded(),
+    ensureAssetsPreloaded(undefined, handlePvEEntryWithPreload),
   ]);
-  if (unmounted || !authed) return;
+  if (unmounted || !authed || !assetsOk) return;
   enterGameLobby();
   handleStartPvE();
 }
@@ -3124,11 +3202,11 @@ function handleCancelMatch(): void {
 }
 
 async function handleCreateRoom(): Promise<void> {
-  const [authed] = await Promise.all([
+  const [authed, assetsOk] = await Promise.all([
     ensureAuthenticatedSession(),
-    ensureAssetsPreloaded(),
+    ensureAssetsPreloaded(undefined, handleCreateRoom),
   ]);
-  if (unmounted || !authed) return;
+  if (unmounted || !authed || !assetsOk) return;
   enterGameLobby();
   lastMove.value = null;
   hintMove.value = null;
@@ -3148,11 +3226,11 @@ async function handleJoinRoom(): Promise<void> {
     showToast('请输入房间号');
     return;
   }
-  const [authed] = await Promise.all([
+  const [authed, assetsOk] = await Promise.all([
     ensureAuthenticatedSession(),
-    ensureAssetsPreloaded(),
+    ensureAssetsPreloaded(undefined, handleJoinRoom),
   ]);
-  if (unmounted || !authed) return;
+  if (unmounted || !authed || !assetsOk) return;
   enterGameLobby();
   lastMove.value = null;
   hintMove.value = null;
@@ -3329,8 +3407,10 @@ async function enterReplay(replay: SavedReplay): Promise<void> {
     showToast('对局进行中，请先结束当前对局再复盘');
     return;
   }
-  await ensureAssetsPreloaded();
-  if (unmounted) return;
+  const assetsOk = await ensureAssetsPreloaded(undefined, () =>
+    enterReplay(replay),
+  );
+  if (unmounted || !assetsOk) return;
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
   stopBatchAnalysis();
@@ -3634,7 +3714,7 @@ function handleBoardClick(ev: MouseEvent): void {
   if (snapshot.value.state !== RoomState.PLAYING) return;
   if (pendingOptimisticMove.value) return;
   if (!isMyTurn.value) {
-    showToast('当前尚未轮到您行棋');
+    soundEngine.playInvalid();
     return;
   }
 
@@ -3663,6 +3743,10 @@ function handleBoardClick(ev: MouseEvent): void {
   }
 
   if (selectedPos.value) {
+    if (!isPositionInTargets(selectedLegalTargets.value, pos)) {
+      soundEngine.playInvalid();
+      return;
+    }
     const from = { ...selectedPos.value };
     const to = { ...pos };
     const movingPiece = snapshot.value.pieces.find(
@@ -6639,14 +6723,35 @@ onBeforeUnmount(() => {
         aria-live="polite"
       >
         <div class="preload-minimal">
-          <div class="preload-label">加载中...</div>
-          <div class="preload-track">
-            <div
-              class="preload-fill"
-              :style="{ width: `${preloadProgress.percent}%` }"
-            />
-          </div>
-          <div class="preload-percent">{{ preloadProgress.percent }}%</div>
+          <template v-if="preloadFailed">
+            <div class="preload-error-text">部分资源加载失败，请检查网络后重试</div>
+            <div class="preload-actions">
+              <button
+                type="button"
+                class="preload-btn primary"
+                @click="handleRetryPreload"
+              >
+                重试
+              </button>
+              <button
+                type="button"
+                class="preload-btn"
+                @click="handleDismissPreloadFailure"
+              >
+                返回大厅
+              </button>
+            </div>
+          </template>
+          <template v-else>
+            <div class="preload-label">加载中...</div>
+            <div class="preload-track">
+              <div
+                class="preload-fill"
+                :style="{ width: `${preloadProgress.percent}%` }"
+              />
+            </div>
+            <div class="preload-percent">{{ preloadProgress.percent }}%</div>
+          </template>
         </div>
       </div>
     </Transition>
@@ -6875,7 +6980,7 @@ onBeforeUnmount(() => {
 }
 
 .nav-avatar-btn.has-img {
-  border-color: rgba(214, 177, 112, 0.55);
+  border-color: var(--border-strong);
 }
 
 .nav-avatar-btn.is-guest {
@@ -6884,13 +6989,13 @@ onBeforeUnmount(() => {
 }
 
 .nav-avatar-btn:hover:not(.open) {
-  border-color: rgba(214, 177, 112, 0.8);
+  border-color: var(--text-secondary);
 }
 
 /* Smoothly zooms ~1.85x and glides down to sit half-overlapping the top center of the card */
 .nav-avatar-btn.open {
   transform: translate(calc((var(--popover-w) - 34px) / -2), 34px) scale(1.85);
-  border-color: rgba(214, 177, 112, 0.72);
+  border-color: var(--text-primary);
   box-shadow:
     0 0 0 2.5px var(--bg-surface),
     0 8px 22px rgba(0, 0, 0, 0.38);
@@ -7221,13 +7326,8 @@ onBeforeUnmount(() => {
 
 .update-bar.ready {
   color: var(--text-primary);
-  border-bottom-color: rgba(200, 159, 92, 0.42);
-  background: linear-gradient(
-    90deg,
-    rgba(200, 159, 92, 0.1) 0%,
-    var(--bg-surface) 50%,
-    rgba(200, 159, 92, 0.1) 100%
-  );
+  border-bottom-color: var(--border-strong);
+  background: var(--bg-surface);
 }
 
 .update-bar-actions {
@@ -7429,20 +7529,24 @@ onBeforeUnmount(() => {
 }
 
 .home-mode-card.is-active {
-  border-color: rgba(214, 177, 112, 0.55);
+  border-color: rgba(255, 255, 255, 0.34);
   background: rgba(255, 255, 255, 0.09);
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
 }
 
 .app-root[data-theme='light'] .home-mode-card.is-active {
   background: rgba(255, 255, 255, 0.94);
-  border-color: rgba(164, 118, 48, 0.45);
+  border-color: rgba(24, 25, 28, 0.26);
   box-shadow: 0 14px 30px rgba(20, 28, 44, 0.1);
 }
 
 .home-mode-card.is-active:hover {
   transform: translateY(-3px);
-  border-color: rgba(214, 177, 112, 0.85);
+  border-color: rgba(255, 255, 255, 0.58);
+}
+
+.app-root[data-theme='light'] .home-mode-card.is-active:hover {
+  border-color: rgba(24, 25, 28, 0.46);
 }
 
 .home-mode-card.is-soon {
@@ -7479,15 +7583,9 @@ onBeforeUnmount(() => {
 }
 
 .home-mode-badge.live {
-  background: rgba(214, 177, 112, 0.18);
-  border-color: rgba(214, 177, 112, 0.5);
-  color: #e2c286;
-}
-
-.app-root[data-theme='light'] .home-mode-badge.live {
-  background: rgba(164, 118, 48, 0.12);
-  border-color: rgba(164, 118, 48, 0.35);
-  color: #8a5e1e;
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 .home-mode-badge.soon {
@@ -7793,7 +7891,7 @@ onBeforeUnmount(() => {
 
 .jieqi-pill-btn.active {
   background: var(--bg-active);
-  border-color: rgba(200, 159, 92, 0.72);
+  border-color: var(--border-strong);
   color: var(--text-primary);
 }
 
@@ -7833,8 +7931,8 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: rgba(200, 159, 92, 0.12);
-  border: 1px solid rgba(200, 159, 92, 0.28);
+  background: var(--bg-active);
+  border: 1px solid var(--border-strong);
   font-size: 12.5px;
   color: var(--text-primary);
   flex: 1;
@@ -7844,7 +7942,7 @@ onBeforeUnmount(() => {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #c89f5c;
+  background: var(--text-primary);
   animation: match-pulse 1.2s ease-in-out infinite;
   flex-shrink: 0;
 }
@@ -8071,12 +8169,10 @@ onBeforeUnmount(() => {
 }
 
 .pve-ready-btn.start {
-  border: 1.5px solid #c39a55;
-  background: linear-gradient(180deg, #f7e4b4 0%, #dfbc73 100%);
-  color: #4a3114;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.7),
-    0 6px 16px rgba(32, 20, 8, 0.28);
+  border: 1.5px solid #262930;
+  background: #1d1f24;
+  color: #ffffff;
+  box-shadow: 0 6px 16px rgba(18, 19, 22, 0.28);
 }
 
 .pve-ready-btn.back {
@@ -8196,18 +8292,63 @@ onBeforeUnmount(() => {
 }
 
 .app-root[data-theme='light'] .preload-track {
-  background: rgba(0, 0, 0, 0.1);
+  background: rgba(0, 0, 0, 0.22);
 }
 
 .preload-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #b88b4a 0%, #e2c58a 100%);
+  background: #ffffff;
   transition: width 0.16s ease-out;
 }
 
 .app-root[data-theme='light'] .preload-fill {
-  background: linear-gradient(90deg, #9a7230 0%, #c69a50 100%);
+  background: #ffffff;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.18);
+}
+
+.preload-error-text {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--text-primary);
+  text-align: center;
+}
+
+.preload-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.preload-btn {
+  min-width: 88px;
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.preload-btn:hover {
+  background: var(--bg-hover);
+}
+
+.preload-btn.primary {
+  background: var(--solid-bg);
+  border-color: var(--solid-bg);
+  color: var(--solid-text);
+}
+
+.preload-btn.primary:hover {
+  opacity: 0.9;
 }
 
 .preload-percent {
@@ -8626,7 +8767,7 @@ onBeforeUnmount(() => {
 
 .ai-skin-check {
   font-size: 12px;
-  color: #c89f5c;
+  color: var(--text-primary);
   font-weight: 700;
 }
 

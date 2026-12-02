@@ -6,6 +6,7 @@ import {
   getSkinPreviewImageUrl,
   withAssetVersion,
 } from './boardRenderer';
+import { soundEngine } from './sound';
 import {
   DEFAULT_BOARD_SKIN_ID,
   DEFAULT_PIECE_SKIN_ID,
@@ -15,6 +16,7 @@ import {
   type SideValue,
 } from './types';
 
+/** Progress snapshot emitted while preloading static game assets. */
 export interface PreloadProgress {
   loaded: number;
   total: number;
@@ -22,9 +24,17 @@ export interface PreloadProgress {
   currentLabel: string;
 }
 
+/** Optional skin IDs prioritized ahead of secondary catalog skins. */
 export interface PreloadPriority {
   boardSkinId?: number;
   pieceSkinIds?: number[];
+}
+
+/** Outcome of a full game-asset preload pass. */
+export interface PreloadResult {
+  ok: boolean;
+  failedCount: number;
+  failedUrls: string[];
 }
 
 interface AssetEntry {
@@ -32,10 +42,14 @@ interface AssetEntry {
   label: string;
 }
 
+/** Versioned static URL for the AI opponent avatar image. */
 export const AI_AVATAR_URL = withAssetVersion('/assets/ai-avatar.png');
 
-const PRELOAD_CONCURRENCY = 8;
-const SINGLE_IMAGE_TIMEOUT_MS = 6_000;
+const PRELOAD_CONCURRENCY = 4;
+const SINGLE_IMAGE_TIMEOUT_MS = 15_000;
+const SINGLE_IMAGE_MAX_RETRIES = 1;
+const IMAGE_RETRY_DELAY_MS = 500;
+const PERCENT_MAX = 100;
 
 const PRELOAD_SIDES: readonly SideValue[] = [Side.RED, Side.BLACK];
 const PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
@@ -50,7 +64,8 @@ const PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
 ];
 
 let assetsPreloaded = false;
-let inflightPreload: Promise<void> | null = null;
+let inflightPreload: Promise<PreloadResult> | null = null;
+const loadedImageUrls = new Set<string>();
 let latestProgress: PreloadProgress = {
   loaded: 0,
   total: 0,
@@ -66,7 +81,7 @@ export function isAssetsPreloaded(): boolean {
 
 /**
  * Collects a deduplicated list of all active board, piece, preview, and AI avatar URLs,
- * ordering currently equipped/default skins first for fastest first-paint readiness.
+ * ordering AI avatar first, then currently equipped/default skins, then remaining catalog skins.
  */
 export function collectGameAssetEntries(priority?: PreloadPriority): AssetEntry[] {
   const seen = new Set<string>();
@@ -105,7 +120,9 @@ export function collectGameAssetEntries(priority?: PreloadPriority): AssetEntry[
     }
   };
 
-  // 1. Prioritize active/default board & piece skins and AI avatar first.
+  // 1. Prioritize AI avatar at index 0, followed by active/default board & piece skins.
+  add(AI_AVATAR_URL, 'AI 对手头像');
+
   if (priority?.boardSkinId) {
     addBoardSkin(priority.boardSkinId);
   }
@@ -117,8 +134,6 @@ export function collectGameAssetEntries(priority?: PreloadPriority): AssetEntry[
     }
   }
   addPieceSkin(DEFAULT_PIECE_SKIN_ID);
-
-  add(AI_AVATAR_URL, 'AI 对手头像');
 
   // 2. Queue remaining catalog skins for seamless in-session switching.
   for (const board of Object.values(BOARD_SKINS)) {
@@ -132,13 +147,19 @@ export function collectGameAssetEntries(priority?: PreloadPriority): AssetEntry[
   return entries;
 }
 
-function loadSingleImage(url: string): Promise<void> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+function loadSingleImageAttempt(url: string): Promise<boolean> {
   return new Promise((resolve) => {
     const img = new Image();
     img.decoding = 'async';
     let settled = false;
     let timer: number | null = null;
-    const finish = (): void => {
+    const finish = (ok: boolean): void => {
       if (settled) return;
       settled = true;
       if (timer !== null) {
@@ -147,19 +168,44 @@ function loadSingleImage(url: string): Promise<void> {
       }
       img.onload = null;
       img.onerror = null;
-      resolve();
+      resolve(ok);
     };
-    timer = window.setTimeout(finish, SINGLE_IMAGE_TIMEOUT_MS);
+    timer = window.setTimeout(() => finish(false), SINGLE_IMAGE_TIMEOUT_MS);
     img.onload = () => {
+      const valid = img.complete && img.naturalWidth > 0;
+      if (!valid) {
+        finish(false);
+        return;
+      }
       if (typeof img.decode === 'function') {
-        void img.decode().then(finish, finish);
+        void img.decode().then(
+          () => finish(true),
+          () => finish(img.complete && img.naturalWidth > 0),
+        );
       } else {
-        finish();
+        finish(true);
       }
     };
-    img.onerror = finish;
+    img.onerror = () => finish(false);
     img.src = url;
   });
+}
+
+async function loadSingleImageWithRetry(url: string): Promise<boolean> {
+  if (loadedImageUrls.has(url)) {
+    return true;
+  }
+  for (let attempt = 0; attempt <= SINGLE_IMAGE_MAX_RETRIES; attempt++) {
+    if (attempt > 0) {
+      await sleep(IMAGE_RETRY_DELAY_MS);
+    }
+    const ok = await loadSingleImageAttempt(url);
+    if (ok) {
+      loadedImageUrls.add(url);
+      return true;
+    }
+  }
+  return false;
 }
 
 function emitProgress(next: PreloadProgress): void {
@@ -170,23 +216,28 @@ function emitProgress(next: PreloadProgress): void {
 }
 
 /**
- * Concurrently preloads all active game assets with bounded concurrency and
- * fault tolerance (individual image errors never block completion).
+ * Concurrently preloads all active game image assets (with bounded concurrency and
+ * automatic retry) and kicks off Web Audio sample preloading.
+ *
+ * Returns a {@link PreloadResult} indicating whether every asset loaded cleanly.
+ * Never marks {@link isAssetsPreloaded} true if any asset fails.
  */
 export function preloadAllGameAssets(
   onProgress?: (progress: PreloadProgress) => void,
   priority?: PreloadPriority,
-): Promise<void> {
+): Promise<PreloadResult> {
+  soundEngine.preload();
+
   if (assetsPreloaded) {
     const entries = collectGameAssetEntries(priority);
     const done: PreloadProgress = {
       loaded: entries.length,
       total: entries.length,
-      percent: 100,
+      percent: PERCENT_MAX,
       currentLabel: '资源已就绪',
     };
     onProgress?.(done);
-    return Promise.resolve();
+    return Promise.resolve({ ok: true, failedCount: 0, failedUrls: [] });
   }
 
   if (onProgress) {
@@ -206,15 +257,21 @@ export function preloadAllGameAssets(
   const total = entries.length;
   if (total === 0) {
     assetsPreloaded = true;
-    emitProgress({ loaded: 0, total: 0, percent: 100, currentLabel: '资源已就绪' });
+    emitProgress({
+      loaded: 0,
+      total: 0,
+      percent: PERCENT_MAX,
+      currentLabel: '资源已就绪',
+    });
     if (onProgress) {
       progressListeners.delete(onProgress);
     }
-    return Promise.resolve();
+    return Promise.resolve({ ok: true, failedCount: 0, failedUrls: [] });
   }
 
-  let loaded = 0;
+  let completed = 0;
   let cursor = 0;
+  const failedUrls: string[] = [];
 
   emitProgress({
     loaded: 0,
@@ -228,14 +285,25 @@ export function preloadAllGameAssets(
       const idx = cursor;
       cursor += 1;
       const entry = entries[idx];
-      await loadSingleImage(entry.url);
-      loaded += 1;
-      const percent = Math.min(100, Math.round((loaded / total) * 100));
+      const ok = await loadSingleImageWithRetry(entry.url);
+      if (!ok) {
+        failedUrls.push(entry.url);
+      }
+      completed += 1;
+      const percent = Math.min(
+        PERCENT_MAX,
+        Math.round((completed / total) * PERCENT_MAX),
+      );
       emitProgress({
-        loaded,
+        loaded: completed,
         total,
         percent,
-        currentLabel: loaded >= total ? '资源加载完成，即将入局…' : `正在加载 ${entry.label}`,
+        currentLabel:
+          completed >= total
+            ? failedUrls.length === 0
+              ? '资源加载完成，即将入局…'
+              : '部分资源加载失败'
+            : `正在加载 ${entry.label}`,
       });
     }
   };
@@ -244,8 +312,16 @@ export function preloadAllGameAssets(
   const workers = Array.from({ length: workerCount }, () => worker());
 
   inflightPreload = Promise.all(workers)
-    .then(() => {
-      assetsPreloaded = true;
+    .then((): PreloadResult => {
+      const ok = failedUrls.length === 0;
+      if (ok) {
+        assetsPreloaded = true;
+      }
+      return {
+        ok,
+        failedCount: failedUrls.length,
+        failedUrls: [...failedUrls],
+      };
     })
     .finally(() => {
       inflightPreload = null;

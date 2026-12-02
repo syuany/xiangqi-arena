@@ -21,6 +21,9 @@ const PIECE_DRAW_RATIO = 0.94;
 const LAST_MOVE_ORIGIN_RATIO = 0.22;
 const LAST_MOVE_ORIGIN_DOT_RATIO = 0.082;
 const LAST_MOVE_DEST_RATIO = 0.395;
+const LEGAL_DOT_RADIUS_RATIO = 0.135;
+const LEGAL_DOT_MIN_RADIUS_PX = 5.5;
+const LEGAL_CAPTURE_RING_RATIO = 0.43;
 const MAX_DPR = 2.5;
 const SKINS_BASE_PATH = '/assets/skins';
 const ASSET_CONTENT_VERSION =
@@ -67,23 +70,18 @@ const ALL_PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
 
 const ALL_PRELOAD_SIDES: readonly SideValue[] = [Side.RED, Side.BLACK];
 
-/** Metadata & fallback colors for a static board skin pack. */
+/** Metadata for a static board skin pack. */
 export interface BoardSkinMeta {
   id: number;
   name: string;
   assetKey: string;
-  fallbackBg: string;
-  fallbackLine: string;
 }
 
-/** Metadata & fallback colors for a static piece skin pack. */
+/** Metadata for a static piece skin pack. */
 export interface PieceSkinMeta {
   id: number;
   name: string;
   assetKey: string;
-  fallbackFace: string;
-  fallbackRed: string;
-  fallbackBlack: string;
 }
 
 /** Built-in static board skin packs aligned with `deploy/sql/001_init.sql`. */
@@ -92,64 +90,46 @@ export const BOARD_SKINS: Readonly<Record<number, BoardSkinMeta>> = {
     id: 1,
     name: '经典红木棋盘',
     assetKey: 'board_classic_wood',
-    fallbackBg: '#d6b586',
-    fallbackLine: '#705032',
   },
   3: {
     id: 3,
     name: '墨玉鎏金棋盘',
     assetKey: 'board_jade_gold',
-    fallbackBg: '#1a2322',
-    fallbackLine: '#b09458',
   },
   4: {
     id: 4,
     name: '游园惊梦棋盘',
     assetKey: 'board_peony_garden',
-    fallbackBg: '#d5d6d3',
-    fallbackLine: '#7c8185',
   },
   5: {
     id: 5,
     name: '鎏金岁月棋盘',
     assetKey: 'board_gilded_years',
-    fallbackBg: '#27241e',
-    fallbackLine: '#b89c56',
   },
   6: {
     id: 6,
     name: '龙腾天坛棋盘',
     assetKey: 'board_dragon_tiantan',
-    fallbackBg: '#e0d3b8',
-    fallbackLine: '#8a6430',
   },
   7: {
     id: 7,
     name: '皮影戏棋盘',
     assetKey: 'board_shadow_puppet',
-    fallbackBg: '#e4b976',
-    fallbackLine: '#5c3016',
   },
   8: {
     id: 8,
     name: '朱漆雕龙棋盘',
     assetKey: 'board_cinnabar_dragon',
-    fallbackBg: '#924230',
-    fallbackLine: '#d4a46c',
   },
   9: {
     id: 9,
     name: '问道武当棋盘',
     assetKey: 'board_wudang_ink',
-    fallbackBg: '#e7e6e0',
-    fallbackLine: '#4a4f4d',
   },
   10: {
     id: 10,
     name: '盘古开天棋盘',
     assetKey: 'board_pangu_stone',
-    fallbackBg: '#828683',
-    fallbackLine: '#303533',
   },
 };
 
@@ -159,41 +139,26 @@ export const PIECE_SKINS: Readonly<Record<number, PieceSkinMeta>> = {
     id: 101,
     name: '传统檀木棋子',
     assetKey: 'piece_classic_wood',
-    fallbackFace: '#e8c690',
-    fallbackRed: '#921e14',
-    fallbackBlack: '#1c1916',
   },
   104: {
     id: 104,
     name: '宋韵通宝棋子',
     assetKey: 'piece_song_coin',
-    fallbackFace: '#4c2b1b',
-    fallbackRed: '#d6a27a',
-    fallbackBlack: '#c4be8c',
   },
   105: {
     id: 105,
     name: '林间石径棋子',
     assetKey: 'piece_forest_stone',
-    fallbackFace: '#984e3e',
-    fallbackRed: '#faf4e8',
-    fallbackBlack: '#f4f7f2',
   },
   106: {
     id: 106,
     name: '烽火棋驹棋子',
     assetKey: 'piece_beacon_gold',
-    fallbackFace: '#881c12',
-    fallbackRed: '#eece82',
-    fallbackBlack: '#eed086',
   },
   107: {
     id: 107,
     name: '墨染武当棋子',
     assetKey: 'piece_wudang_ink',
-    fallbackFace: '#7e1e1a',
-    fallbackRed: '#faf8f4',
-    fallbackBlack: '#fafbfa',
   },
 };
 
@@ -264,6 +229,7 @@ export function getSkinPreviewImageUrl(skinId: number): string {
 export interface RenderOptions {
   pieces: VisiblePiece[];
   selected?: Position | null;
+  legalTargets?: readonly Position[];
   lastMove?: Move | null;
   hintMove?: Move | null;
   perspective?: SideValue;
@@ -752,7 +718,12 @@ export class BoardRenderer {
   private requestImage(url: string): HTMLImageElement | null {
     const existing = this.imageCache.get(url);
     if (existing) {
-      return existing.loaded && !existing.failed ? existing.img : null;
+      return existing.loaded &&
+        !existing.failed &&
+        existing.img.complete &&
+        existing.img.naturalWidth > 0
+        ? existing.img
+        : null;
     }
 
     const img = new Image();
@@ -761,6 +732,10 @@ export class BoardRenderer {
     this.imageCache.set(url, entry);
 
     img.onload = () => {
+      if (!img.complete || img.naturalWidth <= 0) {
+        entry.failed = true;
+        return;
+      }
       entry.loaded = true;
       if (typeof img.decode === 'function') {
         void img.decode().catch(() => {
@@ -978,12 +953,11 @@ export class BoardRenderer {
     const w = this.logicalWidth;
     const h = this.logicalHeight;
 
-    // 1. Static board image (upright & crisp regardless of perspective flip)
+    // 1. Static board image (skip drawing until PNG loads and triggers redraw)
+    ctx.clearRect(0, 0, w, h);
     const boardImg = this.requestImage(getBoardAssetUrl(boardSkin.id));
     if (boardImg) {
       ctx.drawImage(boardImg, 0, 0, w, h);
-    } else {
-      this.drawFallbackBoard(boardSkin);
     }
 
     // 2. Subtle last-move origin dot & destination halo
@@ -1102,6 +1076,17 @@ export class BoardRenderer {
         rotationRad,
         shadowStrength: liftProgress,
       });
+    }
+
+    // 4.5. Draw crisp white legal-move dots & capture rings when a piece is selected
+    if (
+      opts.selected &&
+      opts.legalTargets &&
+      opts.legalTargets.length > 0 &&
+      !anim &&
+      !undoAnim
+    ) {
+      this.drawLegalTargets(opts.legalTargets, opts.pieces, perspective, cellSize);
     }
 
     // 5. Draw active undo reverse-flight & revive animations
@@ -1534,6 +1519,12 @@ export class BoardRenderer {
       return;
     }
 
+    const pieceUrl = getPieceAssetUrl(skinId, side, type, isHidden);
+    const pieceImg = this.requestImage(pieceUrl);
+    if (!pieceImg) {
+      return;
+    }
+
     if (shadowStrength > 0.01) {
       ctx.save();
       const shadowRadius = drawSize * 0.43 * (1 - shadowStrength * 0.05);
@@ -1553,9 +1544,6 @@ export class BoardRenderer {
       ctx.restore();
     }
 
-    const pieceUrl = getPieceAssetUrl(skinId, side, type, isHidden);
-    const pieceImg = this.requestImage(pieceUrl);
-
     ctx.save();
     if (alpha < 0.995) {
       ctx.globalAlpha = alpha;
@@ -1566,56 +1554,65 @@ export class BoardRenderer {
     }
     ctx.scale(scale * scaleX, scale * scaleY);
     const halfDraw = drawSize * 0.5;
-    if (pieceImg) {
-      ctx.drawImage(pieceImg, -halfDraw, -halfDraw, drawSize, drawSize);
-    } else {
-      // Soft neutral wood placeholder while PNG streams in (never flashes bright solid text)
-      this.drawSoftLoadingDisc(drawSize * 0.44);
-    }
+    ctx.drawImage(pieceImg, -halfDraw, -halfDraw, drawSize, drawSize);
     ctx.restore();
   }
 
-  private drawSoftLoadingDisc(radius: number): void {
-    const ctx = this.ctx;
-    ctx.fillStyle = 'rgba(186, 152, 110, 0.34)';
-    ctx.beginPath();
-    ctx.arc(0, 0, radius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(116, 86, 54, 0.28)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  }
-
-  private drawFallbackBoard(skin: BoardSkinMeta): void {
-    const ctx = this.ctx;
-    const w = this.logicalWidth;
-    const h = this.logicalHeight;
-    ctx.fillStyle = skin.fallbackBg;
-    ctx.fillRect(0, 0, w, h);
-
-    ctx.strokeStyle = skin.fallbackLine;
-    ctx.lineWidth = 1.2;
-    for (let r = 0; r < BOARD_ROWS; r++) {
-      const y = this.padY + r * this.stepY;
-      ctx.beginPath();
-      ctx.moveTo(this.padX, y);
-      ctx.lineTo(w - this.padX, y);
-      ctx.stroke();
+  private drawLegalTargets(
+    targets: readonly Position[],
+    pieces: readonly VisiblePiece[],
+    perspective: SideValue,
+    cellSize: number,
+  ): void {
+    const occupiedKeys = new Set<string>();
+    for (const p of pieces) {
+      occupiedKeys.add(posKey(p));
     }
-    for (let c = 0; c < BOARD_COLS; c++) {
-      const x = this.padX + c * this.stepX;
-      ctx.beginPath();
-      if (c === 0 || c === MAX_COL_INDEX) {
-        ctx.moveTo(x, this.padY);
-        ctx.lineTo(x, h - this.padY);
+
+    const ctx = this.ctx;
+    const dotRadius = Math.max(
+      LEGAL_DOT_MIN_RADIUS_PX,
+      cellSize * LEGAL_DOT_RADIUS_RATIO,
+    );
+    const captureRingRadius = cellSize * LEGAL_CAPTURE_RING_RATIO;
+
+    ctx.save();
+    for (const target of targets) {
+      const pt = this.toDisplayCoords(target, perspective);
+      if (occupiedKeys.has(posKey(target))) {
+        // Capturable enemy piece: crisp white target ring with subtle dark outer halo
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.38)';
+        ctx.shadowBlur = 4;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.42)';
+        ctx.lineWidth = 4.4;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, captureRingRadius, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, captureRingRadius, 0, Math.PI * 2);
+        ctx.stroke();
       } else {
-        ctx.moveTo(x, this.padY);
-        ctx.lineTo(x, this.padY + 4 * this.stepY);
-        ctx.moveTo(x, this.padY + 5 * this.stepY);
-        ctx.lineTo(x, h - this.padY);
+        // Empty legal intersection: crisp white dot with subtle dark halo for light/dark contrast
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+        ctx.shadowBlur = 4;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, dotRadius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.34)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, dotRadius, 0, Math.PI * 2);
+        ctx.stroke();
       }
-      ctx.stroke();
     }
+    ctx.restore();
   }
 
   private drawLastMoveMarker(move: Move, perspective: SideValue): void {
@@ -1649,9 +1646,9 @@ export class BoardRenderer {
     ctx.fill();
 
     // Tight white halo hugging the destination piece rim
-    ctx.strokeStyle = 'rgba(255, 250, 236, 0.85)';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
     ctx.lineWidth = 1.6;
-    ctx.shadowColor = 'rgba(255, 250, 236, 0.42)';
+    ctx.shadowColor = 'rgba(255, 255, 255, 0.42)';
     ctx.shadowBlur = 2.5;
     ctx.beginPath();
     ctx.arc(toPt.x, toPt.y, cellSize * LAST_MOVE_DEST_RATIO, 0, Math.PI * 2);
