@@ -43,6 +43,8 @@ export interface SavedReplay {
   finishedAtMs: number;
   frames: ReplayFrame[];
   analysis: Record<number, StepAnalysis>;
+  redPieceSkinId?: number;
+  blackPieceSkinId?: number;
 }
 
 /** Result union returned when parsing an uploaded replay JSON file. */
@@ -648,6 +650,19 @@ function parseSavedReplayRecord(
   ).slice(0, MAX_IMPORT_NAME_LENGTH);
   const mySide = parseSideValue(obj.mySide);
 
+  const redPieceSkinId =
+    typeof obj.redPieceSkinId === 'number' &&
+    Number.isInteger(obj.redPieceSkinId) &&
+    obj.redPieceSkinId > 0
+      ? obj.redPieceSkinId
+      : undefined;
+  const blackPieceSkinId =
+    typeof obj.blackPieceSkinId === 'number' &&
+    Number.isInteger(obj.blackPieceSkinId) &&
+    obj.blackPieceSkinId > 0
+      ? obj.blackPieceSkinId
+      : undefined;
+
   return {
     ok: true,
     replay: {
@@ -669,6 +684,8 @@ function parseSavedReplayRecord(
           : Date.now(),
       frames,
       analysis,
+      redPieceSkinId,
+      blackPieceSkinId,
     },
   };
 }

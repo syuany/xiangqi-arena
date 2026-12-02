@@ -107,9 +107,12 @@ import {
   decodeWallpaperImage,
   fetchRemoteWallpapers,
   formatProxiedCssImageUrl,
+  isWallpaperFavorited,
+  loadFavoriteWallpapers,
   loadSavedWallpaper,
   pickRandomWallpaper,
   saveWallpaper,
+  toggleFavoriteWallpaper,
 } from './game/wallpapers';
 
 type ThemeMode = 'dark' | 'light';
@@ -117,10 +120,10 @@ type DrawerTab =
   | 'create'
   | 'join'
   | 'rank'
-  | 'chat'
   | 'shop'
   | 'backpack'
   | 'replay';
+type WallpaperGalleryTab = WallpaperSource | 'favorites';
 type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename';
 type AppView = 'home' | 'xiangqi' | 'jieqi' | 'banqi' | 'game' | 'auth';
 type AuthViewMode = 'login' | 'register' | 'upgrade';
@@ -467,7 +470,14 @@ const lastSettlement = ref<GameOverNotify | null>(null);
 
 const chatInput = ref('');
 const chatInputRef = ref<HTMLInputElement | null>(null);
+const chatFeedRef = ref<HTMLElement | null>(null);
+const chatPopoverOpen = ref(false);
+const chatPopoverWrapRef = ref<HTMLElement | null>(null);
+const unreadChatCount = ref(0);
 const roomMessages = ref<ChatBroadcast[]>([]);
+
+const MAX_CHAT_BADGE_COUNT = 99;
+const WALLPAPER_INFINITE_SCROLL_THRESHOLD_PX = 160;
 
 type EmojiPickerTab = 'emoji' | 'phrases';
 const MAX_CHAT_INPUT_LENGTH = 200;
@@ -540,14 +550,18 @@ const previousWallpaper = ref<WallpaperItem | null>(null);
 const wallpaperLayerOpacity = ref(1);
 const isWallpaperImageLoading = ref(false);
 const wallpaperGalleryOpen = ref(false);
-const wallpaperTab = ref<WallpaperSource>('wallhaven');
+const wallpaperTab = ref<WallpaperGalleryTab>('wallhaven');
 const wallhavenCategory = ref<WallhavenCategory>('all');
 const wallhavenSort = ref<WallhavenSort>('toplist');
 const wallhavenPage = ref<number>(WALLHAVEN_MIN_PAGE);
 const wallhavenItems = ref<WallpaperItem[]>([]);
 const bingItems = ref<WallpaperItem[]>([]);
+const favoriteWallpapers = ref<WallpaperItem[]>(loadFavoriteWallpapers());
 const wallpaperLoading = ref(false);
+const wallpaperLoadingMore = ref(false);
+const wallhavenHasMore = ref(true);
 const wallpaperError = ref('');
+const wpGridScrollRef = ref<HTMLElement | null>(null);
 const isSwitchingRandomWallpaper = ref(false);
 const leaveRoomConfirmOpen = ref(false);
 const wallpaperContextMenu = ref<{ open: boolean; x: number; y: number }>({
@@ -559,6 +573,7 @@ const wallpaperContextMenuRef = ref<HTMLElement | null>(null);
 const wallpaperWindow = new WallpaperSlidingWindow();
 let activeDecodedWallpaperImg: HTMLImageElement | null = null;
 let wallpaperFetchController: AbortController | null = null;
+let wallpaperAppendController: AbortController | null = null;
 let wallpaperBgFetchController: AbortController | null = null;
 let wallpaperNextPageController: AbortController | null = null;
 let wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
@@ -613,11 +628,31 @@ const previousWallpaperStyle = computed<Record<string, string>>(() =>
 const activeWallpaperDownloadUrl = computed(() =>
   buildWallpaperDownloadUrl(activeWallpaper.value),
 );
+const isActiveWallpaperFavorited = computed(() =>
+  isWallpaperFavorited(activeWallpaper.value?.id, favoriteWallpapers.value),
+);
 const galleryItems = computed<readonly WallpaperItem[]>(() => {
   if (wallpaperTab.value === 'wallhaven') return wallhavenItems.value;
   if (wallpaperTab.value === 'bing') return bingItems.value;
+  if (wallpaperTab.value === 'favorites') return favoriteWallpapers.value;
   return SOLID_WALLPAPERS;
 });
+
+function handleToggleFavoriteWallpaper(item: WallpaperItem | null): void {
+  if (!item) {
+    showToast('当前为默认背景，暂不支持收藏');
+    return;
+  }
+  const result = toggleFavoriteWallpaper(item, favoriteWallpapers.value);
+  favoriteWallpapers.value = result.items;
+  showToast(result.favorited ? '已收藏壁纸' : '已取消收藏');
+}
+
+function resetWallpaperGridScroll(): void {
+  if (wpGridScrollRef.value) {
+    wpGridScrollRef.value.scrollTop = 0;
+  }
+}
 
 function swapDisplayedWallpaper(item: WallpaperItem | null): void {
   clearWallpaperFadeTimer();
@@ -823,6 +858,11 @@ async function loadWallpaperSource(
   if (wallpaperFetchController) {
     wallpaperFetchController.abort();
   }
+  if (source === 'wallhaven' && wallpaperAppendController) {
+    wallpaperAppendController.abort();
+    wallpaperAppendController = null;
+    wallpaperLoadingMore.value = false;
+  }
   const controller = new AbortController();
   wallpaperFetchController = controller;
   wallpaperLoading.value = true;
@@ -841,6 +881,8 @@ async function loadWallpaperSource(
     );
     if (source === 'wallhaven') {
       wallhavenItems.value = items;
+      wallhavenHasMore.value =
+        items.length > 0 && wallhavenPage.value < WALLHAVEN_MAX_PAGE;
     } else {
       bingItems.value = items;
     }
@@ -864,6 +906,76 @@ async function loadWallpaperSource(
   }
 }
 
+async function loadNextWallhavenPage(): Promise<void> {
+  if (
+    wallpaperTab.value !== 'wallhaven' ||
+    wallpaperLoading.value ||
+    wallpaperLoadingMore.value ||
+    !wallhavenHasMore.value ||
+    wallhavenPage.value >= WALLHAVEN_MAX_PAGE
+  ) {
+    return;
+  }
+  const nextPage = wallhavenPage.value + 1;
+  if (wallpaperAppendController) {
+    wallpaperAppendController.abort();
+  }
+  const controller = new AbortController();
+  wallpaperAppendController = controller;
+  wallpaperLoadingMore.value = true;
+  try {
+    const items = await fetchRemoteWallpapers(
+      'wallhaven',
+      {
+        category: wallhavenCategory.value,
+        sort: wallhavenSort.value,
+        page: nextPage,
+      },
+      controller.signal,
+    );
+    if (controller.signal.aborted || unmounted) {
+      return;
+    }
+    wallhavenPage.value = nextPage;
+    wallpaperPrefetchPage = Math.max(wallpaperPrefetchPage, nextPage);
+    if (items.length === 0) {
+      wallhavenHasMore.value = false;
+      return;
+    }
+    const existingIds = new Set(wallhavenItems.value.map((item) => item.id));
+    const uniqueNew = items.filter((item) => !existingIds.has(item.id));
+    if (uniqueNew.length > 0) {
+      wallhavenItems.value = [...wallhavenItems.value, ...uniqueNew];
+      wallpaperWindow.appendPool(uniqueNew);
+    }
+    if (nextPage >= WALLHAVEN_MAX_PAGE) {
+      wallhavenHasMore.value = false;
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return;
+    }
+    showToast('加载更多壁纸失败，请稍后重试');
+  } finally {
+    if (wallpaperAppendController === controller) {
+      wallpaperAppendController = null;
+      wallpaperLoadingMore.value = false;
+    }
+  }
+}
+
+function handleWallpaperGridScroll(ev: Event): void {
+  if (wallpaperTab.value !== 'wallhaven') return;
+  const el = ev.target as HTMLElement | null;
+  if (!el) return;
+  if (
+    el.scrollTop + el.clientHeight >=
+    el.scrollHeight - WALLPAPER_INFINITE_SCROLL_THRESHOLD_PX
+  ) {
+    void loadNextWallhavenPage();
+  }
+}
+
 function openWallpaperGallery(): void {
   wallpaperContextMenu.value.open = false;
   wallpaperGalleryOpen.value = true;
@@ -875,12 +987,23 @@ function openWallpaperGallery(): void {
 }
 
 function closeWallpaperGallery(): void {
+  if (wallpaperAppendController) {
+    wallpaperAppendController.abort();
+    wallpaperAppendController = null;
+    wallpaperLoadingMore.value = false;
+  }
   wallpaperGalleryOpen.value = false;
 }
 
-function selectWallpaperTab(tab: WallpaperSource): void {
+function selectWallpaperTab(tab: WallpaperGalleryTab): void {
+  if (tab !== 'wallhaven' && wallpaperAppendController) {
+    wallpaperAppendController.abort();
+    wallpaperAppendController = null;
+    wallpaperLoadingMore.value = false;
+  }
   wallpaperTab.value = tab;
   wallpaperError.value = '';
+  resetWallpaperGridScroll();
   if (tab === 'wallhaven' && wallhavenItems.value.length === 0) {
     void loadWallpaperSource('wallhaven');
   } else if (tab === 'bing' && bingItems.value.length === 0) {
@@ -898,7 +1021,9 @@ function selectWallhavenCategory(category: WallhavenCategory): void {
   }
   wallhavenCategory.value = category;
   wallhavenPage.value = WALLHAVEN_MIN_PAGE;
+  wallhavenHasMore.value = true;
   wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
+  resetWallpaperGridScroll();
   void loadWallpaperSource('wallhaven', true);
 }
 
@@ -912,7 +1037,9 @@ function selectWallhavenSort(sort: WallhavenSort): void {
   }
   wallhavenSort.value = sort;
   wallhavenPage.value = WALLHAVEN_MIN_PAGE;
+  wallhavenHasMore.value = true;
   wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
+  resetWallpaperGridScroll();
   void loadWallpaperSource('wallhaven', true);
 }
 
@@ -921,6 +1048,8 @@ function handleWallhavenNextBatch(): void {
     wallhavenPage.value >= WALLHAVEN_MAX_PAGE
       ? WALLHAVEN_MIN_PAGE
       : wallhavenPage.value + 1;
+  wallhavenHasMore.value = wallhavenPage.value < WALLHAVEN_MAX_PAGE;
+  resetWallpaperGridScroll();
   void loadWallpaperSource('wallhaven', true);
 }
 
@@ -1010,7 +1139,7 @@ function handleStageContextMenu(ev: MouseEvent): void {
   if (
     target &&
     target.closest(
-      'canvas, button, input, textarea, select, a, .side-drawer, .wallpaper-modal-backdrop, .wallpaper-context-menu, .emoji-popover, .account-popover, .ai-skin-picker',
+      'canvas, button, input, textarea, select, a, .side-drawer, .wallpaper-modal-backdrop, .wallpaper-context-menu, .emoji-popover, .account-popover, .ai-skin-picker, .chat-popover',
     )
   ) {
     return;
@@ -1192,6 +1321,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (showAiSkinPicker.value) {
       showAiSkinPicker.value = false;
     }
+    if (chatPopoverOpen.value) {
+      chatPopoverOpen.value = false;
+      emojiPickerOpen.value = false;
+    }
     if (isFullscreen.value) {
       exitFullscreen();
     }
@@ -1235,6 +1368,16 @@ function handleDocumentPointerDown(ev: PointerEvent): void {
       !aiSkinPickerRef.value.contains(target)
     ) {
       showAiSkinPicker.value = false;
+    }
+  }
+  if (chatPopoverOpen.value) {
+    if (
+      !chatPopoverWrapRef.value ||
+      !target ||
+      !chatPopoverWrapRef.value.contains(target)
+    ) {
+      chatPopoverOpen.value = false;
+      emojiPickerOpen.value = false;
     }
   }
 }
@@ -1601,9 +1744,34 @@ function selectAiPieceSkin(skinId: number, skinName: string): void {
 }
 
 function toggleAiSkinPicker(): void {
+  if (activeReplay.value) return;
   showAiSkinPicker.value = !showAiSkinPicker.value;
+  if (showAiSkinPicker.value) {
+    chatPopoverOpen.value = false;
+    emojiPickerOpen.value = false;
+  }
   if (showAiSkinPicker.value && loggedIn.value && shopItems.value.length === 0) {
     requestShopList();
+  }
+}
+
+function scrollChatFeedToBottom(): void {
+  void nextTick(() => {
+    const el = chatFeedRef.value;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  });
+}
+
+function toggleChatPopover(): void {
+  chatPopoverOpen.value = !chatPopoverOpen.value;
+  if (chatPopoverOpen.value) {
+    unreadChatCount.value = 0;
+    showAiSkinPicker.value = false;
+    scrollChatFeedToBottom();
+  } else {
+    emojiPickerOpen.value = false;
   }
 }
 
@@ -1781,6 +1949,18 @@ function redrawBoard(): void {
         : manualFlip.value
           ? Side.BLACK
           : Side.RED;
+    const fallbackOwnSkinId =
+      mySkins.value.piece_skin_id || DEFAULT_PIECE_SKIN_ID;
+    const replayRedSkinId =
+      activeReplay.value.redPieceSkinId ??
+      (activeReplay.value.mySide === Side.RED
+        ? fallbackOwnSkinId
+        : effectiveAiPieceSkinId.value);
+    const replayBlackSkinId =
+      activeReplay.value.blackPieceSkinId ??
+      (activeReplay.value.mySide === Side.BLACK
+        ? fallbackOwnSkinId
+        : effectiveAiPieceSkinId.value);
     renderer.render({
       pieces: frame.pieces,
       selected: null,
@@ -1793,8 +1973,8 @@ function redrawBoard(): void {
         : null,
       perspective: replayPerspective,
       boardSkinId: activeBoardSkinId.value,
-      redPieceSkinId: redPieceSkinId.value,
-      blackPieceSkinId: blackPieceSkinId.value,
+      redPieceSkinId: replayRedSkinId,
+      blackPieceSkinId: replayBlackSkinId,
     });
     return;
   }
@@ -2086,6 +2266,7 @@ function handleEnvelope(env: WsEnvelope): void {
       isCheck.value = false;
       lastSettlement.value = null;
       roomMessages.value = [];
+      unreadChatCount.value = 0;
       renderer?.cancelAnimations();
       if (found.match_id) {
         lastMatchId.value = found.match_id;
@@ -2099,6 +2280,11 @@ function handleEnvelope(env: WsEnvelope): void {
         roomMessages.value = [...roomMessages.value, msg].slice(
           -MAX_CHAT_HISTORY,
         );
+        if (chatPopoverOpen.value) {
+          scrollChatFeedToBottom();
+        } else if (msg.sender_uid !== myUid.value) {
+          unreadChatCount.value += 1;
+        }
       }
       break;
     }
@@ -2166,6 +2352,7 @@ function handleEnvelope(env: WsEnvelope): void {
         lastMove.value = null;
         isCheck.value = false;
         roomMessages.value = [];
+        unreadChatCount.value = 0;
         lastSettlement.value = null;
         if (activeDrawer.value === 'create' || activeDrawer.value === 'join') {
           activeDrawer.value = null;
@@ -2499,6 +2686,8 @@ function handleEnvelope(env: WsEnvelope): void {
             pieces: f.pieces.map((p) => ({ ...p })),
           })),
           analysis: {},
+          redPieceSkinId: redPieceSkinId.value,
+          blackPieceSkinId: blackPieceSkinId.value,
         };
         savedReplays.value = saveUserReplay(saved);
       }
@@ -2660,6 +2849,8 @@ function resetBoardAndMatchState(): void {
   lastSettlement.value = null;
   lastMatchId.value = '';
   roomMessages.value = [];
+  unreadChatCount.value = 0;
+  chatPopoverOpen.value = false;
   activeGameFrames.value = [];
   activeReplay.value = null;
   replayStepIndex.value = 0;
@@ -2959,6 +3150,8 @@ function ensureLoggedIn(): boolean {
 function navigateToView(view: Exclude<AppView, 'game'>): void {
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
+  chatPopoverOpen.value = false;
+  emojiPickerOpen.value = false;
   if (isFullscreen.value) {
     exitFullscreen();
   }
@@ -3551,6 +3744,7 @@ async function enterReplay(replay: SavedReplay): Promise<void> {
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
   stopBatchAnalysis();
+  showAiSkinPicker.value = false;
   activeReplay.value = {
     ...replay,
     analysis: { ...(replay.analysis || {}) },
@@ -3601,6 +3795,13 @@ function setReplayStep(step: number, animate = true): void {
           (prevPieceAtFrom?.is_hidden && !movedPiece.is_hidden),
       );
       const captured = Boolean(nextFrame.captured ?? capturedPiece !== null);
+      if (captured) {
+        soundEngine.playCapture();
+      } else if (revealed) {
+        soundEngine.playFlip();
+      } else {
+        soundEngine.playMove();
+      }
       renderer.cancelAnimations();
       renderer.animateMove({
         from: move.from,
@@ -3613,6 +3814,7 @@ function setReplayStep(step: number, animate = true): void {
         capturedPiece,
       });
     } else {
+      soundEngine.playMove();
       renderer.cancelAnimations();
     }
   } else if (
@@ -3623,6 +3825,7 @@ function setReplayStep(step: number, animate = true): void {
     delta === -1 &&
     prevFrame.move
   ) {
+    soundEngine.playMove();
     const undoneMove = prevFrame.move;
     const pieceBeforeUndo = prevFrame.pieces.find(
       (p) => p.row === undoneMove.to.row && p.col === undoneMove.to.col,
@@ -4095,6 +4298,10 @@ onBeforeUnmount(() => {
   if (wallpaperFetchController) {
     wallpaperFetchController.abort();
     wallpaperFetchController = null;
+  }
+  if (wallpaperAppendController) {
+    wallpaperAppendController.abort();
+    wallpaperAppendController = null;
   }
   settlePendingRoomRestore();
   settlePendingAuthLogin(false);
@@ -5762,7 +5969,12 @@ onBeforeUnmount(() => {
             <button
               class="tool-btn"
               :class="{ active: showAiSkinPicker }"
-              title="切换 AI 棋子皮肤（已拥有）"
+              :disabled="Boolean(activeReplay)"
+              :title="
+                activeReplay
+                  ? '复盘模式不支持切换对手皮肤'
+                  : '切换 AI 棋子皮肤（已拥有）'
+              "
               @click="toggleAiSkinPicker"
             >
               <svg
@@ -5945,6 +6157,195 @@ onBeforeUnmount(() => {
             <span>{{ isFullscreen ? '退出' : '全屏' }}</span>
           </button>
 
+          <div ref="chatPopoverWrapRef" class="chat-popover-wrap">
+            <button
+              class="tool-btn chat-tool-btn"
+              :class="{ active: chatPopoverOpen }"
+              type="button"
+              title="房间聊天"
+              :aria-expanded="chatPopoverOpen"
+              @click="toggleChatPopover"
+            >
+              <span class="chat-btn-icon-wrap">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path
+                    d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
+                  />
+                </svg>
+                <span
+                  v-if="unreadChatCount > 0"
+                  class="chat-unread-badge"
+                  :aria-label="`${unreadChatCount} 条未读消息`"
+                >
+                  {{
+                    unreadChatCount > MAX_CHAT_BADGE_COUNT
+                      ? `${MAX_CHAT_BADGE_COUNT}+`
+                      : unreadChatCount
+                  }}
+                </span>
+              </span>
+              <span>聊天</span>
+            </button>
+
+            <Transition name="chat-pop">
+              <div
+                v-if="chatPopoverOpen"
+                class="chat-popover"
+                role="dialog"
+                aria-label="房间聊天"
+              >
+                <div class="chat-popover-header">
+                  <span>房间聊天</span>
+                  <button
+                    class="ai-skin-close"
+                    type="button"
+                    aria-label="关闭聊天"
+                    @click="toggleChatPopover"
+                  >
+                    ×
+                  </button>
+                </div>
+
+                <div class="chat-popover-body">
+                  <div v-if="!hasActiveRoom" class="chat-empty-state">
+                    进入对局房间后即可与对手聊天
+                  </div>
+                  <ul v-else ref="chatFeedRef" class="chat-feed">
+                    <li v-if="!roomMessages.length" class="empty-cell">
+                      暂无房间消息，打个招呼吧
+                    </li>
+                    <li
+                      v-for="(msg, idx) in roomMessages"
+                      :key="`${msg.sent_at_ms}-${idx}`"
+                      class="chat-msg-row"
+                      :class="{ 'is-self': msg.sender_uid === myUid }"
+                    >
+                      <div class="chat-avatar">
+                        <img
+                          v-if="isBotChatSender(msg)"
+                          :src="AI_AVATAR_URL"
+                          :alt="msg.sender_nickname"
+                          class="chat-avatar-img"
+                        />
+                        <img
+                          v-else-if="msg.sender_uid === myUid"
+                          :src="myAvatarSrc"
+                          :alt="msg.sender_nickname"
+                          class="chat-avatar-img"
+                        />
+                        <img
+                          v-else
+                          :src="getIdenticonDataUrl(msg.sender_uid || msg.sender_nickname)"
+                          :alt="msg.sender_nickname"
+                          class="chat-avatar-img"
+                        />
+                      </div>
+                      <div class="chat-bubble-col">
+                        <div class="chat-sender-meta">
+                          <span class="chat-sender-name">{{ msg.sender_nickname }}</span>
+                          <span class="chat-meta">{{ formatTimeMs(msg.sent_at_ms) }}</span>
+                        </div>
+                        <div class="chat-bubble">{{ msg.content }}</div>
+                      </div>
+                    </li>
+                  </ul>
+
+                  <div ref="emojiPickerWrapRef" class="chat-compose">
+                    <Transition name="emoji-pop">
+                      <div
+                        v-if="emojiPickerOpen"
+                        class="emoji-popover"
+                        role="dialog"
+                        aria-label="聊天表情与快捷短语"
+                      >
+                        <div class="emoji-tabs" role="tablist">
+                          <button
+                            class="emoji-tab-btn"
+                            :class="{ active: emojiPickerTab === 'emoji' }"
+                            type="button"
+                            role="tab"
+                            :aria-selected="emojiPickerTab === 'emoji'"
+                            @click="emojiPickerTab = 'emoji'"
+                          >
+                            常用表情
+                          </button>
+                          <button
+                            class="emoji-tab-btn"
+                            :class="{ active: emojiPickerTab === 'phrases' }"
+                            type="button"
+                            role="tab"
+                            :aria-selected="emojiPickerTab === 'phrases'"
+                            @click="emojiPickerTab = 'phrases'"
+                          >
+                            棋局快捷
+                          </button>
+                        </div>
+                        <div v-if="emojiPickerTab === 'emoji'" class="emoji-grid">
+                          <button
+                            v-for="emoji in CHAT_EMOJIS"
+                            :key="emoji"
+                            class="emoji-cell-btn"
+                            type="button"
+                            @click="insertChatEmoji(emoji, false)"
+                          >
+                            {{ emoji }}
+                          </button>
+                        </div>
+                        <div v-else class="emoji-phrase-list">
+                          <button
+                            v-for="phrase in CHAT_QUICK_PHRASES"
+                            :key="phrase"
+                            class="emoji-phrase-btn"
+                            type="button"
+                            @click="insertChatEmoji(phrase, true)"
+                          >
+                            {{ phrase }}
+                          </button>
+                        </div>
+                      </div>
+                    </Transition>
+
+                    <button
+                      class="emoji-trigger-btn"
+                      :class="{ active: emojiPickerOpen }"
+                      type="button"
+                      title="表情与快捷短语"
+                      aria-label="打开表情与快捷短语"
+                      :aria-expanded="emojiPickerOpen"
+                      :disabled="!loggedIn || !hasActiveRoom"
+                      @click="toggleEmojiPicker"
+                    >
+                      😊
+                    </button>
+                    <input
+                      ref="chatInputRef"
+                      v-model="chatInput"
+                      class="field-input"
+                      :maxlength="MAX_CHAT_INPUT_LENGTH"
+                      :disabled="!loggedIn || !hasActiveRoom"
+                      :placeholder="hasActiveRoom ? '输入消息...' : '进入房间后可发送消息'"
+                      @keyup.enter="handleSendChat"
+                    />
+                    <button
+                      class="solid-btn compact send-btn"
+                      :disabled="!loggedIn || !hasActiveRoom"
+                      @click="handleSendChat"
+                    >
+                      发送
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </Transition>
+          </div>
+
           <button
             class="tool-btn"
             :class="{ muted: isMuted }"
@@ -6071,26 +6472,6 @@ onBeforeUnmount(() => {
 
       <button
         class="rail-item"
-        :class="{ active: activeDrawer === 'chat' }"
-        @click="toggleDrawer('chat')"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <path
-            d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
-          />
-        </svg>
-        <span>聊天</span>
-      </button>
-
-      <button
-        class="rail-item"
         :class="{ active: activeDrawer === 'replay' || Boolean(activeReplay) }"
         @click="toggleDrawer('replay')"
       >
@@ -6162,13 +6543,11 @@ onBeforeUnmount(() => {
                 ? '加入房间'
                 : activeDrawer === 'rank'
                   ? '棋力排行'
-                  : activeDrawer === 'chat'
-                    ? '聊天'
-                    : activeDrawer === 'replay'
-                      ? '复盘分析'
-                      : activeDrawer === 'backpack'
-                        ? '我的背包'
-                        : '积分商城'
+                  : activeDrawer === 'replay'
+                    ? '复盘分析'
+                    : activeDrawer === 'backpack'
+                      ? '我的背包'
+                      : '积分商城'
           }}
         </span>
         <button
@@ -6259,137 +6638,6 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
-      </div>
-
-      <!-- Chat drawer (room-only bubble chat) -->
-      <div v-else-if="activeDrawer === 'chat'" class="drawer-body chat-body">
-        <div v-if="!hasActiveRoom" class="chat-empty-state">
-          进入对局房间后即可与对手聊天
-        </div>
-        <ul v-else class="chat-feed">
-          <li v-if="!roomMessages.length" class="empty-cell">
-            暂无房间消息，打个招呼吧
-          </li>
-          <li
-            v-for="(msg, idx) in roomMessages"
-            :key="`${msg.sent_at_ms}-${idx}`"
-            class="chat-msg-row"
-            :class="{ 'is-self': msg.sender_uid === myUid }"
-          >
-            <div class="chat-avatar">
-              <img
-                v-if="isBotChatSender(msg)"
-                :src="AI_AVATAR_URL"
-                :alt="msg.sender_nickname"
-                class="chat-avatar-img"
-              />
-              <img
-                v-else-if="msg.sender_uid === myUid"
-                :src="myAvatarSrc"
-                :alt="msg.sender_nickname"
-                class="chat-avatar-img"
-              />
-              <img
-                v-else
-                :src="getIdenticonDataUrl(msg.sender_uid || msg.sender_nickname)"
-                :alt="msg.sender_nickname"
-                class="chat-avatar-img"
-              />
-            </div>
-            <div class="chat-bubble-col">
-              <div class="chat-sender-meta">
-                <span class="chat-sender-name">{{ msg.sender_nickname }}</span>
-                <span class="chat-meta">{{ formatTimeMs(msg.sent_at_ms) }}</span>
-              </div>
-              <div class="chat-bubble">{{ msg.content }}</div>
-            </div>
-          </li>
-        </ul>
-
-        <div ref="emojiPickerWrapRef" class="chat-compose">
-          <Transition name="emoji-pop">
-            <div
-              v-if="emojiPickerOpen"
-              class="emoji-popover"
-              role="dialog"
-              aria-label="聊天表情与快捷短语"
-            >
-              <div class="emoji-tabs" role="tablist">
-                <button
-                  class="emoji-tab-btn"
-                  :class="{ active: emojiPickerTab === 'emoji' }"
-                  type="button"
-                  role="tab"
-                  :aria-selected="emojiPickerTab === 'emoji'"
-                  @click="emojiPickerTab = 'emoji'"
-                >
-                  常用表情
-                </button>
-                <button
-                  class="emoji-tab-btn"
-                  :class="{ active: emojiPickerTab === 'phrases' }"
-                  type="button"
-                  role="tab"
-                  :aria-selected="emojiPickerTab === 'phrases'"
-                  @click="emojiPickerTab = 'phrases'"
-                >
-                  棋局快捷
-                </button>
-              </div>
-              <div v-if="emojiPickerTab === 'emoji'" class="emoji-grid">
-                <button
-                  v-for="emoji in CHAT_EMOJIS"
-                  :key="emoji"
-                  class="emoji-cell-btn"
-                  type="button"
-                  @click="insertChatEmoji(emoji, false)"
-                >
-                  {{ emoji }}
-                </button>
-              </div>
-              <div v-else class="emoji-phrase-list">
-                <button
-                  v-for="phrase in CHAT_QUICK_PHRASES"
-                  :key="phrase"
-                  class="emoji-phrase-btn"
-                  type="button"
-                  @click="insertChatEmoji(phrase, true)"
-                >
-                  {{ phrase }}
-                </button>
-              </div>
-            </div>
-          </Transition>
-
-          <button
-            class="emoji-trigger-btn"
-            :class="{ active: emojiPickerOpen }"
-            type="button"
-            title="表情与快捷短语"
-            aria-label="打开表情与快捷短语"
-            :aria-expanded="emojiPickerOpen"
-            :disabled="!loggedIn || !hasActiveRoom"
-            @click="toggleEmojiPicker"
-          >
-            😊
-          </button>
-          <input
-            ref="chatInputRef"
-            v-model="chatInput"
-            class="field-input"
-            :maxlength="MAX_CHAT_INPUT_LENGTH"
-            :disabled="!loggedIn || !hasActiveRoom"
-            :placeholder="hasActiveRoom ? '输入消息...' : '进入房间后可发送消息'"
-            @keyup.enter="handleSendChat"
-          />
-          <button
-            class="solid-btn compact send-btn"
-            :disabled="!loggedIn || !hasActiveRoom"
-            @click="handleSendChat"
-          >
-            发送
-          </button>
-        </div>
       </div>
 
       <!-- Replay analysis drawer -->
@@ -6710,6 +6958,28 @@ onBeforeUnmount(() => {
                 <path d="M4 19h16" stroke-linecap="round" />
               </svg>
             </button>
+            <button
+              class="wp-ctx-icon-btn"
+              :class="{ favorited: isActiveWallpaperFavorited }"
+              type="button"
+              :title="isActiveWallpaperFavorited ? '取消收藏当前壁纸' : '收藏当前壁纸'"
+              :aria-label="isActiveWallpaperFavorited ? '取消收藏当前壁纸' : '收藏当前壁纸'"
+              :disabled="!activeWallpaper"
+              @click.stop="handleToggleFavoriteWallpaper(activeWallpaper)"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                :fill="isActiveWallpaperFavorited ? 'currentColor' : 'none'"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path
+                  d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"
+                />
+              </svg>
+            </button>
           </span>
         </div>
 
@@ -6812,6 +7082,17 @@ onBeforeUnmount(() => {
                 </svg>
                 <span>纯色</span>
               </button>
+              <button
+                class="wp-tab-btn"
+                :class="{ active: wallpaperTab === 'favorites' }"
+                type="button"
+                @click="selectWallpaperTab('favorites')"
+              >
+                <svg class="wp-tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+                </svg>
+                <span>我的收藏</span>
+              </button>
             </nav>
 
             <div class="wp-sidebar-settings">
@@ -6885,7 +7166,9 @@ onBeforeUnmount(() => {
                 {{
                   wallpaperTab === 'bing'
                     ? '必应每日高清精选壁纸'
-                    : '低饱和度宣纸与墨韵纯色渐变，专注对弈体验'
+                    : wallpaperTab === 'favorites'
+                      ? '我的本地收藏壁纸（保存在当前浏览器）'
+                      : '低饱和度宣纸与墨韵纯色渐变，专注对弈体验'
                 }}
               </div>
 
@@ -6902,7 +7185,11 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div class="wp-grid-scroll">
+            <div
+              ref="wpGridScrollRef"
+              class="wp-grid-scroll"
+              @scroll="handleWallpaperGridScroll"
+            >
               <div v-if="wallpaperLoading" class="wp-grid">
                 <div
                   v-for="idx in WALLPAPER_SKELETON_COUNT"
@@ -6914,7 +7201,7 @@ onBeforeUnmount(() => {
               <div v-else-if="wallpaperError" class="wp-error-state">
                 <p class="wp-error-text">{{ wallpaperError }}</p>
                 <button
-                  v-if="wallpaperTab !== 'solid'"
+                  v-if="wallpaperTab === 'wallhaven' || wallpaperTab === 'bing'"
                   class="wp-retry-btn"
                   type="button"
                   @click="loadWallpaperSource(wallpaperTab, true)"
@@ -6923,58 +7210,133 @@ onBeforeUnmount(() => {
                 </button>
               </div>
 
-              <div v-else class="wp-grid">
+              <template v-else>
                 <div
-                  v-for="item in galleryItems"
-                  :key="item.id"
-                  class="wp-card"
-                  :class="{ active: activeWallpaper?.id === item.id }"
-                  role="button"
-                  tabindex="0"
-                  :title="item.title"
-                  @click="applyWallpaper(item)"
-                  @keydown.enter.prevent="applyWallpaper(item)"
+                  v-if="wallpaperTab === 'favorites' && galleryItems.length === 0"
+                  class="wp-empty-fav"
                 >
-                  <img
-                    v-if="item.thumbUrl"
-                    :src="item.thumbUrl"
-                    :alt="item.title"
-                    class="wp-card-img"
-                    loading="lazy"
-                    decoding="async"
-                  />
-                  <div
-                    v-else
-                    class="wp-card-solid"
-                    :style="{ background: item.cssBackground }"
-                  />
-
-                  <span
-                    v-if="activeWallpaper?.id === item.id"
-                    class="wp-active-badge"
+                  <svg
+                    class="wp-empty-fav-icon"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
                   >
-                    使用中
-                  </span>
+                    <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+                  </svg>
+                  <p class="wp-empty-fav-title">暂无数据</p>
+                  <p class="wp-empty-fav-sub">点击壁纸右上角心形图标即可加入收藏</p>
+                </div>
 
-                  <div class="wp-card-overlay">
-                    <span class="wp-card-title">{{ item.title }}</span>
-                    <button
-                      v-if="item.fullUrl"
-                      class="wp-card-dl-btn"
-                      type="button"
-                      title="下载原图"
-                      aria-label="下载原图"
-                      @click.stop="triggerWallpaperDownload(item)"
+                <div v-else class="wp-grid">
+                  <div
+                    v-for="item in galleryItems"
+                    :key="item.id"
+                    class="wp-card"
+                    :class="{ active: activeWallpaper?.id === item.id }"
+                    role="button"
+                    tabindex="0"
+                    :title="item.title"
+                    @click="applyWallpaper(item)"
+                    @keydown.enter.prevent="applyWallpaper(item)"
+                  >
+                    <img
+                      v-if="item.thumbUrl"
+                      :src="item.thumbUrl"
+                      :alt="item.title"
+                      class="wp-card-img"
+                      loading="lazy"
+                      decoding="async"
+                    />
+                    <div
+                      v-else
+                      class="wp-card-solid"
+                      :style="{ background: item.cssBackground }"
+                    />
+
+                    <span
+                      v-if="activeWallpaper?.id === item.id"
+                      class="wp-active-badge"
                     >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M12 3v12" stroke-linecap="round" />
-                        <path d="M7 11l5 5 5-5" stroke-linecap="round" stroke-linejoin="round" />
-                        <path d="M4 19h16" stroke-linecap="round" />
+                      使用中
+                    </span>
+
+                    <button
+                      class="wp-card-fav-btn"
+                      :class="{
+                        favorited: isWallpaperFavorited(item.id, favoriteWallpapers),
+                      }"
+                      type="button"
+                      :title="
+                        isWallpaperFavorited(item.id, favoriteWallpapers)
+                          ? '取消收藏'
+                          : '收藏壁纸'
+                      "
+                      :aria-label="
+                        isWallpaperFavorited(item.id, favoriteWallpapers)
+                          ? '取消收藏'
+                          : '收藏壁纸'
+                      "
+                      @click.stop="handleToggleFavoriteWallpaper(item)"
+                      @keydown.enter.stop
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        :fill="
+                          isWallpaperFavorited(item.id, favoriteWallpapers)
+                            ? 'currentColor'
+                            : 'none'
+                        "
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path
+                          d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"
+                        />
                       </svg>
                     </button>
+
+                    <div class="wp-card-overlay">
+                      <span class="wp-card-title">{{ item.title }}</span>
+                      <button
+                        v-if="item.fullUrl"
+                        class="wp-card-dl-btn"
+                        type="button"
+                        title="下载原图"
+                        aria-label="下载原图"
+                        @click.stop="triggerWallpaperDownload(item)"
+                        @keydown.enter.stop
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <path d="M12 3v12" stroke-linecap="round" />
+                          <path d="M7 11l5 5 5-5" stroke-linecap="round" stroke-linejoin="round" />
+                          <path d="M4 19h16" stroke-linecap="round" />
+                        </svg>
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
+
+                <div
+                  v-if="wallpaperTab === 'wallhaven' && wallpaperLoadingMore"
+                  class="wp-grid-footer"
+                >
+                  <span class="wp-loading-more-text">加载中…</span>
+                </div>
+                <div
+                  v-else-if="
+                    galleryItems.length > 0 &&
+                    (wallpaperTab !== 'wallhaven' || !wallhavenHasMore)
+                  "
+                  class="wp-grid-footer wp-end-divider"
+                >
+                  <span>已经到底了</span>
+                </div>
+              </template>
             </div>
           </section>
         </div>
@@ -9078,6 +9440,94 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
+.chat-popover-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-popover-wrap .tool-btn {
+  width: 100%;
+}
+
+.chat-btn-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chat-unread-badge {
+  position: absolute;
+  top: -6px;
+  right: -10px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.chat-popover {
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 300px;
+  height: 420px;
+  max-height: 70vh;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--bg-drawer);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.36);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+}
+
+.chat-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 0 2px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.chat-popover-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-pop-enter-active,
+.chat-pop-leave-active {
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.chat-pop-enter-from,
+.chat-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-50%) scale(0.97);
+}
+
 /* Fullscreen focus mode: board + compact bars scale proportionally to fill viewport */
 .app-root.is-fullscreen {
   height: 100vh;
@@ -9388,16 +9838,27 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 
-/* Replay playback control bar below board */
+/* Replay playback control bar below board (borderless & transparent) */
 .replay-bar {
-  margin-top: 4px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-strong);
+  margin-top: 2px;
+  padding: 6px 2px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
+}
+
+.replay-bar .ghost-btn {
+  background: transparent;
+  border-color: transparent;
+}
+
+.replay-bar .ghost-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
 }
 
 .replay-bar-top {
@@ -9496,8 +9957,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
+  padding-top: 2px;
+  border-top: none;
   font-size: 12px;
 }
 
@@ -9510,11 +9971,11 @@ onBeforeUnmount(() => {
 }
 
 .replay-analysis-info strong {
-  color: #10b981;
+  color: #38bdf8;
 }
 
 .app-root[data-theme='light'] .replay-analysis-info strong {
-  color: #059669;
+  color: #0284c7;
 }
 
 .replay-analysis-btns {
@@ -10138,6 +10599,21 @@ onBeforeUnmount(() => {
     transform: translateX(-50%);
     width: min(220px, calc(100vw - 24px));
   }
+  .chat-popover {
+    position: fixed;
+    left: 50%;
+    right: auto;
+    top: auto;
+    bottom: 70px;
+    transform: translateX(-50%);
+    width: min(320px, calc(100vw - 24px));
+    height: min(380px, 60vh);
+    max-height: 60vh;
+  }
+  .chat-pop-enter-from,
+  .chat-pop-leave-to {
+    transform: translateX(-50%) scale(0.97);
+  }
   .replay-bar-controls {
     flex-wrap: wrap;
   }
@@ -10335,6 +10811,10 @@ onBeforeUnmount(() => {
 .app-root.has-battle-wallpaper .player-name,
 .app-root.has-battle-wallpaper .clock-area,
 .app-root.has-battle-wallpaper .status-line,
+.app-root.has-battle-wallpaper .replay-bar-title,
+.app-root.has-battle-wallpaper .replay-step-badge,
+.app-root.has-battle-wallpaper .replay-analysis-info,
+.app-root.has-battle-wallpaper .replay-bar .ghost-btn,
 .app-root.has-battle-wallpaper .board-toolbar .tool-btn,
 .app-root.has-battle-wallpaper .board-toolbar .diff-pill,
 .app-root.has-battle-wallpaper .board-toolbar .toolbar-group-label,
@@ -10354,11 +10834,22 @@ onBeforeUnmount(() => {
 .app-root[data-theme='light'].has-battle-wallpaper .player-name,
 .app-root[data-theme='light'].has-battle-wallpaper .clock-area,
 .app-root[data-theme='light'].has-battle-wallpaper .status-line,
+.app-root[data-theme='light'].has-battle-wallpaper .replay-bar-title,
+.app-root[data-theme='light'].has-battle-wallpaper .replay-step-badge,
+.app-root[data-theme='light'].has-battle-wallpaper .replay-analysis-info,
+.app-root[data-theme='light'].has-battle-wallpaper .replay-bar .ghost-btn,
 .app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn,
 .app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .diff-pill,
 .app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .toolbar-group-label,
 .app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item {
   text-shadow: 0 1px 3px rgba(255, 255, 255, 0.88), 0 0 8px rgba(255, 255, 255, 0.62);
+}
+
+@media (max-width: 1280px) and (min-width: 781px) {
+  .chat-popover {
+    left: auto;
+    right: calc(100% + 10px);
+  }
 }
 
 .app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn svg,
@@ -10511,6 +11002,15 @@ onBeforeUnmount(() => {
 .wp-ctx-icon-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
+}
+
+.wp-ctx-icon-btn.favorited {
+  color: #f43f5e;
+  background: rgba(244, 63, 94, 0.16);
+}
+
+.wp-ctx-icon-btn.favorited:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.24);
 }
 
 .wp-ctx-icon-btn svg,
@@ -10841,6 +11341,47 @@ onBeforeUnmount(() => {
   z-index: 2;
 }
 
+.wp-card-fav-btn {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(20, 22, 27, 0.68);
+  backdrop-filter: blur(6px);
+  color: #f3f5f9;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity 0.16s ease, background-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+
+.wp-card:hover .wp-card-fav-btn,
+.wp-card-fav-btn:focus-visible,
+.wp-card-fav-btn.favorited {
+  opacity: 1;
+}
+
+.wp-card-fav-btn:hover {
+  background: rgba(20, 22, 27, 0.88);
+  transform: scale(1.06);
+}
+
+.wp-card-fav-btn.favorited {
+  color: #f43f5e;
+  background: rgba(20, 22, 27, 0.78);
+}
+
+.wp-card-fav-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
 .wp-card-overlay {
   position: absolute;
   inset: auto 0 0 0;
@@ -10940,6 +11481,63 @@ onBeforeUnmount(() => {
 
 .wp-retry-btn:hover {
   background: rgba(255, 255, 255, 0.16);
+}
+
+.wp-empty-fav {
+  min-height: 240px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: #8f96a4;
+  text-align: center;
+  padding: 24px 16px;
+}
+
+.wp-empty-fav-icon {
+  width: 44px;
+  height: 44px;
+  color: rgba(255, 255, 255, 0.24);
+  margin-bottom: 4px;
+}
+
+.wp-empty-fav-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: #b4bac6;
+}
+
+.wp-empty-fav-sub {
+  margin: 0;
+  font-size: 12px;
+  color: #7e8694;
+}
+
+.wp-grid-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 18px;
+  padding: 6px 0 4px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.42);
+  user-select: none;
+}
+
+.wp-loading-more-text {
+  color: rgba(255, 255, 255, 0.56);
+  letter-spacing: 0.04em;
+}
+
+.wp-end-divider::before,
+.wp-end-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.1);
 }
 
 .modal-fade-enter-active,

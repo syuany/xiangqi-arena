@@ -54,6 +54,12 @@ export interface RemoteWallpaperQuery {
 /** LocalStorage key for persisting the active battle room wallpaper. */
 export const STORAGE_WALLPAPER_KEY = 'xiangqi_battle_wallpaper';
 
+/** LocalStorage key for persisting browser-local favorite wallpapers. */
+export const STORAGE_WALLPAPER_FAVORITES_KEY = 'xiangqi_wallpaper_favorites';
+
+/** Maximum number of wallpapers persisted in browser-local favorites. */
+export const MAX_FAVORITE_WALLPAPERS = 100;
+
 const STORAGE_WALLPAPER_LIST_CACHE_KEY = 'xiangqi_wallpaper_list_cache_v1';
 
 /** Browser cache TTL for fetched wallpaper gallery lists (30 minutes). */
@@ -227,40 +233,44 @@ function isValidWallpaperSource(value: unknown): value is WallpaperSource {
   return value === 'wallhaven' || value === 'bing' || value === 'solid';
 }
 
+function normalizeStoredWallpaperItem(raw: unknown): WallpaperItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.id !== 'string' ||
+    typeof record.title !== 'string' ||
+    !isValidWallpaperSource(record.source) ||
+    typeof record.thumbUrl !== 'string' ||
+    typeof record.fullUrl !== 'string'
+  ) {
+    return null;
+  }
+  if (record.source === 'solid') {
+    return SOLID_WALLPAPERS.find((item) => item.id === record.id) ?? null;
+  }
+  if (!isSafeWallpaperUrl(record.fullUrl)) {
+    return null;
+  }
+  const safeThumb = isSafeWallpaperUrl(record.thumbUrl)
+    ? record.thumbUrl
+    : record.fullUrl;
+  return {
+    id: record.id,
+    title: record.title || '精选壁纸',
+    source: record.source,
+    thumbUrl: safeThumb,
+    fullUrl: record.fullUrl,
+    cssBackground: '',
+  };
+}
+
 /** Loads the persisted battle room wallpaper from localStorage, or null if none. */
 export function loadSavedWallpaper(): WallpaperItem | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_WALLPAPER_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const record = parsed as Record<string, unknown>;
-    if (
-      typeof record.id !== 'string' ||
-      typeof record.title !== 'string' ||
-      !isValidWallpaperSource(record.source) ||
-      typeof record.thumbUrl !== 'string' ||
-      typeof record.fullUrl !== 'string'
-    ) {
-      return null;
-    }
-    if (record.source === 'solid') {
-      return SOLID_WALLPAPERS.find((item) => item.id === record.id) ?? null;
-    }
-    if (!isSafeWallpaperUrl(record.fullUrl)) {
-      return null;
-    }
-    const safeThumb = isSafeWallpaperUrl(record.thumbUrl)
-      ? record.thumbUrl
-      : record.fullUrl;
-    return {
-      id: record.id,
-      title: record.title || '精选壁纸',
-      source: record.source,
-      thumbUrl: safeThumb,
-      fullUrl: record.fullUrl,
-      cssBackground: '',
-    };
+    return normalizeStoredWallpaperItem(parsed);
   } catch {
     return null;
   }
@@ -282,6 +292,82 @@ export function clearSavedWallpaper(): void {
   } catch {
     // Ignore storage errors.
   }
+}
+
+/**
+ * Loads browser-local favorite wallpapers from localStorage, strictly
+ * re-validating remote CDN URLs via `isSafeWallpaperUrl` and resolving `solid`
+ * items strictly from `SOLID_WALLPAPERS`.
+ */
+export function loadFavoriteWallpapers(): WallpaperItem[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_WALLPAPER_FAVORITES_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const result: WallpaperItem[] = [];
+    for (const entry of parsed) {
+      const normalized = normalizeStoredWallpaperItem(entry);
+      if (!normalized || seen.has(normalized.id)) continue;
+      seen.add(normalized.id);
+      result.push(normalized);
+      if (result.length >= MAX_FAVORITE_WALLPAPERS) break;
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+function saveFavoriteWallpapers(items: readonly WallpaperItem[]): void {
+  try {
+    window.localStorage.setItem(
+      STORAGE_WALLPAPER_FAVORITES_KEY,
+      JSON.stringify(items.slice(0, MAX_FAVORITE_WALLPAPERS)),
+    );
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+/** Returns whether the wallpaper ID is present in the given favorites list. */
+export function isWallpaperFavorited(
+  id: string | null | undefined,
+  list: readonly WallpaperItem[],
+): boolean {
+  if (!id) return false;
+  return list.some((item) => item.id === id);
+}
+
+/** Result returned after toggling a wallpaper in browser-local favorites. */
+export interface ToggleFavoriteWallpaperResult {
+  readonly items: WallpaperItem[];
+  readonly favorited: boolean;
+}
+
+/**
+ * Toggles a wallpaper in browser-local favorites (`localStorage`), capping the
+ * list at `MAX_FAVORITE_WALLPAPERS` items.
+ */
+export function toggleFavoriteWallpaper(
+  wp: WallpaperItem,
+  currentList?: readonly WallpaperItem[],
+): ToggleFavoriteWallpaperResult {
+  const base = currentList ? [...currentList] : loadFavoriteWallpapers();
+  const existingIdx = base.findIndex((item) => item.id === wp.id);
+  if (existingIdx >= 0) {
+    const next = base.filter((item) => item.id !== wp.id);
+    saveFavoriteWallpapers(next);
+    return { items: next, favorited: false };
+  }
+  const normalized = normalizeStoredWallpaperItem(wp);
+  if (!normalized) {
+    return { items: base, favorited: false };
+  }
+  const next = [normalized, ...base].slice(0, MAX_FAVORITE_WALLPAPERS);
+  saveFavoriteWallpapers(next);
+  return { items: next, favorited: true };
 }
 
 /**

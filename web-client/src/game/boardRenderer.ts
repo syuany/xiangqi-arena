@@ -24,6 +24,15 @@ const LAST_MOVE_DEST_RATIO = 0.395;
 const LEGAL_DOT_RADIUS_RATIO = 0.16;
 const LEGAL_DOT_MIN_RADIUS_PX = 4.5;
 const LEGAL_CAPTURE_RING_RATIO = 0.43;
+const HINT_ORIGIN_DOT_RATIO = 0.105;
+const HINT_ORIGIN_DOT_MIN_PX = 4.2;
+const HINT_START_OFFSET_RATIO = 0.15;
+const HINT_SHAFT_START_HALF_W_RATIO = 0.048;
+const HINT_SHAFT_END_HALF_W_RATIO = 0.08;
+const HINT_ARROW_HEAD_LEN_RATIO = 0.34;
+const HINT_ARROW_HEAD_MIN_LEN_PX = 13;
+const HINT_ARROW_HEAD_HALF_W_RATIO = 0.21;
+const HINT_TARGET_HALO_RATIO = 0.42;
 const MAX_DPR = 2.5;
 const IMAGE_RETRY_COOLDOWN_MS = 3000;
 const SKINS_BASE_PATH = '/assets/skins';
@@ -841,9 +850,6 @@ export class BoardRenderer {
   }
 
   private hasActiveAnimations(now: number): boolean {
-    if (this.lastRenderOpts?.hintMove) {
-      return true;
-    }
     if (this.activeUndoAnim !== null) {
       if (now - this.activeUndoAnim.startTime < this.activeUndoAnim.totalDurationMs) {
         return true;
@@ -1173,7 +1179,7 @@ export class BoardRenderer {
 
     // 7. Draw AI hint indicator above board & pieces
     if (opts.hintMove) {
-      this.drawHintOverlay(opts.hintMove, perspective, cellSize, now);
+      this.drawHintOverlay(opts.hintMove, perspective, cellSize);
     }
   }
 
@@ -1262,101 +1268,99 @@ export class BoardRenderer {
     move: Move,
     perspective: SideValue,
     cellSize: number,
-    now: number,
   ): void {
     const ctx = this.ctx;
     const fromPt = this.toDisplayCoords(move.from, perspective);
     const toPt = this.toDisplayCoords(move.to, perspective);
-    const pulse = 0.5 + 0.5 * Math.sin(now * 0.006);
 
     ctx.save();
 
-    // Origin emerald ring with crisp dark outer stroke for high contrast on light/dark boards
-    const originRadius = cellSize * 0.44;
-    ctx.strokeStyle = 'rgba(6, 78, 59, 0.85)';
-    ctx.lineWidth = 4.4;
+    // Subtle soft translucent target halo at destination
+    const haloRadius = cellSize * HINT_TARGET_HALO_RATIO;
+    const haloGrad = ctx.createRadialGradient(
+      toPt.x,
+      toPt.y,
+      haloRadius * 0.25,
+      toPt.x,
+      toPt.y,
+      haloRadius,
+    );
+    haloGrad.addColorStop(0, 'rgba(56, 189, 248, 0.04)');
+    haloGrad.addColorStop(0.75, 'rgba(56, 189, 248, 0.14)');
+    haloGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = haloGrad;
     ctx.beginPath();
-    ctx.arc(fromPt.x, fromPt.y, originRadius, 0, Math.PI * 2);
+    ctx.arc(toPt.x, toPt.y, haloRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(toPt.x, toPt.y, haloRadius * 0.94, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.strokeStyle = `rgba(34, 197, 94, ${(0.82 + pulse * 0.18).toFixed(3)})`;
-    ctx.lineWidth = 2.4;
-    ctx.shadowColor = 'rgba(16, 185, 129, 0.6)';
-    ctx.shadowBlur = 8;
+    // Subtle small translucent origin dot
+    const originDotRadius = Math.max(
+      HINT_ORIGIN_DOT_MIN_PX,
+      cellSize * HINT_ORIGIN_DOT_RATIO,
+    );
+    ctx.fillStyle = 'rgba(125, 211, 252, 0.5)';
     ctx.beginPath();
-    ctx.arc(fromPt.x, fromPt.y, originRadius, 0, Math.PI * 2);
-    ctx.stroke();
+    ctx.arc(fromPt.x, fromPt.y, originDotRadius, 0, Math.PI * 2);
+    ctx.fill();
 
-    // Dashed connector line + arrowhead from origin to destination
+    // Sleek tapered translucent ice-cyan gradient arrow from origin to destination
     const dx = toPt.x - fromPt.x;
     const dy = toPt.y - fromPt.y;
     const dist = Math.hypot(dx, dy);
-    if (dist > cellSize * 0.4) {
+    if (dist > cellSize * 0.35) {
       const ux = dx / dist;
       const uy = dy / dist;
-      const startX = fromPt.x + ux * (cellSize * 0.36);
-      const startY = fromPt.y + uy * (cellSize * 0.36);
-      const endX = toPt.x - ux * (cellSize * 0.34);
-      const endY = toPt.y - uy * (cellSize * 0.34);
+      const px = -uy;
+      const py = ux;
 
-      ctx.shadowBlur = 0;
-      ctx.strokeStyle = 'rgba(6, 78, 59, 0.82)';
-      ctx.lineWidth = 4.6;
-      ctx.setLineDash([6, 5]);
-      ctx.beginPath();
-      ctx.moveTo(startX, startY);
-      ctx.lineTo(endX, endY);
-      ctx.stroke();
+      const startOffset = Math.min(cellSize * HINT_START_OFFSET_RATIO, dist * 0.2);
+      const startX = fromPt.x + ux * startOffset;
+      const startY = fromPt.y + uy * startOffset;
 
-      ctx.strokeStyle = 'rgba(34, 197, 94, 0.96)';
-      ctx.lineWidth = 2.8;
-      ctx.shadowColor = 'rgba(16, 185, 129, 0.55)';
+      const headLen = Math.min(
+        Math.max(HINT_ARROW_HEAD_MIN_LEN_PX, cellSize * HINT_ARROW_HEAD_LEN_RATIO),
+        dist * 0.48,
+      );
+      const neckX = toPt.x - ux * headLen;
+      const neckY = toPt.y - uy * headLen;
+
+      const startHalfW = cellSize * HINT_SHAFT_START_HALF_W_RATIO;
+      const neckHalfW = cellSize * HINT_SHAFT_END_HALF_W_RATIO;
+      const headHalfW = cellSize * HINT_ARROW_HEAD_HALF_W_RATIO;
+
+      const arrowGrad = ctx.createLinearGradient(
+        startX,
+        startY,
+        toPt.x,
+        toPt.y,
+      );
+      arrowGrad.addColorStop(0, 'rgba(125, 211, 252, 0.35)');
+      arrowGrad.addColorStop(0.65, 'rgba(56, 189, 248, 0.72)');
+      arrowGrad.addColorStop(1, 'rgba(56, 189, 248, 0.85)');
+
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.28)';
       ctx.shadowBlur = 6;
-      ctx.beginPath();
-      ctx.moveTo(startX, startY);
-      ctx.lineTo(endX, endY);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 1.5;
 
-      // Arrowhead (emerald fill + dark outer stroke)
-      const headLen = Math.max(9, cellSize * 0.2);
-      const angle = Math.atan2(dy, dx);
+      ctx.fillStyle = arrowGrad;
       ctx.beginPath();
-      ctx.moveTo(toPt.x - ux * (cellSize * 0.22), toPt.y - uy * (cellSize * 0.22));
-      ctx.lineTo(
-        endX - headLen * Math.cos(angle - Math.PI / 6),
-        endY - headLen * Math.sin(angle - Math.PI / 6),
-      );
-      ctx.lineTo(
-        endX - headLen * Math.cos(angle + Math.PI / 6),
-        endY - headLen * Math.sin(angle + Math.PI / 6),
-      );
+      ctx.moveTo(startX + px * startHalfW, startY + py * startHalfW);
+      ctx.lineTo(neckX + px * neckHalfW, neckY + py * neckHalfW);
+      ctx.lineTo(neckX + px * headHalfW, neckY + py * headHalfW);
+      ctx.lineTo(toPt.x, toPt.y);
+      ctx.lineTo(neckX - px * headHalfW, neckY - py * headHalfW);
+      ctx.lineTo(neckX - px * neckHalfW, neckY - py * neckHalfW);
+      ctx.lineTo(startX - px * startHalfW, startY - py * startHalfW);
       ctx.closePath();
-      ctx.fillStyle = '#22c55e';
       ctx.fill();
-      ctx.shadowBlur = 0;
-      ctx.strokeStyle = '#064e3b';
-      ctx.lineWidth = 1.6;
-      ctx.lineJoin = 'round';
-      ctx.stroke();
     }
-
-    // Pulsing target emerald halo with dark outer stroke
-    const targetRadius = cellSize * (0.43 + pulse * 0.05);
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = 'rgba(6, 78, 59, 0.85)';
-    ctx.lineWidth = 4.6;
-    ctx.beginPath();
-    ctx.arc(toPt.x, toPt.y, targetRadius, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.strokeStyle = `rgba(16, 185, 129, ${(0.86 + pulse * 0.14).toFixed(3)})`;
-    ctx.lineWidth = 2.6;
-    ctx.shadowColor = 'rgba(16, 185, 129, 0.72)';
-    ctx.shadowBlur = 10 + pulse * 6;
-    ctx.beginPath();
-    ctx.arc(toPt.x, toPt.y, targetRadius, 0, Math.PI * 2);
-    ctx.stroke();
 
     ctx.restore();
   }
