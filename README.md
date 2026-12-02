@@ -1,79 +1,42 @@
-# Xiangqi Arena (多棋类在线竞技平台 · 揭棋首发)
+# Xiangqi Arena
 
-面向真实商业棋牌/休闲竞技服务端架构设计的 **C++20 + Go + Linux** 混合技术栈页游项目，对标《天天象棋》。首发核心玩法为**揭棋（不完全信息博弈）**，并在核心规则层抽象 `GameLogic` 接口，平滑扩展**标准象棋**与**翻翻棋**。
+基于 **C++20 + Go + Vue 3** 的在线象棋/揭棋竞技平台。首发支持**揭棋（不完全信息博弈）**，规则层抽象 `GameLogic` 接口，支持后续扩展标准象棋与翻翻棋。
 
-## 核心亮点
+## 核心架构
 
-- **Go + C++ 工业级微服务分层**
-  - **Go 接入与业务层**：Gateway（WebSocket 长连接 / 心跳 / 顶号踢人）、Match（ELO 动态扩圈 + AI 机器人兜底）、Lobby（鉴权 / Redis PubSub 聊天 / 排行榜 / 异步大模型复盘）、Shop（积分钱包 / 皮肤商城 / 分布式锁与幂等扣款）。
-  - **C++20 Linux 核心战斗层**：Battle 房间服（gRPC + Linux `epoll`/`timerfd` 时间轮读秒 + 状态机 + 断线快照 + `GameLogic` 揭棋规则与防透视权威校验）；AI 后端对接开源 **PikaJieQi**（Pikafish 揭棋引擎，UCI 协议桥接）。
-- **揭棋服务端绝对权威 & 防透视（Fog of War）**：所有暗子真实身份仅驻留 C++ 房间服内存，下发快照统一脱敏为 `PIECE_HIDDEN`，仅在合法翻子/走子校验通过后广播翻开结果。
-- **Linux 工程化与可观测性**：`sysctl` 内核调优、systemd 守护、Docker Compose + Nginx（WS 反代）+ Prometheus/Grafana、Go 并发压测机器人、`perf` + FlameGraph / `pprof` / ASan 剖析指南。
+- **前端（Vue 3 + TypeScript + Canvas）**：揭棋对弈、人机与 PVP 房间、复盘分析、皮肤商城与背包、壁纸库与收藏、账号/游客系统、移动端适配。
+- **Go 接入与业务层**：Gateway（WebSocket、房间会话、鉴权、商城/背包、房间聊天、复盘分析、壁纸代理）与 Match / Lobby / Shop 模块。
+- **C++20 战斗层**：Linux Battle 房间服（gRPC + `epoll`/`timerfd` 计时与状态机 + 揭棋规则与防透视权威校验）；AI 引擎对接开源 **PikaJieQi**（UCI 协议）。
 
 ## 目录结构
 
 ```text
 xiangqi-arena/
-├── docs/                  # 架构设计文档与 6 周开发里程碑
-├── proto/                 # Protobuf + gRPC 统一协议定义 (Single Source of Truth)
-│   ├── common/            # 棋类枚举、坐标、棋子(含 PIECE_HIDDEN)、皮肤、错误码
-│   ├── client/            # H5 <-> Gateway WebSocket 协议
-│   └── internal/          # Go <-> C++ 内部 gRPC 服务协议
-├── server-go/             # Go 业务与接入层 (gateway / match / lobby / shop / loadtest)
-├── server-cpp/            # C++20 核心规则引擎与 Linux Battle 房间服
-├── web-client/            # H5 前端骨架 (Vue 3 + TypeScript + Vite + Canvas)
-├── deploy/                # Docker Compose / MySQL DDL / Nginx / Prometheus / Linux 调优
-└── scripts/               # Linux 依赖安装与 Protobuf 代码生成脚本
+├── proto/        # Protobuf / gRPC 协议定义
+├── server-go/    # Go 接入与业务服务
+├── server-cpp/   # C++20 规则引擎与 Battle 房间服
+├── web-client/   # H5 前端 (Vue 3 + TypeScript + Vite)
+├── deploy/       # Docker Compose / Nginx / Prometheus 配置
+└── scripts/      # 依赖安装与构建脚本
 ```
 
-## 快速开始（Linux / WSL 推荐）
+## 快速开始（Linux / WSL）
 
-> 服务端按纯 Linux（`epoll` / `timerfd` / gRPC）设计，建议在 WSL2 (Ubuntu 22.04/24.04) 或 Linux 云主机上进行 C++ 编译与压测。
+```bash
+# 1. 安装依赖并生成协议代码
+./scripts/dev_linux_deps.sh && make proto
 
-1. **安装 Linux 开发依赖**
-   ```bash
-   chmod +x scripts/*.sh
-   ./scripts/dev_linux_deps.sh
-   ```
-2. **生成 Go / C++ Protobuf & gRPC 代码**
-   ```bash
-   make proto
-   ```
-3. **启动基础设施（MySQL / Redis / Prometheus / Grafana）**
-   ```bash
-   make infra-up
-   ```
-4. **编译 Go 与 C++ 服务**
-   ```bash
-   make build-go
-   make build-cpp
-   ```
-5. **启动 H5 前端开发服务器**
-   ```bash
-   cd web-client && npm install && npm run dev
-   ```
+# 2. 编译后端服务
+make build-go && make build-cpp
 
-## 文档导航
+# 3. 启动前端开发服务器
+cd web-client && npm install && npm run dev
+```
 
-- 架构与核心机制设计：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 6 周分阶段开发与压测路线图：[docs/ROADMAP.md](docs/ROADMAP.md)
-- Google 代码规范落地指南：[docs/STYLE_ADOPTION.md](docs/STYLE_ADOPTION.md)（完整官方规范见 [docs/styleguide/](docs/styleguide/)）
-- 开源项目学习与可复用轮子指南：[docs/OPEN_SOURCE_REFERENCES.md](docs/OPEN_SOURCE_REFERENCES.md)
+## 开源致谢
 
-## 公开资源与致谢 (Open-Source Credits)
-
-本项目在开发与体验打磨过程中使用或参考了以下优秀的开源项目与公开免费素材，特此致谢：
-
-- **揭棋 AI 引擎 — PikaJieQi / Pikafish**
-  - 来源：[Pikafish](https://github.com/official-pikafish/Pikafish) 及其揭棋分支 PikaJieQi（基于 Stockfish / NNUE 架构的中国象棋与揭棋开源引擎，GPL-3.0 许可）。
-  - 用途：作为高强度揭棋对弈与复盘分析的 AI 引擎后端（通过 UCI/管道桥接调用；开发测试环境未配置二进制时自动回退内置轻量兜底策略）。
-- **棋类实录音效 — Lichess (`lila`)**
-  - 来源：[lichess-org/lila](https://github.com/lichess-org/lila/tree/master/public/sound)（`lisp` 与 `standard` 主题音效包）。
-  - 用途：用于落子、吃子、选中、翻棋、将军提醒及终局胜负的实木质感音效。
-- **高清桌面壁纸（如启用）— Unsplash**
-  - 来源：[Unsplash](https://unsplash.com/)（Unsplash License，免费商用高清摄影作品）。
-  - 用途：对局室可选背景壁纸。
-- **工程规范 — Google Style Guides**
-  - 来源：[google/styleguide](https://github.com/google/styleguide)（CC-BY-3.0），详见 [docs/styleguide/](docs/styleguide/)。
-- **核心开源框架与依赖**
-  - 前端：Vue 3、TypeScript、Vite；后端：Go、gorilla/websocket、go-redis、zap、Prometheus、gRPC / Protobuf。
+- **AI 引擎**：[Pikafish](https://github.com/official-pikafish/Pikafish) / PikaJieQi（GPL-3.0）
+- **棋类音效**：[lichess-org/lila](https://github.com/lichess-org/lila/tree/master/public/sound)
+- **壁纸来源**：Bing 每日壁纸、Wallhaven、Unsplash
+- **代码规范**：[Google Style Guides](https://github.com/google/styleguide)（CC-BY-3.0）
+- **基础框架**：Vue 3、TypeScript、Vite、Go、gRPC、Protobuf、Prometheus
