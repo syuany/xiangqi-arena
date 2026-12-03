@@ -53,6 +53,7 @@ import {
   DEFAULT_INITIAL_POINTS,
   DEFAULT_PIECE_SKIN_ID,
   type DifficultyRecord,
+  type DrawOfferNotify,
   type DrawOfferResp,
   ErrorCode,
   GameMode,
@@ -86,6 +87,8 @@ import {
   type SkinEquipResp,
   type SkinItem,
   type SkinLoadout,
+  type UndoOfferNotify,
+  type UndoResp,
   type UpdateProfileResp,
   type UseItemResp,
   type VisiblePiece,
@@ -484,6 +487,22 @@ const hintMove = ref<Move | null>(null);
 const isRequestingHint = ref(false);
 const pendingHintContext = ref<PendingHintContext | null>(null);
 const isOfferingDraw = ref(false);
+const isRequestingUndo = ref(false);
+const incomingDrawOffer = ref<{ roomId: string; fromNickname: string } | null>(
+  null,
+);
+const incomingUndoOffer = ref<{
+  roomId: string;
+  fromNickname: string;
+  steps: number;
+} | null>(null);
+
+function clearPvPRequestStates(): void {
+  isOfferingDraw.value = false;
+  isRequestingUndo.value = false;
+  incomingDrawOffer.value = null;
+  incomingUndoOffer.value = null;
+}
 const updateAvailable = ref(false);
 const updateBannerDismissed = ref(false);
 let versionCheckTimer: number | null = null;
@@ -1550,22 +1569,32 @@ const activePvEDifficulty = computed<AiDifficultyValue>(() => {
 });
 
 const isUndoSupportedForRoom = computed(
-  () => isPvERoom.value && activePvEDifficulty.value === AiDifficulty.EASY,
+  () =>
+    isPvPRoom.value ||
+    (isPvERoom.value && activePvEDifficulty.value === AiDifficulty.EASY),
 );
 
-const canUndo = computed(
-  () =>
-    snapshot.value !== null &&
-    snapshot.value.state === RoomState.PLAYING &&
-    isUndoSupportedForRoom.value &&
-    snapshot.value.move_count > 0,
-);
+const canUndo = computed(() => {
+  if (
+    !snapshot.value ||
+    snapshot.value.state !== RoomState.PLAYING ||
+    !isUndoSupportedForRoom.value
+  ) {
+    return false;
+  }
+  if (isPvPRoom.value) {
+    if (isRequestingUndo.value || mySide.value === Side.NONE) return false;
+    const minMoves = snapshot.value.current_turn !== mySide.value ? 1 : 2;
+    return snapshot.value.move_count >= minMoves;
+  }
+  return snapshot.value.move_count > 0;
+});
 
 const canOfferDraw = computed(
   () =>
     snapshot.value !== null &&
     snapshot.value.state === RoomState.PLAYING &&
-    isPvERoom.value &&
+    (isPvERoom.value || isPvPRoom.value) &&
     !isOfferingDraw.value,
 );
 
@@ -2283,11 +2312,21 @@ function handleEnvelope(env: WsEnvelope): void {
       isRequestingHint.value = false;
       pendingHintContext.value = null;
     }
-    if (env.cmd === CmdId.DRAW_OFFER_REQ || env.cmd === CmdId.DRAW_OFFER_RESP) {
+    if (
+      env.cmd === CmdId.DRAW_OFFER_REQ ||
+      env.cmd === CmdId.DRAW_OFFER_RESP ||
+      env.cmd === CmdId.DRAW_REPLY_REQ
+    ) {
       isOfferingDraw.value = false;
     }
-    if (env.cmd === CmdId.UNDO_REQ || env.cmd === CmdId.ROOM_SNAPSHOT_NOTIFY) {
+    if (
+      env.cmd === CmdId.UNDO_REQ ||
+      env.cmd === CmdId.UNDO_RESP ||
+      env.cmd === CmdId.UNDO_REPLY_REQ ||
+      env.cmd === CmdId.ROOM_SNAPSHOT_NOTIFY
+    ) {
       pendingUndoRequest.value = false;
+      isRequestingUndo.value = false;
     }
     if (
       env.cmd === CmdId.ROOM_SNAPSHOT_REQ ||
@@ -2557,9 +2596,11 @@ function handleEnvelope(env: WsEnvelope): void {
           snapshot.value?.match_id !== snap.match_id);
       const isUndoReset =
         !isNewRoom &&
-        pendingUndoRequest.value &&
-        snap.move_count < prevMoveCount;
+        snap.move_count < prevMoveCount &&
+        (pendingUndoRequest.value || isPvPRoom.value);
+      const wasPvEUndo = pendingUndoRequest.value && isPvERoom.value;
       pendingUndoRequest.value = false;
+      isRequestingUndo.value = false;
       snapshot.value = snap;
       pendingOptimisticMove.value = null;
       hintMove.value = null;
@@ -2571,6 +2612,7 @@ function handleEnvelope(env: WsEnvelope): void {
       selectedPos.value = null;
       syncClocksFromSnapshot(snap);
       if (isNewRoom) {
+        clearPvPRequestStates();
         exitReplay();
         manualFlip.value = false;
         activeGameFrames.value = [
@@ -2649,7 +2691,9 @@ function handleEnvelope(env: WsEnvelope): void {
           renderer?.cancelAnimations();
         }
         soundEngine.playSelect();
-        showToast('已悔棋（本局结算积分将减半）');
+        if (wasPvEUndo) {
+          showToast('已悔棋（本局结算积分将减半）');
+        }
       }
       if (snap.state !== RoomState.PLAYING) {
         isCheck.value = false;
@@ -2694,11 +2738,81 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.DRAW_OFFER_RESP: {
       const resp = env.payload as DrawOfferResp;
+      if (resp.pending) {
+        isOfferingDraw.value = true;
+        showToast(resp.message || '已向对手发送和棋请求，等待对方回应');
+        break;
+      }
       isOfferingDraw.value = false;
       if (resp.accepted) {
-        showToast(resp.message || 'AI 同意和棋');
-      } else {
-        showToast(resp.message || 'AI 评估当前占优，婉拒了你的和棋请求');
+        showToast(resp.message || '双方同意和棋');
+      } else if (resp.message) {
+        showToast(resp.message);
+      } else if (isPvERoom.value) {
+        showToast('AI 评估当前占优，婉拒了你的和棋请求');
+      }
+      break;
+    }
+
+    case CmdId.DRAW_OFFER_NOTIFY: {
+      const notify = env.payload as DrawOfferNotify;
+      if (!notify) break;
+      if (
+        notify.active &&
+        snapshot.value &&
+        snapshot.value.room_id === notify.room_id &&
+        snapshot.value.state === RoomState.PLAYING
+      ) {
+        incomingDrawOffer.value = {
+          roomId: notify.room_id,
+          fromNickname: notify.from_nickname || '对手',
+        };
+      } else if (
+        !notify.active &&
+        (!incomingDrawOffer.value ||
+          incomingDrawOffer.value.roomId === notify.room_id)
+      ) {
+        incomingDrawOffer.value = null;
+      }
+      break;
+    }
+
+    case CmdId.UNDO_OFFER_NOTIFY: {
+      const notify = env.payload as UndoOfferNotify;
+      if (!notify) break;
+      if (
+        notify.active &&
+        snapshot.value &&
+        snapshot.value.room_id === notify.room_id &&
+        snapshot.value.state === RoomState.PLAYING
+      ) {
+        incomingUndoOffer.value = {
+          roomId: notify.room_id,
+          fromNickname: notify.from_nickname || '对手',
+          steps: notify.steps || 1,
+        };
+      } else if (
+        !notify.active &&
+        (!incomingUndoOffer.value ||
+          incomingUndoOffer.value.roomId === notify.room_id)
+      ) {
+        incomingUndoOffer.value = null;
+      }
+      break;
+    }
+
+    case CmdId.UNDO_RESP: {
+      const resp = env.payload as UndoResp;
+      if (!resp) break;
+      if (resp.pending) {
+        isRequestingUndo.value = true;
+        showToast(resp.message || '已向对手发送悔棋请求，等待对方回应');
+        break;
+      }
+      isRequestingUndo.value = false;
+      pendingUndoRequest.value = false;
+      if (resp.message) {
+        showToast(resp.message);
       }
       break;
     }
@@ -2732,6 +2846,10 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.MOVE_BROADCAST: {
       const bc = env.payload as MoveBroadcast;
+      isOfferingDraw.value = false;
+      isRequestingUndo.value = false;
+      incomingDrawOffer.value = null;
+      incomingUndoOffer.value = null;
       const movedPiece = bc.snapshot.pieces.find(
         (p) => p.row === bc.move.to.row && p.col === bc.move.to.col,
       );
@@ -2821,6 +2939,9 @@ function handleEnvelope(env: WsEnvelope): void {
       isRequestingHint.value = false;
       pendingHintContext.value = null;
       isOfferingDraw.value = false;
+      isRequestingUndo.value = false;
+      incomingDrawOffer.value = null;
+      incomingUndoOffer.value = null;
       isCheck.value = false;
       lastSettlement.value = over;
       if (over.match_id) {
@@ -3002,6 +3123,7 @@ function handleEnvelope(env: WsEnvelope): void {
       const notify = env.payload as RoomLobbyNotify;
       if (!notify) break;
       if (notify.phase === 'closed') {
+        clearPvPRequestStates();
         pvpLobbyState.value = null;
         showPostgameTimePicker.value = false;
         snapshot.value = null;
@@ -3064,7 +3186,7 @@ function handleEnvelope(env: WsEnvelope): void {
       hintMove.value = null;
       isRequestingHint.value = false;
       pendingHintContext.value = null;
-      isOfferingDraw.value = false;
+      clearPvPRequestStates();
       isUsingItem.value = false;
       stopMatchTimer();
       connNotice.value = env.message || '账号已在其他设备登录';
@@ -3083,7 +3205,7 @@ const wsClient = new WsClient({
       hintMove.value = null;
       isRequestingHint.value = false;
       pendingHintContext.value = null;
-      isOfferingDraw.value = false;
+      clearPvPRequestStates();
       isUsingItem.value = false;
       stopMatchTimer();
       return;
@@ -3140,6 +3262,9 @@ function resetBoardAndMatchState(): void {
   pendingHintContext.value = null;
   pendingUndoRequest.value = false;
   isOfferingDraw.value = false;
+  isRequestingUndo.value = false;
+  incomingDrawOffer.value = null;
+  incomingUndoOffer.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
   lastMatchId.value = '';
@@ -3781,7 +3906,11 @@ function handleUndo(): void {
   hintMove.value = null;
   isRequestingHint.value = false;
   pendingHintContext.value = null;
-  pendingUndoRequest.value = true;
+  if (isPvPRoom.value) {
+    isRequestingUndo.value = true;
+  } else {
+    pendingUndoRequest.value = true;
+  }
   wsClient.send(CmdId.UNDO_REQ, { room_id: snapshot.value.room_id });
 }
 
@@ -3789,6 +3918,26 @@ function handleOfferDraw(): void {
   if (!snapshot.value || !canOfferDraw.value) return;
   isOfferingDraw.value = true;
   wsClient.send(CmdId.DRAW_OFFER_REQ, { room_id: snapshot.value.room_id });
+}
+
+function handleReplyDrawOffer(accept: boolean): void {
+  const offer = incomingDrawOffer.value;
+  if (!offer) return;
+  incomingDrawOffer.value = null;
+  wsClient.send(CmdId.DRAW_REPLY_REQ, {
+    room_id: offer.roomId,
+    accept,
+  });
+}
+
+function handleReplyUndoOffer(accept: boolean): void {
+  const offer = incomingUndoOffer.value;
+  if (!offer) return;
+  incomingUndoOffer.value = null;
+  wsClient.send(CmdId.UNDO_REPLY_REQ, {
+    room_id: offer.roomId,
+    accept,
+  });
 }
 
 async function checkAppVersion(): Promise<void> {
@@ -6189,6 +6338,55 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </Transition>
+
+            <!-- Non-blocking PVP draw/undo interactive prompt pill -->
+            <Transition name="overlay-fade">
+              <div
+                v-if="incomingDrawOffer || incomingUndoOffer"
+                class="pvp-request-stack"
+                role="alert"
+                aria-live="polite"
+              >
+                <div v-if="incomingDrawOffer" class="pvp-request-pill">
+                  <span class="pvp-request-text">对手请求和棋</span>
+                  <div class="pvp-request-actions">
+                    <button
+                      type="button"
+                      class="pvp-req-btn accept"
+                      @click="handleReplyDrawOffer(true)"
+                    >
+                      同意
+                    </button>
+                    <button
+                      type="button"
+                      class="pvp-req-btn decline"
+                      @click="handleReplyDrawOffer(false)"
+                    >
+                      拒绝
+                    </button>
+                  </div>
+                </div>
+                <div v-if="incomingUndoOffer" class="pvp-request-pill">
+                  <span class="pvp-request-text">对手请求悔棋</span>
+                  <div class="pvp-request-actions">
+                    <button
+                      type="button"
+                      class="pvp-req-btn accept"
+                      @click="handleReplyUndoOffer(true)"
+                    >
+                      同意
+                    </button>
+                    <button
+                      type="button"
+                      class="pvp-req-btn decline"
+                      @click="handleReplyUndoOffer(false)"
+                    >
+                      拒绝
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </Transition>
           </div>
 
           <!-- Bottom player bar + compact mini captured pieces (ref/3.jpg) -->
@@ -6567,11 +6765,14 @@ onBeforeUnmount(() => {
 
           <button
             class="tool-btn"
+            :class="{ active: isRequestingUndo }"
             :disabled="!canUndo"
             :title="
               isPvERoom && !isUndoSupportedForRoom
                 ? '进阶与大师难度不支持悔棋'
-                : '悔棋'
+                : isPvPRoom
+                  ? '向对手请求悔棋'
+                  : '悔棋'
             "
             @click="handleUndo"
           >
@@ -6586,7 +6787,7 @@ onBeforeUnmount(() => {
               <polyline points="9 14 4 9 9 4" />
               <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
             </svg>
-            <span>悔棋</span>
+            <span>{{ isRequestingUndo ? '等待中' : '悔棋' }}</span>
           </button>
 
           <div v-if="!isPvPRoom" ref="aiSkinPickerRef" class="ai-skin-wrap">
@@ -6663,7 +6864,7 @@ onBeforeUnmount(() => {
             class="tool-btn"
             :class="{ active: isOfferingDraw }"
             :disabled="!canOfferDraw"
-            :title="isPvERoom ? '向 AI 请求和棋' : '请求和棋'"
+            :title="isPvERoom ? '向 AI 请求和棋' : '向对手请求和棋'"
             @click="handleOfferDraw"
           >
             <svg
@@ -6679,7 +6880,7 @@ onBeforeUnmount(() => {
               <path d="M5 7l-2.5 5.5a3 3 0 0 0 5 0L5 7z" />
               <path d="M19 7l-2.5 5.5a3 3 0 0 0 5 0L19 7z" />
             </svg>
-            <span>{{ isOfferingDraw ? '评估中' : '和棋' }}</span>
+            <span>{{ isOfferingDraw ? (isPvPRoom ? '等待中' : '评估中') : '和棋' }}</span>
           </button>
 
           <button
@@ -12984,5 +13185,79 @@ onBeforeUnmount(() => {
   50% {
     box-shadow: 0 0 10px 2px rgba(239, 68, 68, 0.55);
   }
+}
+
+.pvp-request-stack {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.pvp-request-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px 8px 16px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  color: #f8fafc;
+  white-space: nowrap;
+}
+
+.pvp-request-text {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.pvp-request-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pvp-req-btn {
+  border: none;
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s ease, opacity 0.15s ease, background 0.15s ease;
+}
+
+.pvp-req-btn:active {
+  transform: scale(0.95);
+}
+
+.pvp-req-btn.accept {
+  background: #10b981;
+  color: #052e16;
+}
+
+.pvp-req-btn.accept:hover {
+  background: #34d399;
+}
+
+.pvp-req-btn.decline {
+  background: rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+}
+
+.pvp-req-btn.decline:hover {
+  background: rgba(255, 255, 255, 0.2);
 }
 </style>

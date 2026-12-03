@@ -244,6 +244,10 @@ type roomBinding struct {
 	lastDrawOfferAt  time.Time
 	drawOfferPending bool
 	undoUsed         bool
+	pendingDrawUID   int64
+	pendingUndoUID   int64
+	pendingUndoSteps int32
+	postGameSnap     *rpc.RoomSnapshot
 }
 
 type analyzeTask struct {
@@ -684,8 +688,10 @@ func (s *Server) registerHandlers() {
 	s.router.Handle(CmdMoveReq, s.handleMove)
 	s.router.Handle(CmdResignReq, s.handleResign)
 	s.router.Handle(CmdUndoReq, s.handleUndo)
+	s.router.Handle(CmdUndoReplyReq, s.handleUndoReply)
 	s.router.Handle(CmdHintReq, s.handleHint)
 	s.router.Handle(CmdDrawOfferReq, s.handleDrawOffer)
+	s.router.Handle(CmdDrawReplyReq, s.handleDrawReply)
 	s.router.Handle(CmdAnalyzeReq, s.handleAnalyze)
 	s.router.Handle(CmdAnalyzeCancelReq, s.handleAnalyzeCancel)
 	s.router.Handle(CmdLeaveRoomReq, s.handleLeaveRoom)
@@ -722,6 +728,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 					_ = s.battle.UpdatePresence(ctx, roomID, uid, false)
 					cancel()
 				}
+				s.clearPendingPvPRequestsOnDisconnect(roomID, uid)
 				s.notifyPeerPresence(roomID, uid, false)
 			}
 		}
@@ -849,6 +856,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 				if s.battle != nil {
 					_ = s.battle.UpdatePresence(ctx, prevRoom, prevUID, false)
 				}
+				s.clearPendingPvPRequestsOnDisconnect(prevRoom, prevUID)
 				s.notifyPeerPresence(prevRoom, prevUID, false)
 			}
 		}
@@ -896,9 +904,15 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	if activeRoom != "" && s.battle != nil {
 		_ = s.battle.UpdatePresence(ctx, activeRoom, user.UID, true)
 		s.notifyPeerPresence(activeRoom, user.UID, true)
-		if snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID); snapErr == nil && snap != nil {
+		snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID)
+		binding := s.getRoomBinding(activeRoom)
+		if (snapErr != nil || snap == nil) && binding != nil && binding.postGame && binding.postGameSnap != nil {
+			snap = binding.postGameSnap
+			snapErr = nil
+		}
+		if snapErr == nil && snap != nil {
 			s.ensureRoomRuntime(snap)
-			binding := s.getRoomBinding(activeRoom)
+			binding = s.getRoomBinding(activeRoom)
 			if binding != nil && binding.requireReady && binding.inLobby {
 				s.applyLobbyGuestToSnapshot(snap, binding)
 			}
@@ -911,7 +925,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 			if binding != nil && binding.requireReady {
 				s.sendRoomLobbyNotify(sess, activeRoom, binding, false, "")
 			}
-		} else if s.getRoomBinding(activeRoom) == nil {
+		} else if binding == nil {
 			s.roomMu.Lock()
 			if s.uidRoom[user.UID] == activeRoom {
 				delete(s.uidRoom, user.UID)
@@ -1478,6 +1492,10 @@ func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, 
 				cur.inLobby = true
 				cur.postGame = false
 				cur.replayStarted = false
+				cur.postGameSnap = nil
+				cur.pendingDrawUID = 0
+				cur.pendingUndoUID = 0
+				cur.pendingUndoSteps = 0
 				s.uidRoom[otherUID] = roomID
 				cp := *cur
 				updated = &cp
@@ -2233,6 +2251,10 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 				return nil
 			}
 			snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+			if (snapErr != nil || snap == nil) && existingBinding.postGameSnap != nil {
+				snap = existingBinding.postGameSnap
+				snapErr = nil
+			}
 			if snapErr != nil || snap == nil {
 				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
 				return nil
@@ -2459,6 +2481,10 @@ func (s *Server) handleRoomReady(ctx context.Context, sess Session, seq uint64, 
 	s.roomMu.Lock()
 	if cur, ok := s.rooms[roomID]; ok && cur != nil {
 		cur.matchID = snap.MatchID
+		cur.postGameSnap = nil
+		cur.pendingDrawUID = 0
+		cur.pendingUndoUID = 0
+		cur.pendingUndoSteps = 0
 		cp := *cur
 		updated = &cp
 	}
@@ -2497,12 +2523,17 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 	}
 
 	snap, err := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+	binding := s.getRoomBinding(roomID)
+	if (err != nil || snap == nil) && binding != nil && binding.postGame && binding.postGameSnap != nil {
+		snap = binding.postGameSnap
+		err = nil
+	}
 	if err != nil {
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, err.Error())
 		return nil
 	}
 	s.ensureRoomRuntime(snap)
-	binding := s.getRoomBinding(roomID)
+	binding = s.getRoomBinding(roomID)
 	if binding != nil && binding.requireReady && binding.inLobby {
 		s.applyLobbyGuestToSnapshot(snap, binding)
 	}
@@ -2535,6 +2566,10 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		return nil
 	}
 	roomID := strings.TrimSpace(req.RoomID)
+	if binding := s.getRoomBinding(roomID); binding != nil && (binding.inLobby || binding.postGame) {
+		s.sendError(sess, CmdMoveBroadcast, seq, ErrGameAlreadyOver, "game is not in playing state")
+		return nil
+	}
 	move := rpc.Move{From: req.From, To: req.To}
 
 	moveStart := time.Now()
@@ -2548,6 +2583,8 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		s.sendError(sess, CmdMoveBroadcast, seq, ErrIllegalMove, err.Error())
 		return nil
 	}
+
+	s.clearPendingPvPRequests(roomID)
 
 	if outcome.Snapshot != nil {
 		s.ensureRoomRuntime(outcome.Snapshot)
@@ -2662,8 +2699,7 @@ func (s *Server) handleUndo(ctx context.Context, sess Session, seq uint64, paylo
 		return nil
 	}
 	if !binding.isPvE {
-		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "仅人机模式支持悔棋")
-		return nil
+		return s.handlePvPUndoRequest(ctx, sess, seq, roomID, binding)
 	}
 	if binding.aiDifficulty != rpc.AIDifficultyEasy {
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "进阶与大师难度不支持悔棋")
@@ -2894,8 +2930,7 @@ func (s *Server) handleDrawOffer(ctx context.Context, sess Session, seq uint64, 
 	}
 	if !b.isPvE {
 		s.roomMu.Unlock()
-		s.sendError(sess, CmdDrawOfferResp, seq, ErrInvalidParam, "仅人机模式支持向 AI 求和")
-		return nil
+		return s.handlePvPDrawOffer(ctx, sess, seq, roomID)
 	}
 	if b.drawOfferPending || (!b.lastDrawOfferAt.IsZero() && time.Since(b.lastDrawOfferAt) < drawOfferCooldown) {
 		cooldownHit = true
@@ -3003,6 +3038,532 @@ func (s *Server) handleDrawOffer(ctx context.Context, sess Session, seq uint64, 
 			_ = sess.Send(frame)
 		}
 	}()
+	return nil
+}
+
+func (s *Server) clearPendingPvPRequests(roomID string) {
+	if roomID == "" {
+		return
+	}
+	var drawPeer, undoPeer int64
+	s.roomMu.Lock()
+	if cur, ok := s.rooms[roomID]; ok && cur != nil {
+		if cur.pendingDrawUID > 0 {
+			if cur.pendingDrawUID == cur.redUID {
+				drawPeer = cur.blackUID
+			} else if cur.pendingDrawUID == cur.blackUID {
+				drawPeer = cur.redUID
+			}
+			cur.pendingDrawUID = 0
+		}
+		if cur.pendingUndoUID > 0 {
+			if cur.pendingUndoUID == cur.redUID {
+				undoPeer = cur.blackUID
+			} else if cur.pendingUndoUID == cur.blackUID {
+				undoPeer = cur.redUID
+			}
+			cur.pendingUndoUID = 0
+			cur.pendingUndoSteps = 0
+		}
+	}
+	s.roomMu.Unlock()
+
+	if drawPeer > 0 {
+		if frame, err := MarshalEnvelope(CmdDrawOfferNotify, 0, ErrOK, "", DrawOfferNotify{
+			RoomID: roomID,
+			Active: false,
+		}); err == nil {
+			s.hub.SendTo(drawPeer, frame)
+		}
+	}
+	if undoPeer > 0 {
+		if frame, err := MarshalEnvelope(CmdUndoOfferNotify, 0, ErrOK, "", UndoOfferNotify{
+			RoomID: roomID,
+			Active: false,
+		}); err == nil {
+			s.hub.SendTo(undoPeer, frame)
+		}
+	}
+}
+
+func (s *Server) clearPendingPvPRequestsOnDisconnect(roomID string, disconnectedUID int64) {
+	if roomID == "" || disconnectedUID <= 0 {
+		return
+	}
+	var (
+		drawRequester int64
+		drawPeer      int64
+		undoRequester int64
+		undoPeer      int64
+	)
+	s.roomMu.Lock()
+	if cur, ok := s.rooms[roomID]; ok && cur != nil {
+		if cur.pendingDrawUID > 0 {
+			drawRequester = cur.pendingDrawUID
+			if cur.pendingDrawUID == cur.redUID {
+				drawPeer = cur.blackUID
+			} else if cur.pendingDrawUID == cur.blackUID {
+				drawPeer = cur.redUID
+			}
+			cur.pendingDrawUID = 0
+		}
+		if cur.pendingUndoUID > 0 {
+			undoRequester = cur.pendingUndoUID
+			if cur.pendingUndoUID == cur.redUID {
+				undoPeer = cur.blackUID
+			} else if cur.pendingUndoUID == cur.blackUID {
+				undoPeer = cur.redUID
+			}
+			cur.pendingUndoUID = 0
+			cur.pendingUndoSteps = 0
+		}
+	}
+	s.roomMu.Unlock()
+
+	if drawPeer > 0 && drawPeer != disconnectedUID {
+		if frame, err := MarshalEnvelope(CmdDrawOfferNotify, 0, ErrOK, "", DrawOfferNotify{
+			RoomID: roomID,
+			Active: false,
+		}); err == nil {
+			s.hub.SendTo(drawPeer, frame)
+		}
+	}
+	if drawRequester > 0 && drawRequester != disconnectedUID {
+		if frame, err := MarshalEnvelope(CmdDrawOfferResp, 0, ErrOK, "", DrawOfferResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "对手已掉线，和棋请求已取消",
+		}); err == nil {
+			s.hub.SendTo(drawRequester, frame)
+		}
+	}
+	if undoPeer > 0 && undoPeer != disconnectedUID {
+		if frame, err := MarshalEnvelope(CmdUndoOfferNotify, 0, ErrOK, "", UndoOfferNotify{
+			RoomID: roomID,
+			Active: false,
+		}); err == nil {
+			s.hub.SendTo(undoPeer, frame)
+		}
+	}
+	if undoRequester > 0 && undoRequester != disconnectedUID {
+		if frame, err := MarshalEnvelope(CmdUndoResp, 0, ErrOK, "", UndoResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "对手已掉线，悔棋请求已取消",
+		}); err == nil {
+			s.hub.SendTo(undoRequester, frame)
+		}
+	}
+}
+
+func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uint64, roomID string, binding *roomBinding) error {
+	if binding.inLobby || binding.postGame {
+		s.sendError(sess, CmdUndoResp, seq, ErrGameAlreadyOver, "game is not in playing state")
+		return nil
+	}
+	beforeSnap, err := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+	if err != nil || beforeSnap == nil {
+		s.sendError(sess, CmdUndoResp, seq, ErrRoomNotFound, "room not found")
+		return nil
+	}
+	if beforeSnap.State != rpc.RoomStatePlaying {
+		s.sendError(sess, CmdUndoResp, seq, ErrGameAlreadyOver, "game is not in playing state")
+		return nil
+	}
+
+	mySide := s.sideOfPlayer(roomID, sess.UID(), beforeSnap)
+	var steps int32 = 2
+	if beforeSnap.CurrentTurn != mySide {
+		steps = 1
+	}
+	if beforeSnap.MoveCount < steps {
+		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, "当前无可悔之棋")
+		return nil
+	}
+
+	var (
+		peerUID  int64
+		fromNick string
+		errMsg   string
+	)
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	if !ok || cur == nil || cur.inLobby || cur.postGame {
+		errMsg = "当前对局未在进行中"
+	} else if cur.pendingUndoUID != 0 {
+		if cur.pendingUndoUID == sess.UID() {
+			errMsg = "已发送悔棋请求，请等待对手回应"
+		} else {
+			errMsg = "对手已发起悔棋请求，请直接回应"
+		}
+	} else {
+		cur.pendingUndoUID = sess.UID()
+		cur.pendingUndoSteps = steps
+		if sess.UID() == cur.redUID {
+			peerUID = cur.blackUID
+			fromNick = cur.redNickname
+		} else {
+			peerUID = cur.redUID
+			fromNick = cur.blackNickname
+		}
+	}
+	s.roomMu.Unlock()
+
+	if errMsg != "" {
+		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, errMsg)
+		return nil
+	}
+	if fromNick == "" {
+		fromNick = sess.Nickname()
+	}
+
+	if respFrame, mErr := MarshalEnvelope(CmdUndoResp, seq, ErrOK, "", UndoResp{
+		RoomID:  roomID,
+		Pending: true,
+		Message: "已向对手发送悔棋请求，等待对方回应",
+	}); mErr == nil {
+		_ = sess.Send(respFrame)
+	}
+	if peerUID > 0 {
+		if notifyFrame, mErr := MarshalEnvelope(CmdUndoOfferNotify, 0, ErrOK, "", UndoOfferNotify{
+			RoomID:       roomID,
+			FromUID:      sess.UID(),
+			FromNickname: fromNick,
+			Steps:        steps,
+			Active:       true,
+		}); mErr == nil {
+			s.hub.SendTo(peerUID, notifyFrame)
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleUndoReply(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdUndoResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	if s.battle == nil {
+		s.sendError(sess, CmdUndoResp, seq, ErrInternal, "battle backend unavailable")
+		return nil
+	}
+	var req UndoReplyReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, "invalid undo reply payload")
+			return nil
+		}
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	if roomID == "" {
+		roomID = s.roomOfUID(sess.UID())
+	}
+	if roomID == "" {
+		s.sendError(sess, CmdUndoResp, seq, ErrRoomNotFound, "room_id is required")
+		return nil
+	}
+
+	var (
+		requesterUID int64
+		steps        int32
+		errCode      int32
+		errMsg       string
+	)
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	switch {
+	case !ok || cur == nil:
+		errCode, errMsg = ErrRoomNotFound, "room not found"
+	case sess.UID() != cur.redUID && sess.UID() != cur.blackUID:
+		errCode, errMsg = ErrUnauthorized, "player not in room"
+	case cur.inLobby || cur.postGame:
+		errCode, errMsg = ErrGameAlreadyOver, "game is not in playing state"
+	case cur.pendingUndoUID == 0:
+		errCode, errMsg = ErrInvalidParam, "当前没有待处理的悔棋请求"
+	case cur.pendingUndoUID == sess.UID():
+		errCode, errMsg = ErrInvalidParam, "不能回应自己发起的悔棋请求"
+	default:
+		requesterUID = cur.pendingUndoUID
+		steps = cur.pendingUndoSteps
+		cur.pendingUndoUID = 0
+		cur.pendingUndoSteps = 0
+	}
+	s.roomMu.Unlock()
+
+	if errCode != 0 {
+		s.sendError(sess, CmdUndoResp, seq, errCode, errMsg)
+		return nil
+	}
+
+	if closeFrame, mErr := MarshalEnvelope(CmdUndoOfferNotify, 0, ErrOK, "", UndoOfferNotify{
+		RoomID: roomID,
+		Active: false,
+	}); mErr == nil {
+		_ = sess.Send(closeFrame)
+	}
+
+	if !req.Accept {
+		if reqFrame, mErr := MarshalEnvelope(CmdUndoResp, 0, ErrOK, "", UndoResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "对手拒绝了悔棋请求",
+		}); mErr == nil {
+			s.hub.SendTo(requesterUID, reqFrame)
+		}
+		if selfFrame, mErr := MarshalEnvelope(CmdUndoResp, seq, ErrOK, "", UndoResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "已拒绝悔棋请求",
+		}); mErr == nil {
+			_ = sess.Send(selfFrame)
+		}
+		return nil
+	}
+
+	notifyRequesterUndoFailed := func() {
+		if reqFrame, mErr := MarshalEnvelope(CmdUndoResp, 0, ErrOK, "", UndoResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "悔棋失败",
+		}); mErr == nil {
+			s.hub.SendTo(requesterUID, reqFrame)
+		}
+	}
+
+	beforeSnap, err := s.battle.GetSnapshot(ctx, roomID, requesterUID)
+	if err != nil || beforeSnap == nil {
+		notifyRequesterUndoFailed()
+		s.sendError(sess, CmdUndoResp, seq, ErrRoomNotFound, "room not found")
+		return nil
+	}
+	if beforeSnap.State != rpc.RoomStatePlaying {
+		notifyRequesterUndoFailed()
+		s.sendError(sess, CmdUndoResp, seq, ErrGameAlreadyOver, "game is not in playing state")
+		return nil
+	}
+
+	afterSnap, err := s.battle.UndoMove(ctx, roomID, requesterUID, steps)
+	if err != nil {
+		notifyRequesterUndoFailed()
+		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, err.Error())
+		return nil
+	}
+
+	undone := int(beforeSnap.MoveCount - afterSnap.MoveCount)
+	if undone < 0 {
+		undone = int(steps)
+	}
+	s.undoReplayMoves(roomID, undone, afterSnap)
+	s.attachSnapshotSkins(ctx, afterSnap)
+	s.broadcastRoomSnapshotForRoom(ctx, roomID, 0, 0, afterSnap)
+
+	if reqFrame, mErr := MarshalEnvelope(CmdUndoResp, 0, ErrOK, "", UndoResp{
+		RoomID:   roomID,
+		Accepted: true,
+		Message:  "对方已同意悔棋",
+	}); mErr == nil {
+		s.hub.SendTo(requesterUID, reqFrame)
+	}
+	if selfFrame, mErr := MarshalEnvelope(CmdUndoResp, seq, ErrOK, "", UndoResp{
+		RoomID:   roomID,
+		Accepted: true,
+		Message:  "已同意对手悔棋",
+	}); mErr == nil {
+		_ = sess.Send(selfFrame)
+	}
+	return nil
+}
+
+func (s *Server) handlePvPDrawOffer(ctx context.Context, sess Session, seq uint64, roomID string) error {
+	snap, err := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+	if err != nil || snap == nil {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrRoomNotFound, "room not found")
+		return nil
+	}
+	if snap.State != rpc.RoomStatePlaying {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrGameAlreadyOver, "game is not in playing state")
+		return nil
+	}
+
+	var (
+		peerUID  int64
+		fromNick string
+		errMsg   string
+	)
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	if !ok || cur == nil || cur.inLobby || cur.postGame {
+		errMsg = "当前对局未在进行中"
+	} else if cur.pendingDrawUID != 0 {
+		if cur.pendingDrawUID == sess.UID() {
+			errMsg = "已发送和棋请求，请等待对手回应"
+		} else {
+			errMsg = "对手已发起和棋请求，请直接回应"
+		}
+	} else if !cur.lastDrawOfferAt.IsZero() && time.Since(cur.lastDrawOfferAt) < drawOfferCooldown {
+		errMsg = "求和过于频繁，请稍后再试"
+	} else {
+		cur.pendingDrawUID = sess.UID()
+		cur.lastDrawOfferAt = time.Now()
+		if sess.UID() == cur.redUID {
+			peerUID = cur.blackUID
+			fromNick = cur.redNickname
+		} else {
+			peerUID = cur.redUID
+			fromNick = cur.blackNickname
+		}
+	}
+	s.roomMu.Unlock()
+
+	if errMsg != "" {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrInvalidParam, errMsg)
+		return nil
+	}
+	if fromNick == "" {
+		fromNick = sess.Nickname()
+	}
+
+	if respFrame, mErr := MarshalEnvelope(CmdDrawOfferResp, seq, ErrOK, "", DrawOfferResp{
+		RoomID:  roomID,
+		Pending: true,
+		Message: "已向对手发送和棋请求，等待对方回应",
+	}); mErr == nil {
+		_ = sess.Send(respFrame)
+	}
+	if peerUID > 0 {
+		if notifyFrame, mErr := MarshalEnvelope(CmdDrawOfferNotify, 0, ErrOK, "", DrawOfferNotify{
+			RoomID:       roomID,
+			FromUID:      sess.UID(),
+			FromNickname: fromNick,
+			Active:       true,
+		}); mErr == nil {
+			s.hub.SendTo(peerUID, notifyFrame)
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleDrawReply(ctx context.Context, sess Session, seq uint64, payload []byte) error {
+	if sess.UID() == 0 {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrUnauthorized, "please login first")
+		return nil
+	}
+	if s.battle == nil {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrInternal, "battle backend unavailable")
+		return nil
+	}
+	var req DrawReplyReq
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, &req); err != nil {
+			s.sendError(sess, CmdDrawOfferResp, seq, ErrInvalidParam, "invalid draw reply payload")
+			return nil
+		}
+	}
+	roomID := strings.TrimSpace(req.RoomID)
+	if roomID == "" {
+		roomID = s.roomOfUID(sess.UID())
+	}
+	if roomID == "" {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrRoomNotFound, "room_id is required")
+		return nil
+	}
+
+	var (
+		requesterUID int64
+		matchID      string
+		redUID       int64
+		blackUID     int64
+		errCode      int32
+		errMsg       string
+	)
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	switch {
+	case !ok || cur == nil:
+		errCode, errMsg = ErrRoomNotFound, "room not found"
+	case sess.UID() != cur.redUID && sess.UID() != cur.blackUID:
+		errCode, errMsg = ErrUnauthorized, "player not in room"
+	case cur.inLobby || cur.postGame:
+		errCode, errMsg = ErrGameAlreadyOver, "game is not in playing state"
+	case cur.pendingDrawUID == 0:
+		errCode, errMsg = ErrInvalidParam, "当前没有待处理的和棋请求"
+	case cur.pendingDrawUID == sess.UID():
+		errCode, errMsg = ErrInvalidParam, "不能回应自己发起的和棋请求"
+	default:
+		requesterUID = cur.pendingDrawUID
+		matchID = cur.matchID
+		redUID = cur.redUID
+		blackUID = cur.blackUID
+		cur.pendingDrawUID = 0
+	}
+	s.roomMu.Unlock()
+
+	if errCode != 0 {
+		s.sendError(sess, CmdDrawOfferResp, seq, errCode, errMsg)
+		return nil
+	}
+
+	if closeFrame, mErr := MarshalEnvelope(CmdDrawOfferNotify, 0, ErrOK, "", DrawOfferNotify{
+		RoomID: roomID,
+		Active: false,
+	}); mErr == nil {
+		_ = sess.Send(closeFrame)
+	}
+
+	if !req.Accept {
+		if reqFrame, mErr := MarshalEnvelope(CmdDrawOfferResp, 0, ErrOK, "", DrawOfferResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "对手拒绝了和棋请求",
+		}); mErr == nil {
+			s.hub.SendTo(requesterUID, reqFrame)
+		}
+		if selfFrame, mErr := MarshalEnvelope(CmdDrawOfferResp, seq, ErrOK, "", DrawOfferResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "已拒绝和棋请求",
+		}); mErr == nil {
+			_ = sess.Send(selfFrame)
+		}
+		return nil
+	}
+
+	// 保存终局棋盘快照供赛后刷新查看，并立即移除 C++ 房间以停止计时器。
+	if finalSnap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && finalSnap != nil {
+		finalSnap.State = rpc.RoomStateFinished
+		finalSnap.Winner = rpc.SideNone
+		finalSnap.GameOverReason = rpc.GameOverDrawAgreed
+		s.roomMu.Lock()
+		if cur, exists := s.rooms[roomID]; exists && cur != nil {
+			cur.postGameSnap = finalSnap
+		}
+		s.roomMu.Unlock()
+	}
+	s.removeBattleRoom(roomID)
+
+	if reqFrame, mErr := MarshalEnvelope(CmdDrawOfferResp, 0, ErrOK, "", DrawOfferResp{
+		RoomID:   roomID,
+		Accepted: true,
+		Message:  "双方同意和棋",
+	}); mErr == nil {
+		s.hub.SendTo(requesterUID, reqFrame)
+	}
+	if selfFrame, mErr := MarshalEnvelope(CmdDrawOfferResp, seq, ErrOK, "", DrawOfferResp{
+		RoomID:   roomID,
+		Accepted: true,
+		Message:  "双方同意和棋",
+	}); mErr == nil {
+		_ = sess.Send(selfFrame)
+	}
+
+	s.emitGameOver(rpc.GameOverInfo{
+		RoomID:   roomID,
+		MatchID:  matchID,
+		RedUID:   redUID,
+		BlackUID: blackUID,
+		Winner:   rpc.SideNone,
+		Reason:   rpc.GameOverDrawAgreed,
+	})
 	return nil
 }
 
@@ -3182,6 +3743,7 @@ func (s *Server) consumeBattleEvents() {
 }
 
 func (s *Server) emitGameOver(info rpc.GameOverInfo) {
+	s.clearPendingPvPRequests(info.RoomID)
 	meta := s.getRoomBinding(info.RoomID)
 	if info.MatchID == "" && meta != nil {
 		info.MatchID = meta.matchID

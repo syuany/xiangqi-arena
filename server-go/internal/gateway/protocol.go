@@ -97,6 +97,16 @@ const (
 	CmdRoomLobbyNotify uint32 = 324
 	// CmdPeerPresenceNotify 实时推送同房间对手的在线/掉线状态变更。
 	CmdPeerPresenceNotify uint32 = 325
+	// CmdDrawOfferNotify PVP 模式下向对手推送和棋请求或取消通知。
+	CmdDrawOfferNotify uint32 = 326
+	// CmdDrawReplyReq PVP 模式下对手回应和棋请求（同意/拒绝）。
+	CmdDrawReplyReq uint32 = 327
+	// CmdUndoOfferNotify PVP 模式下向对手推送悔棋请求或取消通知。
+	CmdUndoOfferNotify uint32 = 328
+	// CmdUndoReplyReq PVP 模式下对手回应悔棋请求（同意/拒绝）。
+	CmdUndoReplyReq uint32 = 329
+	// CmdUndoResp PVP 模式下返回悔棋请求状态与对手回应结果。
+	CmdUndoResp uint32 = 330
 
 	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
 	CmdShopListReq uint32 = 401
@@ -417,10 +427,48 @@ type DrawOfferReq struct {
 	RoomID string `json:"room_id,omitempty"`
 }
 
-// DrawOfferResp 表示 AI 评估后的和棋响应。
+// DrawOfferResp 表示和棋请求状态或评估/回应结果。
 type DrawOfferResp struct {
 	RoomID   string `json:"room_id"`
 	Accepted bool   `json:"accepted"`
+	Pending  bool   `json:"pending,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
+// DrawOfferNotify 表示 PVP 模式下向对手推送的和棋请求通知（active=false 表示取消/关闭弹窗）。
+type DrawOfferNotify struct {
+	RoomID       string `json:"room_id"`
+	FromUID      int64  `json:"from_uid,omitempty"`
+	FromNickname string `json:"from_nickname,omitempty"`
+	Active       bool   `json:"active"`
+}
+
+// DrawReplyReq 表示 PVP 模式下对手回应和棋请求。
+type DrawReplyReq struct {
+	RoomID string `json:"room_id,omitempty"`
+	Accept bool   `json:"accept"`
+}
+
+// UndoOfferNotify 表示 PVP 模式下向对手推送的悔棋请求通知（active=false 表示取消/关闭弹窗）。
+type UndoOfferNotify struct {
+	RoomID       string `json:"room_id"`
+	FromUID      int64  `json:"from_uid,omitempty"`
+	FromNickname string `json:"from_nickname,omitempty"`
+	Steps        int32  `json:"steps,omitempty"`
+	Active       bool   `json:"active"`
+}
+
+// UndoReplyReq 表示 PVP 模式下对手回应悔棋请求。
+type UndoReplyReq struct {
+	RoomID string `json:"room_id,omitempty"`
+	Accept bool   `json:"accept"`
+}
+
+// UndoResp 表示 PVP 模式下悔棋请求的状态或对手回应结果。
+type UndoResp struct {
+	RoomID   string `json:"room_id"`
+	Accepted bool   `json:"accepted"`
+	Pending  bool   `json:"pending,omitempty"`
 	Message  string `json:"message,omitempty"`
 }
 

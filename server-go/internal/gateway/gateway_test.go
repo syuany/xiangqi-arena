@@ -3659,3 +3659,307 @@ func TestGatewayRealTimePeerPresenceOnDisconnectAndReconnect(t *testing.T) {
 		t.Fatalf("unexpected reconnect presence payload: %+v", onEv)
 	}
 }
+
+func TestGatewayPVPDrawOfferAcceptAndDecline(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	startPVPMatch := func(t *testing.T, redNick, blackNick string) (*websocket.Conn, *websocket.Conn, string) {
+		t.Helper()
+		rc, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial red: %v", err)
+		}
+		bc, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial black: %v", err)
+		}
+		_ = wsSendAndRead(t, rc, CmdLoginReq, 1, LoginReq{Nickname: redNick})
+		_ = wsSendAndRead(t, bc, CmdLoginReq, 1, LoginReq{Nickname: blackNick})
+
+		createEnv := wsSendAndRead(t, rc, CmdRoomCreateReq, 2, RoomCreateReq{RequireReady: true})
+		var snap rpc.RoomSnapshot
+		_ = json.Unmarshal(createEnv.Payload, &snap)
+		_ = wsReadEnv(t, rc) // RoomLobbyNotify(pregame)
+
+		_ = wsSendAndRead(t, bc, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: snap.RoomID})
+		_ = wsReadEnv(t, bc) // RoomLobbyNotify
+		_ = wsReadEnv(t, rc) // Snapshot
+		_ = wsReadEnv(t, rc) // RoomLobbyNotify
+
+		_ = wsSendAndRead(t, rc, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: snap.RoomID, Ready: true})
+		_ = wsReadEnv(t, bc)
+		_ = wsSendAndRead(t, bc, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: snap.RoomID, Ready: true}) // Snapshot(playing)
+		_ = wsReadEnv(t, bc)                                                                         // RoomLobbyNotify(playing)
+		_ = wsReadEnv(t, rc)                                                                         // Snapshot(playing)
+		_ = wsReadEnv(t, rc)                                                                         // RoomLobbyNotify(playing)
+		return rc, bc, snap.RoomID
+	}
+
+	// 1. 拒绝和棋流程
+	red1, black1, room1 := startPVPMatch(t, "DrawDeclineRed", "DrawDeclineBlack")
+	defer func() { _ = red1.Close() }()
+	defer func() { _ = black1.Close() }()
+
+	offerResp := wsSendAndRead(t, red1, CmdDrawOfferReq, 10, DrawOfferReq{RoomID: room1})
+	var pendingResp DrawOfferResp
+	_ = json.Unmarshal(offerResp.Payload, &pendingResp)
+	if offerResp.Cmd != CmdDrawOfferResp || offerResp.Code != ErrOK || !pendingResp.Pending {
+		t.Fatalf("expected pending DrawOfferResp, got %+v (%+v)", offerResp, pendingResp)
+	}
+	notifyEnv := wsReadEnv(t, black1)
+	var drawNotify DrawOfferNotify
+	_ = json.Unmarshal(notifyEnv.Payload, &drawNotify)
+	if notifyEnv.Cmd != CmdDrawOfferNotify || !drawNotify.Active || drawNotify.RoomID != room1 {
+		t.Fatalf("expected active DrawOfferNotify for opponent, got %+v (%+v)", notifyEnv, drawNotify)
+	}
+
+	// 对手拒绝
+	_ = wsSendAndRead(t, black1, CmdDrawReplyReq, 11, DrawReplyReq{RoomID: room1, Accept: false})
+	_ = wsReadEnv(t, black1) // DrawOfferResp(accepted=false)
+	redDeclinedEnv := wsReadEnv(t, red1)
+	var redDeclined DrawOfferResp
+	_ = json.Unmarshal(redDeclinedEnv.Payload, &redDeclined)
+	if redDeclinedEnv.Cmd != CmdDrawOfferResp || redDeclined.Accepted || redDeclined.Pending {
+		t.Fatalf("expected declined DrawOfferResp for requester, got %+v (%+v)", redDeclinedEnv, redDeclined)
+	}
+
+	// 2. 同意和棋流程 -> 结算和棋并进入 postgame
+	red2, black2, room2 := startPVPMatch(t, "DrawAcceptRed", "DrawAcceptBlack")
+	defer func() { _ = red2.Close() }()
+	defer func() { _ = black2.Close() }()
+
+	_ = wsSendAndRead(t, red2, CmdDrawOfferReq, 10, DrawOfferReq{RoomID: room2})
+	_ = wsReadEnv(t, black2) // DrawOfferNotify(active=true)
+
+	replyFrame, _ := MarshalEnvelope(CmdDrawReplyReq, 11, ErrOK, "", DrawReplyReq{RoomID: room2, Accept: true})
+	_ = black2.WriteMessage(websocket.TextMessage, replyFrame)
+
+	var gotOver GameOverNotify
+	var gotPostLobby RoomLobbyNotify
+	for i := 0; i < 4; i++ {
+		ev := wsReadEnv(t, black2)
+		switch ev.Cmd {
+		case CmdGameOverNotify:
+			_ = json.Unmarshal(ev.Payload, &gotOver)
+		case CmdRoomLobbyNotify:
+			_ = json.Unmarshal(ev.Payload, &gotPostLobby)
+		}
+	}
+	if gotOver.RoomID != room2 || gotOver.Winner != rpc.SideNone || gotOver.Reason != rpc.GameOverDrawAgreed {
+		t.Fatalf("expected agreed draw GameOverNotify, got %+v", gotOver)
+	}
+	if gotPostLobby.Phase != "postgame" {
+		t.Fatalf("expected postgame RoomLobbyNotify after draw, got %+v", gotPostLobby)
+	}
+}
+
+func TestGatewayPVPUndoRequestAcceptAndDecline(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	redConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial red: %v", err)
+	}
+	defer func() { _ = redConn.Close() }()
+	blackConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial black: %v", err)
+	}
+	defer func() { _ = blackConn.Close() }()
+
+	_ = wsSendAndRead(t, redConn, CmdLoginReq, 1, LoginReq{Nickname: "UndoRed"})
+	_ = wsSendAndRead(t, blackConn, CmdLoginReq, 1, LoginReq{Nickname: "UndoBlack"})
+
+	createEnv := wsSendAndRead(t, redConn, CmdRoomCreateReq, 2, RoomCreateReq{RequireReady: true})
+	var snap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &snap)
+	roomID := snap.RoomID
+	_ = wsReadEnv(t, redConn) // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: roomID})
+	_ = wsReadEnv(t, blackConn) // RoomLobbyNotify
+	_ = wsReadEnv(t, redConn)   // Snapshot
+	_ = wsReadEnv(t, redConn)   // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, redConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, blackConn)
+	_ = wsSendAndRead(t, blackConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, blackConn) // RoomLobbyNotify
+	_ = wsReadEnv(t, redConn)   // Snapshot
+	_ = wsReadEnv(t, redConn)   // RoomLobbyNotify
+
+	// 1. 红方先走 1 步（move_count=1，此时轮到黑方）
+	_ = wsSendAndRead(t, redConn, CmdMoveReq, 4, MoveReq{
+		RoomID: roomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	_ = wsReadEnv(t, blackConn) // MoveBroadcast
+
+	// 红方请求悔棋（应回退 1 步）-> 黑方拒绝
+	undoPendingEnv := wsSendAndRead(t, redConn, CmdUndoReq, 5, UndoReq{RoomID: roomID})
+	var undoPending UndoResp
+	_ = json.Unmarshal(undoPendingEnv.Payload, &undoPending)
+	if undoPendingEnv.Cmd != CmdUndoResp || undoPendingEnv.Code != ErrOK || !undoPending.Pending {
+		t.Fatalf("expected pending UndoResp, got %+v (%+v)", undoPendingEnv, undoPending)
+	}
+	undoNotifyEnv := wsReadEnv(t, blackConn)
+	var undoNotify UndoOfferNotify
+	_ = json.Unmarshal(undoNotifyEnv.Payload, &undoNotify)
+	if undoNotifyEnv.Cmd != CmdUndoOfferNotify || !undoNotify.Active || undoNotify.Steps != 1 {
+		t.Fatalf("expected UndoOfferNotify(steps=1), got %+v (%+v)", undoNotifyEnv, undoNotify)
+	}
+
+	_ = wsSendAndRead(t, blackConn, CmdUndoReplyReq, 6, UndoReplyReq{RoomID: roomID, Accept: false})
+	_ = wsReadEnv(t, blackConn) // UndoResp(accepted=false)
+	redDeclinedEnv := wsReadEnv(t, redConn)
+	var redDeclined UndoResp
+	_ = json.Unmarshal(redDeclinedEnv.Payload, &redDeclined)
+	if redDeclinedEnv.Cmd != CmdUndoResp || redDeclined.Accepted || redDeclined.Pending {
+		t.Fatalf("expected declined UndoResp for red, got %+v (%+v)", redDeclinedEnv, redDeclined)
+	}
+
+	// 2. 黑方走 1 步（move_count=2，轮回红方）-> 红方请求悔棋（应回退 2 步）-> 黑方同意
+	_ = wsSendAndRead(t, blackConn, CmdMoveReq, 7, MoveReq{
+		RoomID: roomID,
+		From:   rpc.Position{Row: 3, Col: 0},
+		To:     rpc.Position{Row: 4, Col: 0},
+	})
+	_ = wsReadEnv(t, redConn) // MoveBroadcast
+
+	_ = wsSendAndRead(t, redConn, CmdUndoReq, 8, UndoReq{RoomID: roomID})
+	undoNotify2Env := wsReadEnv(t, blackConn)
+	var undoNotify2 UndoOfferNotify
+	_ = json.Unmarshal(undoNotify2Env.Payload, &undoNotify2)
+	if undoNotify2Env.Cmd != CmdUndoOfferNotify || !undoNotify2.Active || undoNotify2.Steps != 2 {
+		t.Fatalf("expected UndoOfferNotify(steps=2), got %+v (%+v)", undoNotify2Env, undoNotify2)
+	}
+
+	acceptFrame, _ := MarshalEnvelope(CmdUndoReplyReq, 9, ErrOK, "", UndoReplyReq{RoomID: roomID, Accept: true})
+	_ = blackConn.WriteMessage(websocket.TextMessage, acceptFrame)
+
+	var redAfterSnap rpc.RoomSnapshot
+	var redAccepted UndoResp
+	for i := 0; i < 2; i++ {
+		ev := wsReadEnv(t, redConn)
+		switch ev.Cmd {
+		case CmdRoomSnapshotNotify:
+			_ = json.Unmarshal(ev.Payload, &redAfterSnap)
+		case CmdUndoResp:
+			_ = json.Unmarshal(ev.Payload, &redAccepted)
+		}
+	}
+	if redAfterSnap.MoveCount != 0 || redAfterSnap.CurrentTurn != rpc.SideRed {
+		t.Fatalf("expected red snapshot rolled back to move_count=0 red turn, got %+v", redAfterSnap)
+	}
+	if !redAccepted.Accepted {
+		t.Fatalf("expected red UndoResp accepted=true, got %+v", redAccepted)
+	}
+}
+
+func TestGatewayPVPDisconnectCancelsPendingDrawAndUndo(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	redConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial red: %v", err)
+	}
+	defer func() { _ = redConn.Close() }()
+	blackConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial black: %v", err)
+	}
+
+	_ = wsSendAndRead(t, redConn, CmdLoginReq, 1, LoginReq{Nickname: "DiscReqRed"})
+	_ = wsSendAndRead(t, blackConn, CmdLoginReq, 1, LoginReq{Nickname: "DiscReqBlack"})
+
+	createEnv := wsSendAndRead(t, redConn, CmdRoomCreateReq, 2, RoomCreateReq{RequireReady: true})
+	var snap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &snap)
+	roomID := snap.RoomID
+	_ = wsReadEnv(t, redConn) // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: roomID})
+	_ = wsReadEnv(t, blackConn) // RoomLobbyNotify
+	_ = wsReadEnv(t, redConn)   // Snapshot
+	_ = wsReadEnv(t, redConn)   // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, redConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, blackConn)
+	_ = wsSendAndRead(t, blackConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, blackConn) // RoomLobbyNotify
+	_ = wsReadEnv(t, redConn)   // Snapshot
+	_ = wsReadEnv(t, redConn)   // RoomLobbyNotify
+
+	// 红方走一步，发起和棋和悔棋请求
+	_ = wsSendAndRead(t, redConn, CmdMoveReq, 4, MoveReq{
+		RoomID: roomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	_ = wsReadEnv(t, blackConn) // MoveBroadcast
+
+	_ = wsSendAndRead(t, redConn, CmdDrawOfferReq, 5, DrawOfferReq{RoomID: roomID})
+	_ = wsReadEnv(t, blackConn) // DrawOfferNotify(active=true)
+	_ = wsSendAndRead(t, redConn, CmdUndoReq, 6, UndoReq{RoomID: roomID})
+	_ = wsReadEnv(t, blackConn) // UndoOfferNotify(active=true)
+
+	// 黑方掉线 -> 红方应立即收到和棋取消、悔棋取消及对手离线通知
+	_ = blackConn.Close()
+	var gotDrawCancel, gotUndoCancel, gotPeerOffline bool
+	for i := 0; i < 3; i++ {
+		ev := wsReadEnv(t, redConn)
+		switch ev.Cmd {
+		case CmdDrawOfferResp:
+			var r DrawOfferResp
+			_ = json.Unmarshal(ev.Payload, &r)
+			if !r.Accepted && !r.Pending && strings.Contains(r.Message, "掉线") {
+				gotDrawCancel = true
+			}
+		case CmdUndoResp:
+			var r UndoResp
+			_ = json.Unmarshal(ev.Payload, &r)
+			if !r.Accepted && !r.Pending && strings.Contains(r.Message, "掉线") {
+				gotUndoCancel = true
+			}
+		case CmdPeerPresenceNotify:
+			var p PeerPresenceNotify
+			_ = json.Unmarshal(ev.Payload, &p)
+			if !p.Online {
+				gotPeerOffline = true
+			}
+		}
+	}
+	if !gotDrawCancel || !gotUndoCancel || !gotPeerOffline {
+		t.Fatalf("expected disconnect cancel notifications: draw=%v undo=%v offline=%v",
+			gotDrawCancel, gotUndoCancel, gotPeerOffline)
+	}
+	b := gw.getRoomBinding(roomID)
+	if b == nil || b.pendingDrawUID != 0 || b.pendingUndoUID != 0 {
+		t.Fatalf("expected pending requests cleared on disconnect, got %+v", b)
+	}
+}

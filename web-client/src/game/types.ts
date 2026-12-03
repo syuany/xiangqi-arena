@@ -49,6 +49,11 @@ export const CmdId = {
   ROOM_CONFIG_REQ: 323,
   ROOM_LOBBY_NOTIFY: 324,
   PEER_PRESENCE_NOTIFY: 325,
+  DRAW_OFFER_NOTIFY: 326,
+  DRAW_REPLY_REQ: 327,
+  UNDO_OFFER_NOTIFY: 328,
+  UNDO_REPLY_REQ: 329,
+  UNDO_RESP: 330,
   SHOP_LIST_REQ: 401,
   SHOP_LIST_RESP: 402,
   SHOP_BUY_REQ: 403,
@@ -435,10 +440,36 @@ export interface HintResp {
   winrate_estimate: number;
 }
 
-/** AI draw offer evaluation response. */
+/** Draw offer status or AI/opponent evaluation response. */
 export interface DrawOfferResp {
   room_id: string;
   accepted: boolean;
+  pending?: boolean;
+  message?: string;
+}
+
+/** Real-time PVP draw offer notification pushed to the opponent. */
+export interface DrawOfferNotify {
+  room_id: string;
+  from_uid?: number;
+  from_nickname?: string;
+  active: boolean;
+}
+
+/** Real-time PVP undo request notification pushed to the opponent. */
+export interface UndoOfferNotify {
+  room_id: string;
+  from_uid?: number;
+  from_nickname?: string;
+  steps?: number;
+  active: boolean;
+}
+
+/** PVP undo request status or opponent reply response. */
+export interface UndoResp {
+  room_id: string;
+  accepted: boolean;
+  pending?: boolean;
   message?: string;
 }
 
