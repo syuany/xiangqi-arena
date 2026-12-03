@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AuthView, { type AuthViewMode } from './components/AuthView.vue';
+import BattleSidebar from './components/BattleSidebar.vue';
 import ComingSoonView from './components/ComingSoonView.vue';
 import HomeView from './components/HomeView.vue';
 import JieqiLobbyView from './components/JieqiLobbyView.vue';
 import LeaderboardDrawer from './components/LeaderboardDrawer.vue';
 import NavBar from './components/NavBar.vue';
 import ReplayDrawer from './components/ReplayDrawer.vue';
+import RoomChatPopover from './components/RoomChatPopover.vue';
 import RoomDialogs from './components/RoomDialogs.vue';
 import ShopBackpackDrawer from './components/ShopBackpackDrawer.vue';
 import WallpaperContextMenu from './components/WallpaperContextMenu.vue';
@@ -437,40 +439,12 @@ const manualFlip = ref(false);
 const lastSettlement = ref<GameOverNotify | null>(null);
 
 const chatInput = ref('');
-const chatInputRef = ref<HTMLInputElement | null>(null);
-const chatFeedRef = ref<HTMLElement | null>(null);
 const chatPopoverOpen = ref(false);
-const chatPopoverWrapRef = ref<HTMLElement | null>(null);
+const roomChatRef = ref<InstanceType<typeof RoomChatPopover> | null>(null);
 const unreadChatCount = ref(0);
 const roomMessages = ref<ChatBroadcast[]>([]);
 
-const MAX_CHAT_BADGE_COUNT = 99;
 const WALLPAPER_INFINITE_SCROLL_THRESHOLD_PX = 160;
-
-type EmojiPickerTab = 'emoji' | 'phrases';
-const MAX_CHAT_INPUT_LENGTH = 200;
-const CHAT_EMOJIS: readonly string[] = [
-  '😊', '😂', '🤣', '😅', '😉', '😎', '🤔',
-  '😮', '😱', '😭', '😤', '🥳', '🤝', '👏',
-  '👍', '🙏', '💪', '🔥', '⚔️', '🏆', '🎯',
-  '🍵', '☕', '🎉', '💯', '❤️', '✨', '👀',
-];
-const CHAT_QUICK_PHRASES: readonly string[] = [
-  '好棋！👏',
-  '手滑了 😅',
-  '请多指教 🙏',
-  '喝杯茶冷静一下 🍵',
-  '将军！⚔️',
-  '承让承让 🤝',
-  '思考中… 🤔',
-  '绝妙一手 🔥',
-  '再来一局！🏆',
-  '棋逢对手 😎',
-];
-
-const emojiPickerOpen = ref(false);
-const emojiPickerTab = ref<EmojiPickerTab>('emoji');
-const emojiPickerWrapRef = ref<HTMLElement | null>(null);
 
 const WALLPAPER_MENU_WIDTH_PX = 196;
 const WALLPAPER_MENU_HEIGHT_PX = 196;
@@ -1119,27 +1093,6 @@ function handleStageContextMenu(ev: MouseEvent): void {
   };
 }
 
-function toggleEmojiPicker(): void {
-  if (!loggedIn.value || !hasActiveRoom.value) return;
-  emojiPickerOpen.value = !emojiPickerOpen.value;
-}
-
-function insertChatEmoji(token: string, closeAfter: boolean): void {
-  if (!loggedIn.value || !hasActiveRoom.value) return;
-  const nextValue = `${chatInput.value}${token}`;
-  if (nextValue.length > MAX_CHAT_INPUT_LENGTH) {
-    showToast(`消息长度不能超过 ${MAX_CHAT_INPUT_LENGTH} 字`);
-    return;
-  }
-  chatInput.value = nextValue;
-  if (closeAfter) {
-    emojiPickerOpen.value = false;
-  }
-  void nextTick(() => {
-    chatInputRef.value?.focus();
-  });
-}
-
 const leaderboardEntries = ref<LeaderboardEntry[]>([]);
 const selfRank = ref<number>(0);
 
@@ -1270,8 +1223,8 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (wallpaperGalleryOpen.value) {
       closeWallpaperGallery();
     }
-    if (emojiPickerOpen.value) {
-      emojiPickerOpen.value = false;
+    if (roomChatRef.value?.isEmojiPickerOpen()) {
+      roomChatRef.value.closeEmojiPicker();
     }
     if (navBarRef.value?.isAccountPopoverOpen()) {
       closeAccountPopover();
@@ -1281,7 +1234,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
     if (chatPopoverOpen.value) {
       chatPopoverOpen.value = false;
-      emojiPickerOpen.value = false;
+      roomChatRef.value?.closeEmojiPicker();
     }
     if (isFullscreen.value) {
       exitFullscreen();
@@ -1297,13 +1250,9 @@ function handleDocumentPointerDown(ev: PointerEvent): void {
       wallpaperContextMenu.value.open = false;
     }
   }
-  if (emojiPickerOpen.value) {
-    if (
-      !emojiPickerWrapRef.value ||
-      !target ||
-      !emojiPickerWrapRef.value.contains(target)
-    ) {
-      emojiPickerOpen.value = false;
+  if (roomChatRef.value?.isEmojiPickerOpen()) {
+    if (!roomChatRef.value.containsEmojiTarget(target)) {
+      roomChatRef.value.closeEmojiPicker();
     }
   }
   if (navBarRef.value?.isAccountPopoverOpen()) {
@@ -1321,13 +1270,9 @@ function handleDocumentPointerDown(ev: PointerEvent): void {
     }
   }
   if (chatPopoverOpen.value) {
-    if (
-      !chatPopoverWrapRef.value ||
-      !target ||
-      !chatPopoverWrapRef.value.contains(target)
-    ) {
+    if (!roomChatRef.value?.containsTarget(target)) {
       chatPopoverOpen.value = false;
-      emojiPickerOpen.value = false;
+      roomChatRef.value?.closeEmojiPicker();
     }
   }
 }
@@ -1823,7 +1768,6 @@ function toggleAiSkinPicker(): void {
   showAiSkinPicker.value = !showAiSkinPicker.value;
   if (showAiSkinPicker.value) {
     chatPopoverOpen.value = false;
-    emojiPickerOpen.value = false;
   }
   if (showAiSkinPicker.value && loggedIn.value && shopItems.value.length === 0) {
     requestShopList();
@@ -1831,12 +1775,7 @@ function toggleAiSkinPicker(): void {
 }
 
 function scrollChatFeedToBottom(): void {
-  void nextTick(() => {
-    const el = chatFeedRef.value;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  });
+  roomChatRef.value?.scrollToBottom();
 }
 
 function toggleChatPopover(): void {
@@ -1845,8 +1784,6 @@ function toggleChatPopover(): void {
     unreadChatCount.value = 0;
     showAiSkinPicker.value = false;
     scrollChatFeedToBottom();
-  } else {
-    emojiPickerOpen.value = false;
   }
 }
 
@@ -1930,16 +1867,6 @@ function formatMs(ms: number): string {
   const minutes = Math.floor(clamped / SECONDS_PER_MINUTE);
   const seconds = clamped % SECONDS_PER_MINUTE;
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
-}
-
-function formatTimeMs(tsMs: number): string {
-  const date = new Date(tsMs);
-  if (Number.isNaN(date.getTime())) {
-    return '--:--';
-  }
-  const hours = String(date.getHours()).padStart(2, '0');
-  const minutes = String(date.getMinutes()).padStart(2, '0');
-  return `${hours}:${minutes}`;
 }
 
 function chatMessageKey(msg: ChatBroadcast): string {
@@ -3612,7 +3539,6 @@ function navigateToView(view: Exclude<AppView, 'game'>): void {
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
   chatPopoverOpen.value = false;
-  emojiPickerOpen.value = false;
   if (isFullscreen.value) {
     exitFullscreen();
   }
@@ -4006,24 +3932,6 @@ async function checkAppVersion(): Promise<void> {
   }
 }
 
-function getChatSenderAvatar(msg: ChatBroadcast): string {
-  const snap = snapshot.value;
-  if (snap) {
-    if (msg.sender_uid === snap.red_player.uid) {
-      const custom = getCustomAvatarUrl(
-        snap.red_player.avatar_id || pvpLobbyState.value?.red_avatar || '',
-      );
-      if (custom) return custom;
-    } else if (msg.sender_uid === snap.black_player.uid) {
-      const custom = getCustomAvatarUrl(
-        snap.black_player.avatar_id || pvpLobbyState.value?.black_avatar || '',
-      );
-      if (custom) return custom;
-    }
-  }
-  return getIdenticonDataUrl(msg.sender_uid || msg.sender_nickname);
-}
-
 function handleVisibilityChange(): void {
   if (document.visibilityState === 'visible') {
     void checkAppVersion();
@@ -4212,12 +4120,6 @@ function handleSendChat(): void {
     content,
   });
   chatInput.value = '';
-}
-
-function isBotChatSender(msg: ChatBroadcast): boolean {
-  return (
-    msg.sender_uid < 0 || (isPvERoom.value && msg.sender_uid !== myUid.value)
-  );
 }
 
 function handleUploadAvatar(dataUrl: string): void {
@@ -6049,194 +5951,26 @@ onBeforeUnmount(() => {
             <span>{{ isFullscreen ? '退出' : '全屏' }}</span>
           </button>
 
-          <div ref="chatPopoverWrapRef" class="chat-popover-wrap">
-            <button
-              class="tool-btn chat-tool-btn"
-              :class="{ active: chatPopoverOpen }"
-              type="button"
-              title="房间聊天"
-              :aria-expanded="chatPopoverOpen"
-              @click="toggleChatPopover"
-            >
-              <span class="chat-btn-icon-wrap">
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path
-                    d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"
-                  />
-                </svg>
-                <span
-                  v-if="unreadChatCount > 0"
-                  class="chat-unread-badge"
-                  :aria-label="`${unreadChatCount} 条未读消息`"
-                >
-                  {{
-                    unreadChatCount > MAX_CHAT_BADGE_COUNT
-                      ? `${MAX_CHAT_BADGE_COUNT}+`
-                      : unreadChatCount
-                  }}
-                </span>
-              </span>
-              <span>聊天</span>
-            </button>
-
-            <Transition name="chat-pop">
-              <div
-                v-if="chatPopoverOpen"
-                class="chat-popover"
-                role="dialog"
-                aria-label="房间聊天"
-              >
-                <div class="chat-popover-header">
-                  <span>房间聊天</span>
-                  <button
-                    class="ai-skin-close"
-                    type="button"
-                    aria-label="关闭聊天"
-                    @click="toggleChatPopover"
-                  >
-                    ×
-                  </button>
-                </div>
-
-                <div class="chat-popover-body">
-                  <div v-if="!hasActiveRoom" class="chat-empty-state">
-                    进入对局房间后即可与对手聊天
-                  </div>
-                  <ul v-else ref="chatFeedRef" class="chat-feed">
-                    <li v-if="!roomMessages.length" class="empty-cell">
-                      暂无房间消息，打个招呼吧
-                    </li>
-                    <li
-                      v-for="(msg, idx) in roomMessages"
-                      :key="`${msg.sent_at_ms}-${idx}`"
-                      class="chat-msg-row"
-                      :class="{ 'is-self': msg.sender_uid === myUid }"
-                    >
-                      <div class="chat-avatar">
-                        <img
-                          v-if="isBotChatSender(msg)"
-                          :src="AI_AVATAR_URL"
-                          :alt="msg.sender_nickname"
-                          class="chat-avatar-img"
-                        />
-                        <img
-                          v-else-if="msg.sender_uid === myUid"
-                          :src="myAvatarSrc"
-                          :alt="msg.sender_nickname"
-                          class="chat-avatar-img"
-                        />
-                        <img
-                          v-else
-                          :src="getChatSenderAvatar(msg)"
-                          :alt="msg.sender_nickname"
-                          class="chat-avatar-img"
-                        />
-                      </div>
-                      <div class="chat-bubble-col">
-                        <div class="chat-sender-meta">
-                          <span class="chat-sender-name">{{ msg.sender_nickname }}</span>
-                          <span class="chat-meta">{{ formatTimeMs(msg.sent_at_ms) }}</span>
-                        </div>
-                        <div class="chat-bubble">{{ msg.content }}</div>
-                      </div>
-                    </li>
-                  </ul>
-
-                  <div ref="emojiPickerWrapRef" class="chat-compose">
-                    <Transition name="emoji-pop">
-                      <div
-                        v-if="emojiPickerOpen"
-                        class="emoji-popover"
-                        role="dialog"
-                        aria-label="聊天表情与快捷短语"
-                      >
-                        <div class="emoji-tabs" role="tablist">
-                          <button
-                            class="emoji-tab-btn"
-                            :class="{ active: emojiPickerTab === 'emoji' }"
-                            type="button"
-                            role="tab"
-                            :aria-selected="emojiPickerTab === 'emoji'"
-                            @click="emojiPickerTab = 'emoji'"
-                          >
-                            常用表情
-                          </button>
-                          <button
-                            class="emoji-tab-btn"
-                            :class="{ active: emojiPickerTab === 'phrases' }"
-                            type="button"
-                            role="tab"
-                            :aria-selected="emojiPickerTab === 'phrases'"
-                            @click="emojiPickerTab = 'phrases'"
-                          >
-                            棋局快捷
-                          </button>
-                        </div>
-                        <div v-if="emojiPickerTab === 'emoji'" class="emoji-grid">
-                          <button
-                            v-for="emoji in CHAT_EMOJIS"
-                            :key="emoji"
-                            class="emoji-cell-btn"
-                            type="button"
-                            @click="insertChatEmoji(emoji, false)"
-                          >
-                            {{ emoji }}
-                          </button>
-                        </div>
-                        <div v-else class="emoji-phrase-list">
-                          <button
-                            v-for="phrase in CHAT_QUICK_PHRASES"
-                            :key="phrase"
-                            class="emoji-phrase-btn"
-                            type="button"
-                            @click="insertChatEmoji(phrase, true)"
-                          >
-                            {{ phrase }}
-                          </button>
-                        </div>
-                      </div>
-                    </Transition>
-
-                    <button
-                      class="emoji-trigger-btn"
-                      :class="{ active: emojiPickerOpen }"
-                      type="button"
-                      title="表情与快捷短语"
-                      aria-label="打开表情与快捷短语"
-                      :aria-expanded="emojiPickerOpen"
-                      :disabled="!loggedIn || !hasActiveRoom"
-                      @click="toggleEmojiPicker"
-                    >
-                      😊
-                    </button>
-                    <input
-                      ref="chatInputRef"
-                      v-model="chatInput"
-                      class="field-input"
-                      :maxlength="MAX_CHAT_INPUT_LENGTH"
-                      :disabled="!loggedIn || !hasActiveRoom"
-                      :placeholder="hasActiveRoom ? '输入消息...' : '进入房间后可发送消息'"
-                      @keyup.enter="handleSendChat"
-                    />
-                    <button
-                      class="solid-btn compact send-btn"
-                      :disabled="!loggedIn || !hasActiveRoom"
-                      @click="handleSendChat"
-                    >
-                      发送
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </Transition>
-          </div>
+          <RoomChatPopover
+            ref="roomChatRef"
+            v-model="chatInput"
+            :open="chatPopoverOpen"
+            :unread-count="unreadChatCount"
+            :has-active-room="hasActiveRoom"
+            :logged-in="loggedIn"
+            :is-pv-e-room="isPvERoom"
+            :my-uid="myUid"
+            :my-avatar-src="myAvatarSrc"
+            :red-uid="snapshot?.red_player.uid ?? 0"
+            :red-avatar-id="snapshot?.red_player.avatar_id || pvpLobbyState?.red_avatar || ''"
+            :black-uid="snapshot?.black_player.uid ?? 0"
+            :black-avatar-id="snapshot?.black_player.avatar_id || pvpLobbyState?.black_avatar || ''"
+            :messages="roomMessages"
+            :has-battle-wallpaper="showBattleWallpaper"
+            @toggle="toggleChatPopover"
+            @send="handleSendChat"
+            @toast="showToast"
+          />
 
           <button
             class="tool-btn"
@@ -6297,132 +6031,14 @@ onBeforeUnmount(() => {
     </main>
 
     <!-- Transparent monochrome vector outer right sidebar -->
-    <nav
+    <BattleSidebar
       v-if="sidebarVisible && !isFullscreen"
-      class="vector-sidebar"
-      aria-label="功能侧栏"
-    >
-      <button
-        class="rail-item"
-        :class="{ active: roomDialogMode === 'create' }"
-        @click="toggleDrawer('create')"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <rect x="4" y="4" width="16" height="16" rx="3" />
-          <line x1="12" y1="8" x2="12" y2="16" />
-          <line x1="8" y1="12" x2="16" y2="12" />
-        </svg>
-        <span>建房</span>
-      </button>
-
-      <button
-        class="rail-item"
-        :class="{ active: roomDialogMode === 'join' }"
-        @click="toggleDrawer('join')"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
-          <polyline points="10 17 15 12 10 7" />
-          <line x1="15" y1="12" x2="3" y2="12" />
-        </svg>
-        <span>进房</span>
-      </button>
-
-      <button
-        class="rail-item"
-        :class="{ active: activeDrawer === 'rank' }"
-        @click="toggleDrawer('rank')"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <rect x="4" y="13" width="4" height="7" rx="1" />
-          <rect x="10" y="6" width="4" height="14" rx="1" />
-          <rect x="16" y="10" width="4" height="10" rx="1" />
-        </svg>
-        <span>排行</span>
-      </button>
-
-      <button
-        class="rail-item"
-        :class="{ active: activeDrawer === 'replay' || Boolean(activeReplay) }"
-        @click="toggleDrawer('replay')"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-          <path d="M3 3v5h5" />
-          <polyline points="12 7 12 12 15.5 14" />
-        </svg>
-        <span>复盘</span>
-      </button>
-
-      <button
-        class="rail-item"
-        :class="{ active: activeDrawer === 'shop' }"
-        @click="toggleDrawer('shop')"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" />
-          <line x1="3" y1="6" x2="21" y2="6" />
-          <path d="M16 10a4 4 0 0 1-8 0" />
-        </svg>
-        <span>商城</span>
-      </button>
-
-      <button
-        class="rail-item"
-        :class="{ active: activeDrawer === 'backpack' }"
-        @click="toggleDrawer('backpack')"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <path d="M9 6V5a3 3 0 0 1 6 0v1" />
-          <rect x="4" y="6" width="16" height="15" rx="3" />
-          <path d="M4 12h16" />
-          <path d="M9 12v3a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-3" />
-        </svg>
-        <span>背包</span>
-      </button>
-    </nav>
+      :room-dialog-mode="roomDialogMode"
+      :active-drawer="activeDrawer"
+      :has-active-replay="Boolean(activeReplay)"
+      :has-battle-wallpaper="showBattleWallpaper"
+      @select="toggleDrawer"
+    />
 
     <!-- Compact centered floating dialogs ("小方框") for Create / Join Room -->
     <RoomDialogs
@@ -7493,94 +7109,6 @@ button:active:not(:disabled) {
   font-weight: 700;
 }
 
-.chat-popover-wrap {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-}
-
-.chat-popover-wrap .tool-btn {
-  width: 100%;
-}
-
-.chat-btn-icon-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.chat-unread-badge {
-  position: absolute;
-  top: -6px;
-  right: -10px;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: #ef4444;
-  color: #ffffff;
-  font-size: 9.5px;
-  font-weight: 700;
-  line-height: 15px;
-  text-align: center;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
-  pointer-events: none;
-}
-
-.chat-popover {
-  position: absolute;
-  left: calc(100% + 10px);
-  top: 50%;
-  transform: translateY(-50%);
-  width: 300px;
-  height: 420px;
-  max-height: 70vh;
-  padding: 10px;
-  border-radius: 12px;
-  background: var(--bg-drawer);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.36);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  z-index: 50;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  box-sizing: border-box;
-}
-
-.chat-popover-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-  padding: 0 2px 4px;
-  border-bottom: 1px solid var(--border-subtle);
-  flex-shrink: 0;
-}
-
-.chat-popover-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.chat-pop-enter-active,
-.chat-pop-leave-active {
-  transition: opacity 0.14s ease, transform 0.14s ease;
-}
-
-.chat-pop-enter-from,
-.chat-pop-leave-to {
-  opacity: 0;
-  transform: translateY(-50%) scale(0.97);
-}
-
 /* Fullscreen focus mode: board + compact bars scale proportionally to fill viewport */
 .app-root.is-fullscreen {
   height: 100vh;
@@ -7636,52 +7164,6 @@ button:active:not(:disabled) {
   border: none;
   box-shadow: none;
   backdrop-filter: none;
-}
-
-/* Transparent monochrome vector outer right sidebar */
-.vector-sidebar {
-  position: fixed;
-  right: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  z-index: 30;
-}
-
-.rail-item {
-  width: 48px;
-  padding: 7px 4px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 3px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--icon-color);
-  font-size: 11px;
-  cursor: pointer;
-  transition: color 0.15s ease, background-color 0.15s ease;
-}
-
-.rail-item svg {
-  width: 20px;
-  height: 20px;
-}
-
-.rail-item:hover {
-  color: var(--icon-hover);
-  background: var(--bg-hover);
-}
-
-.rail-item.active {
-  color: var(--icon-hover);
-  background: var(--bg-active);
 }
 
 /* Translucent floating drawer beside the right sidebar */
@@ -8073,149 +7555,6 @@ button:active:not(:disabled) {
   cursor: not-allowed;
 }
 
-.empty-cell {
-  text-align: center;
-  color: var(--text-muted);
-  padding: 18px 0;
-  font-size: 12px;
-}
-
-.chat-body {
-  height: 100%;
-}
-
-.chat-empty-state {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px 16px;
-  border-radius: 8px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-muted);
-  font-size: 12px;
-  text-align: center;
-}
-
-.chat-feed {
-  flex: 1;
-  list-style: none;
-  margin: 0;
-  padding: 12px 10px;
-  overflow-y: auto;
-  border-radius: 8px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.chat-msg-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.chat-msg-row.is-self {
-  flex-direction: row-reverse;
-}
-
-.chat-avatar {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  overflow: hidden;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-hover);
-  border: 1px solid var(--border-strong);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.chat-avatar-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.chat-bubble-col {
-  max-width: calc(100% - 42px);
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
-}
-
-.chat-msg-row.is-self .chat-bubble-col {
-  align-items: flex-end;
-}
-
-.chat-sender-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.chat-msg-row.is-self .chat-sender-meta {
-  flex-direction: row-reverse;
-}
-
-.chat-sender-name {
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.chat-meta {
-  color: var(--text-muted);
-  font-size: 10px;
-}
-
-.chat-bubble {
-  padding: 7px 11px;
-  border-radius: 10px;
-  border-top-left-radius: 3px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-primary);
-  font-size: 12.5px;
-  line-height: 1.5;
-  word-break: break-word;
-}
-
-.chat-msg-row.is-self .chat-bubble {
-  border-top-left-radius: 10px;
-  border-top-right-radius: 3px;
-  background: var(--bg-active);
-  border-color: var(--border-strong);
-}
-
-.chat-compose {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.chat-compose .field-input {
-  flex: 1;
-  min-width: 0;
-}
-
-.chat-compose .send-btn {
-  height: 34px;
-  padding: 0 12px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
 @media (max-width: 780px) {
   .update-bar {
     flex-wrap: wrap;
@@ -8285,52 +7624,8 @@ button:active:not(:disabled) {
     transform: translateX(-50%);
     width: min(220px, calc(100vw - 24px));
   }
-  .chat-popover {
-    position: fixed;
-    left: 50%;
-    right: auto;
-    top: auto;
-    bottom: 70px;
-    transform: translateX(-50%);
-    width: min(320px, calc(100vw - 24px));
-    height: min(380px, 60vh);
-    max-height: 60vh;
-  }
-  .chat-pop-enter-from,
-  .chat-pop-leave-to {
-    transform: translateX(-50%) scale(0.97);
-  }
   .replay-bar-controls {
     flex-wrap: wrap;
-  }
-  /* Mobile bottom dock for right sidebar */
-  .vector-sidebar {
-    position: fixed;
-    left: 0;
-    right: 0;
-    top: auto;
-    bottom: 0;
-    transform: none;
-    flex-direction: row;
-    justify-content: space-around;
-    align-items: center;
-    gap: 2px;
-    padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
-    background: var(--bg-nav);
-    border-top: 1px solid var(--border-subtle);
-    backdrop-filter: blur(12px);
-    z-index: 35;
-  }
-  .rail-item {
-    flex: 1;
-    width: auto;
-    padding: 5px 2px;
-    font-size: 10px;
-    gap: 2px;
-  }
-  .rail-item svg {
-    width: 18px;
-    height: 18px;
   }
   .side-drawer {
     top: 52px;
@@ -8484,25 +7779,16 @@ button:active:not(:disabled) {
 .app-root.has-battle-wallpaper .replay-bar .ghost-btn,
 .app-root.has-battle-wallpaper .board-toolbar .tool-btn,
 .app-root.has-battle-wallpaper .board-toolbar .diff-pill,
-.app-root.has-battle-wallpaper .board-toolbar .toolbar-group-label,
-.app-root.has-battle-wallpaper .vector-sidebar .rail-item {
+.app-root.has-battle-wallpaper .board-toolbar .toolbar-group-label {
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.78), 0 0 8px rgba(0, 0, 0, 0.45);
 }
 
-.app-root.has-battle-wallpaper .board-toolbar .tool-btn svg,
-.app-root.has-battle-wallpaper .vector-sidebar .rail-item svg {
+.app-root.has-battle-wallpaper .board-toolbar .tool-btn svg {
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
 }
 
 .app-root.has-battle-wallpaper .avatar-circle {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
-}
-
-@media (max-width: 1280px) and (min-width: 781px) {
-  .chat-popover {
-    left: auto;
-    right: calc(100% + 10px);
-  }
 }
 
 .ctx-fade-enter-active,
@@ -8524,144 +7810,6 @@ button:active:not(:disabled) {
 .modal-fade-enter-from,
 .modal-fade-leave-to {
   opacity: 0;
-}
-
-/* Chat Emoji Picker popover */
-.chat-compose {
-  position: relative;
-}
-
-.emoji-trigger-btn {
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
-  font-size: 17px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
-}
-
-.emoji-trigger-btn:hover:not(:disabled),
-.emoji-trigger-btn.active {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.emoji-trigger-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.emoji-popover {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: calc(100% + 8px);
-  z-index: 45;
-  padding: 8px;
-  border-radius: 10px;
-  background: var(--bg-drawer);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.34);
-}
-
-.emoji-tabs {
-  display: flex;
-  gap: 4px;
-  margin-bottom: 8px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.emoji-tab-btn {
-  flex: 1;
-  height: 26px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-
-.emoji-tab-btn.active {
-  background: var(--bg-active);
-  color: var(--text-primary);
-}
-
-.emoji-grid {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 2px;
-}
-
-.emoji-cell-btn {
-  height: 32px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  font-size: 18px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background-color 0.12s ease, transform 0.12s ease;
-}
-
-.emoji-cell-btn:hover {
-  background: var(--bg-hover);
-  transform: scale(1.14);
-}
-
-.emoji-phrase-list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
-  max-height: 176px;
-  overflow-y: auto;
-}
-
-.emoji-phrase-btn {
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
-  color: var(--text-primary);
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  transition: background-color 0.12s ease, border-color 0.12s ease;
-}
-
-.emoji-phrase-btn:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.emoji-pop-enter-active,
-.emoji-pop-leave-active {
-  transition: opacity 0.12s ease, transform 0.12s ease;
-}
-
-.emoji-pop-enter-from,
-.emoji-pop-leave-to {
-  opacity: 0;
-  transform: translateY(6px);
 }
 
 /* Batch L/N: PVP Pre-Game Ready Overlay additions */
