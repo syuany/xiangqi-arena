@@ -2,11 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AuthView, { type AuthViewMode } from './components/AuthView.vue';
 import BattleSidebar from './components/BattleSidebar.vue';
+import BattleToolbar from './components/BattleToolbar.vue';
 import ComingSoonView from './components/ComingSoonView.vue';
 import HomeView from './components/HomeView.vue';
 import JieqiLobbyView from './components/JieqiLobbyView.vue';
 import LeaderboardDrawer from './components/LeaderboardDrawer.vue';
 import NavBar from './components/NavBar.vue';
+import ReplayBar from './components/ReplayBar.vue';
 import ReplayDrawer from './components/ReplayDrawer.vue';
 import RoomChatPopover from './components/RoomChatPopover.vue';
 import RoomDialogs from './components/RoomDialogs.vue';
@@ -28,7 +30,6 @@ import {
   type UndoMoveItem,
   type UndoReviveItem,
   getPieceAssetUrl,
-  getSkinPreviewImageUrl,
 } from './game/boardRenderer';
 import { getIdenticonDataUrl } from './game/identicon';
 import {
@@ -41,7 +42,6 @@ import {
   type SavedReplay,
   type StepAnalysis,
   deleteUserReplay,
-  formatMoveCoord,
   getCustomAvatarUrl,
   loadUserReplays,
   parseImportedReplayJson,
@@ -179,17 +179,6 @@ function emptyPvEStats(): PvEStats {
   };
 }
 
-interface DifficultyOption {
-  value: AiDifficultyValue;
-  label: string;
-}
-
-const AI_DIFFICULTY_OPTIONS: readonly DifficultyOption[] = [
-  { value: AiDifficulty.EASY, label: '入门' },
-  { value: AiDifficulty.MEDIUM, label: '进阶' },
-  { value: AiDifficulty.MASTER, label: '大师' },
-];
-
 const defaultWsUrl = (() => {
   if (typeof window === 'undefined') {
     return 'ws://localhost:8080/ws';
@@ -311,7 +300,7 @@ const selectedAiDifficulty = ref<AiDifficultyValue>(AiDifficulty.MEDIUM);
 const preferredPvESide = ref<SideValue>(Side.RED);
 const pendingUndoRequest = ref(false);
 const showAiSkinPicker = ref(false);
-const aiSkinPickerRef = ref<HTMLElement | null>(null);
+const battleToolbarRef = ref<InstanceType<typeof BattleToolbar> | null>(null);
 const aiPieceSkinId = ref<number>(0);
 const shopCategory = ref<SkinCategoryValue>(SkinCategory.UNSPECIFIED);
 const backpackCategory = ref<SkinCategoryValue>(SkinCategory.PIECE);
@@ -1261,11 +1250,7 @@ function handleDocumentPointerDown(ev: PointerEvent): void {
     }
   }
   if (showAiSkinPicker.value) {
-    if (
-      !aiSkinPickerRef.value ||
-      !target ||
-      !aiSkinPickerRef.value.contains(target)
-    ) {
+    if (!battleToolbarRef.value?.containsAiSkinTarget(target)) {
       showAiSkinPicker.value = false;
     }
   }
@@ -4498,11 +4483,6 @@ function stopBatchAnalysis(): void {
   }
 }
 
-function replayResultLabel(r: SavedReplay): string {
-  if (r.winner === Side.NONE) return '和棋';
-  return r.winner === r.mySide ? '胜' : '负';
-}
-
 function handleBoardClick(ev: MouseEvent): void {
   if (activeReplay.value) return;
   if (!renderer || !snapshot.value) return;
@@ -5527,506 +5507,86 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Compact replay playback bar when reviewing a saved match -->
-          <div v-if="activeReplay" class="replay-bar">
-            <div class="replay-bar-top">
-              <span class="replay-bar-title">
-                复盘 · vs {{ activeReplay.opponentName }}（{{
-                  replayResultLabel(activeReplay)
-                }}）
-              </span>
-              <span class="replay-step-badge">
-                第 {{ replayStepIndex }} / {{ Math.max(0, activeReplay.frames.length - 1) }} 步
-              </span>
-              <button
-                class="ghost-btn compact-exit"
-                type="button"
-                @click="exitReplay"
-              >
-                退出复盘
-              </button>
-            </div>
-            <div class="replay-bar-controls">
-              <button
-                class="ghost-btn"
-                type="button"
-                :disabled="replayStepIndex <= 0"
-                @click="setReplayStep(0, false)"
-              >
-                首步
-              </button>
-              <button
-                class="ghost-btn"
-                type="button"
-                :disabled="replayStepIndex <= 0"
-                @click="setReplayStep(replayStepIndex - 1, true)"
-              >
-                上一步
-              </button>
-              <input
-                type="range"
-                class="replay-slider"
-                :min="0"
-                :max="Math.max(0, activeReplay.frames.length - 1)"
-                :value="replayStepIndex"
-                @input="
-                  setReplayStep(
-                    Number(($event.target as HTMLInputElement).value),
-                    false,
-                  )
-                "
-              />
-              <button
-                class="ghost-btn"
-                type="button"
-                :disabled="replayStepIndex >= activeReplay.frames.length - 1"
-                @click="setReplayStep(replayStepIndex + 1, true)"
-              >
-                下一步
-              </button>
-              <button
-                class="ghost-btn"
-                type="button"
-                :disabled="replayStepIndex >= activeReplay.frames.length - 1"
-                @click="setReplayStep(activeReplay.frames.length - 1, false)"
-              >
-                末步
-              </button>
-            </div>
-            <div class="replay-bar-analysis">
-              <div class="replay-analysis-info">
-                <template v-if="currentReplayAnalysis">
-                  <span>
-                    AI 最优：<strong>{{ formatMoveCoord(currentReplayAnalysis) }}</strong>
-                  </span>
-                  <span>
-                    实际：<strong>{{ formatMoveCoord(currentReplayNextMove) }}</strong>
-                  </span>
-                  <span>
-                    胜率：<strong>{{ Math.round(currentReplayAnalysis.winrateEstimate * 100) }}%</strong>
-                  </span>
-                </template>
-                <span
-                  v-else-if="isBatchAnalyzing && replayStepIndex < replayTotalAnalyzableSteps"
-                  class="replay-analyzing-hint"
-                >
-                  {{
-                    analyzingStepIndex === replayStepIndex
-                      ? '当前步分析中…'
-                      : '等待分析当前步…'
-                  }}
-                </span>
-              </div>
-              <div class="replay-analysis-btns">
-                <button
-                  v-if="!isBatchAnalyzing"
-                  class="solid-btn compact"
-                  type="button"
-                  :disabled="
-                    isAnalyzingStep ||
-                    (replayTotalAnalyzableSteps > 0 &&
-                      replayAnalyzedCount >= replayTotalAnalyzableSteps)
-                  "
-                  @click="analyzeWholeReplay"
-                >
-                  {{
-                    replayTotalAnalyzableSteps > 0 &&
-                    replayAnalyzedCount >= replayTotalAnalyzableSteps
-                      ? '已分析全盘'
-                      : replayAnalyzedCount > 0
-                        ? `继续分析 (${replayAnalyzedCount}/${replayTotalAnalyzableSteps})`
-                        : '分析全局'
-                  }}
-                </button>
-                <button
-                  v-else
-                  class="ghost-btn"
-                  type="button"
-                  @click="stopBatchAnalysis"
-                >
-                  停止分析
-                </button>
-              </div>
-            </div>
-            <div v-if="isBatchAnalyzing" class="replay-analysis-progress">
-              <div class="replay-analysis-progress-meta">
-                <span>后台分析中 {{ replayAnalyzedCount }}/{{ replayTotalAnalyzableSteps }} 步（可自由浏览）</span>
-                <span>{{ replayAnalysisPercent }}%</span>
-              </div>
-              <div
-                class="replay-analysis-progress-track"
-                role="progressbar"
-                :aria-valuenow="replayAnalysisPercent"
-                aria-valuemin="0"
-                aria-valuemax="100"
-              >
-                <div
-                  class="replay-analysis-progress-fill"
-                  :style="{ width: `${replayAnalysisPercent}%` }"
-                />
-              </div>
-            </div>
-          </div>
+          <ReplayBar
+            v-if="activeReplay"
+            :replay="activeReplay"
+            :step-index="replayStepIndex"
+            :current-analysis="currentReplayAnalysis"
+            :current-next-move="currentReplayNextMove"
+            :is-batch-analyzing="isBatchAnalyzing"
+            :is-analyzing-step="isAnalyzingStep"
+            :analyzing-step-index="analyzingStepIndex"
+            :total-analyzable-steps="replayTotalAnalyzableSteps"
+            :analyzed-count="replayAnalyzedCount"
+            :analysis-percent="replayAnalysisPercent"
+            :has-battle-wallpaper="showBattleWallpaper"
+            @exit="exitReplay"
+            @set-step="setReplayStep"
+            @analyze-whole="analyzeWholeReplay"
+            @stop-analysis="stopBatchAnalysis"
+          />
         </div>
 
         <!-- Dedicated minimalist action column flush to the right of the board -->
-        <aside class="board-toolbar" aria-label="对局功能栏">
-          <template v-if="!isPvPRoom">
-            <div class="difficulty-group" role="group" aria-label="难度选择">
-              <span class="toolbar-group-label">难度</span>
-              <button
-                v-for="opt in AI_DIFFICULTY_OPTIONS"
-                :key="opt.value"
-                class="diff-pill"
-                :class="{ active: selectedAiDifficulty === opt.value }"
-                @click="selectedAiDifficulty = opt.value"
-              >
-                {{ opt.label }}
-              </button>
-            </div>
-
-            <div class="toolbar-divider" />
-
-            <div class="difficulty-group" role="group" aria-label="执子选择">
-              <span class="toolbar-group-label">执子</span>
-              <button
-                class="diff-pill"
-                :class="{ active: preferredPvESide === Side.RED }"
-                type="button"
-                title="下次新对局执红先手"
-                @click="selectPreferredSide(Side.RED)"
-              >
-                执红
-              </button>
-              <button
-                class="diff-pill"
-                :class="{ active: preferredPvESide === Side.BLACK }"
-                type="button"
-                title="下次新对局执黑后手"
-                @click="selectPreferredSide(Side.BLACK)"
-              >
-                执黑
-              </button>
-            </div>
-
-            <div class="toolbar-divider" />
-
-            <button
-              class="tool-btn"
-              :disabled="isMatching"
-              title="按当前难度与执子设置开始新的人机对局"
-              @click="handleNewPvEGame"
-            >
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.6"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <circle cx="12" cy="12" r="9" />
-                <line x1="12" y1="8" x2="12" y2="16" />
-                <line x1="8" y1="12" x2="16" y2="12" />
-              </svg>
-              <span>新对局</span>
-            </button>
+        <BattleToolbar
+          ref="battleToolbarRef"
+          :is-pv-p-room="isPvPRoom"
+          :is-pv-e-room="isPvERoom"
+          :selected-ai-difficulty="selectedAiDifficulty"
+          :preferred-pv-e-side="preferredPvESide"
+          :is-matching="isMatching"
+          :is-requesting-undo="isRequestingUndo"
+          :can-undo="canUndo"
+          :is-undo-supported-for-room="isUndoSupportedForRoom"
+          :has-active-replay="Boolean(activeReplay)"
+          :show-ai-skin-picker="showAiSkinPicker"
+          :owned-piece-skins="ownedPieceSkins"
+          :effective-ai-piece-skin-id="effectiveAiPieceSkinId"
+          :is-offering-draw="isOfferingDraw"
+          :can-offer-draw="canOfferDraw"
+          :can-resign="Boolean(snapshot && snapshot.state === RoomState.PLAYING)"
+          :can-save-replay="Boolean(exportableMatchId)"
+          :is-fullscreen="isFullscreen"
+          :is-muted="isMuted"
+          :has-battle-wallpaper="showBattleWallpaper"
+          @update:selected-ai-difficulty="selectedAiDifficulty = $event"
+          @select-preferred-side="selectPreferredSide"
+          @new-pve-game="handleNewPvEGame"
+          @undo="handleUndo"
+          @toggle-ai-skin-picker="toggleAiSkinPicker"
+          @close-ai-skin-picker="showAiSkinPicker = false"
+          @select-ai-piece-skin="selectAiPieceSkin"
+          @offer-draw="handleOfferDraw"
+          @resign="handleResign"
+          @flip-board="manualFlip = !manualFlip"
+          @save-replay="handleSaveReplay"
+          @toggle-fullscreen="toggleFullscreen"
+          @toggle-sound="toggleSound"
+          @leave-room="handleLeaveRoomClick"
+        >
+          <template #chat>
+            <RoomChatPopover
+              ref="roomChatRef"
+              v-model="chatInput"
+              :open="chatPopoverOpen"
+              :unread-count="unreadChatCount"
+              :has-active-room="hasActiveRoom"
+              :logged-in="loggedIn"
+              :is-pv-e-room="isPvERoom"
+              :my-uid="myUid"
+              :my-avatar-src="myAvatarSrc"
+              :red-uid="snapshot?.red_player.uid ?? 0"
+              :red-avatar-id="snapshot?.red_player.avatar_id || pvpLobbyState?.red_avatar || ''"
+              :black-uid="snapshot?.black_player.uid ?? 0"
+              :black-avatar-id="snapshot?.black_player.avatar_id || pvpLobbyState?.black_avatar || ''"
+              :messages="roomMessages"
+              :has-battle-wallpaper="showBattleWallpaper"
+              @toggle="toggleChatPopover"
+              @send="handleSendChat"
+              @toast="showToast"
+            />
           </template>
-
-          <button
-            class="tool-btn"
-            :class="{ active: isRequestingUndo }"
-            :disabled="!canUndo"
-            :title="
-              isPvERoom && !isUndoSupportedForRoom
-                ? '进阶与大师难度不支持悔棋'
-                : isPvPRoom
-                  ? '向对手请求悔棋'
-                  : '悔棋'
-            "
-            @click="handleUndo"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polyline points="9 14 4 9 9 4" />
-              <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
-            </svg>
-            <span>{{ isRequestingUndo ? '等待中' : '悔棋' }}</span>
-          </button>
-
-          <div v-if="!isPvPRoom" ref="aiSkinPickerRef" class="ai-skin-wrap">
-            <button
-              class="tool-btn"
-              :class="{ active: showAiSkinPicker }"
-              :disabled="Boolean(activeReplay)"
-              :title="
-                activeReplay
-                  ? '复盘模式不支持切换对手皮肤'
-                  : '切换 AI 棋子皮肤（已拥有）'
-              "
-              @click="toggleAiSkinPicker"
-            >
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.6"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <circle cx="13.5" cy="6.5" r="0.8" fill="currentColor" />
-                <circle cx="17.5" cy="10.5" r="0.8" fill="currentColor" />
-                <circle cx="8.5" cy="7.5" r="0.8" fill="currentColor" />
-                <circle cx="6.5" cy="12.5" r="0.8" fill="currentColor" />
-                <path
-                  d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c1 0 1.8-.8 1.8-1.8 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-1 .8-1.8 1.8-1.8h2.1c3 0 5.3-2.4 5.3-5.3C22 5.9 17.5 2 12 2z"
-                />
-              </svg>
-              <span>皮肤</span>
-            </button>
-
-            <div v-if="showAiSkinPicker" class="ai-skin-popover" role="dialog" aria-label="选择 AI 棋子皮肤">
-              <div class="ai-skin-header">
-                <span>AI 棋子皮肤</span>
-                <button
-                  class="ai-skin-close"
-                  type="button"
-                  aria-label="关闭"
-                  @click="showAiSkinPicker = false"
-                >
-                  ×
-                </button>
-              </div>
-              <div class="ai-skin-list">
-                <button
-                  v-for="item in ownedPieceSkins"
-                  :key="item.skin_id"
-                  type="button"
-                  class="ai-skin-option"
-                  :class="{ active: effectiveAiPieceSkinId === item.skin_id }"
-                  @click="selectAiPieceSkin(item.skin_id, item.name)"
-                >
-                  <img
-                    :src="getSkinPreviewImageUrl(item.skin_id)"
-                    :alt="item.name"
-                    class="ai-skin-thumb"
-                  />
-                  <span class="ai-skin-name">{{ item.name }}</span>
-                  <span
-                    v-if="effectiveAiPieceSkinId === item.skin_id"
-                    class="ai-skin-check"
-                    aria-hidden="true"
-                  >
-                    ✓
-                  </span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <button
-            class="tool-btn"
-            :class="{ active: isOfferingDraw }"
-            :disabled="!canOfferDraw"
-            :title="isPvERoom ? '向 AI 请求和棋' : '向对手请求和棋'"
-            @click="handleOfferDraw"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M12 3v18" />
-              <path d="M5 7h14" />
-              <path d="M5 7l-2.5 5.5a3 3 0 0 0 5 0L5 7z" />
-              <path d="M19 7l-2.5 5.5a3 3 0 0 0 5 0L19 7z" />
-            </svg>
-            <span>{{ isOfferingDraw ? (isPvPRoom ? '等待中' : '评估中') : '和棋' }}</span>
-          </button>
-
-          <button
-            class="tool-btn"
-            :disabled="!snapshot || snapshot.state !== RoomState.PLAYING"
-            title="认输"
-            @click="handleResign"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" />
-              <line x1="4" y1="22" x2="4" y2="15" />
-            </svg>
-            <span>认输</span>
-          </button>
-
-          <button
-            class="tool-btn"
-            title="翻转棋盘视角"
-            @click="manualFlip = !manualFlip"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polyline points="17 1 21 5 17 9" />
-              <path d="M3 11V9a4 4 0 0 1 4-4h14" />
-              <polyline points="7 23 3 19 7 15" />
-              <path d="M21 13v2a4 4 0 0 1-4 4H3" />
-            </svg>
-            <span>翻转</span>
-          </button>
-
-          <button
-            class="tool-btn"
-            :disabled="!exportableMatchId"
-            title="保存棋谱"
-            @click="handleSaveReplay"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="7 10 12 15 17 10" />
-              <line x1="12" y1="15" x2="12" y2="3" />
-            </svg>
-            <span>保存</span>
-          </button>
-
-          <button
-            class="tool-btn"
-            :class="{ active: isFullscreen }"
-            :title="isFullscreen ? '退出全屏 (Esc)' : '全屏专注对弈'"
-            @click="toggleFullscreen"
-          >
-            <svg
-              v-if="!isFullscreen"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polyline points="15 3 21 3 21 9" />
-              <polyline points="9 21 3 21 3 15" />
-              <line x1="21" y1="3" x2="14" y2="10" />
-              <line x1="3" y1="21" x2="10" y2="14" />
-            </svg>
-            <svg
-              v-else
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polyline points="4 14 10 14 10 20" />
-              <polyline points="20 10 14 10 14 4" />
-              <line x1="14" y1="10" x2="21" y2="3" />
-              <line x1="3" y1="21" x2="10" y2="14" />
-            </svg>
-            <span>{{ isFullscreen ? '退出' : '全屏' }}</span>
-          </button>
-
-          <RoomChatPopover
-            ref="roomChatRef"
-            v-model="chatInput"
-            :open="chatPopoverOpen"
-            :unread-count="unreadChatCount"
-            :has-active-room="hasActiveRoom"
-            :logged-in="loggedIn"
-            :is-pv-e-room="isPvERoom"
-            :my-uid="myUid"
-            :my-avatar-src="myAvatarSrc"
-            :red-uid="snapshot?.red_player.uid ?? 0"
-            :red-avatar-id="snapshot?.red_player.avatar_id || pvpLobbyState?.red_avatar || ''"
-            :black-uid="snapshot?.black_player.uid ?? 0"
-            :black-avatar-id="snapshot?.black_player.avatar_id || pvpLobbyState?.black_avatar || ''"
-            :messages="roomMessages"
-            :has-battle-wallpaper="showBattleWallpaper"
-            @toggle="toggleChatPopover"
-            @send="handleSendChat"
-            @toast="showToast"
-          />
-
-          <button
-            class="tool-btn"
-            :class="{ muted: isMuted }"
-            :title="isMuted ? '开启音效' : '静音'"
-            @click="toggleSound"
-          >
-            <svg
-              v-if="!isMuted"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-            </svg>
-            <svg
-              v-else
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-              <line x1="23" y1="9" x2="17" y2="15" />
-              <line x1="17" y1="9" x2="23" y2="15" />
-            </svg>
-            <span>{{ isMuted ? '静音' : '音效' }}</span>
-          </button>
-
-          <button
-            class="tool-btn"
-            title="退出房间并返回揭棋大厅"
-            @click="handleLeaveRoomClick"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-              <polyline points="16 17 21 12 16 7" />
-              <line x1="21" y1="12" x2="9" y2="12" />
-            </svg>
-            <span>退出房间</span>
-          </button>
-        </aside>
+        </BattleToolbar>
       </div>
     </main>
 
@@ -6897,218 +6457,6 @@ button:active:not(:disabled) {
   box-shadow: 0 14px 38px rgba(0, 0, 0, 0.36);
 }
 
-/* Dedicated minimalist transparent borderless board-right toolbar */
-.board-toolbar {
-  width: 66px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-  padding: 8px 4px;
-  border-radius: 10px;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-}
-
-.difficulty-group {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.toolbar-group-label {
-  font-size: 10px;
-  text-align: center;
-  color: var(--text-muted);
-  letter-spacing: 0.06em;
-  margin-bottom: 1px;
-}
-
-.diff-pill {
-  height: 24px;
-  padding: 0 4px;
-  border-radius: 5px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 11px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-}
-
-.diff-pill:hover {
-  color: var(--text-primary);
-  background: var(--bg-hover);
-}
-
-.diff-pill.active {
-  color: var(--text-primary);
-  background: var(--bg-active);
-  border-color: var(--border-strong);
-  font-weight: 500;
-}
-
-.toolbar-divider {
-  height: 1px;
-  margin: 2px 4px;
-  background: var(--border-subtle);
-}
-
-.tool-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  padding: 6px 2px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--icon-color);
-  font-size: 11px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
-}
-
-.tool-btn svg {
-  width: 17px;
-  height: 17px;
-}
-
-.tool-btn:hover:not(:disabled) {
-  color: var(--icon-hover);
-  background: var(--bg-hover);
-  border-color: var(--border-subtle);
-}
-
-.tool-btn.active {
-  color: var(--icon-hover);
-  background: var(--bg-active);
-  border-color: var(--border-strong);
-}
-
-.tool-btn.muted {
-  color: var(--text-muted);
-}
-
-.tool-btn:disabled {
-  opacity: 0.32;
-  cursor: not-allowed;
-}
-
-.ai-skin-wrap {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-}
-
-.ai-skin-wrap .tool-btn {
-  width: 100%;
-}
-
-.ai-skin-popover {
-  position: absolute;
-  right: calc(100% + 10px);
-  top: 50%;
-  transform: translateY(-50%);
-  width: 210px;
-  padding: 10px;
-  border-radius: 10px;
-  background: var(--bg-drawer);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.36);
-  backdrop-filter: blur(14px);
-  z-index: 45;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ai-skin-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-  padding: 0 2px;
-}
-
-.ai-skin-close {
-  width: 22px;
-  height: 22px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 16px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.ai-skin-close:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
-.ai-skin-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-height: 240px;
-  overflow-y: auto;
-}
-
-.ai-skin-option {
-  width: 100%;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-primary);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  text-align: left;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
-}
-
-.ai-skin-option:hover {
-  background: var(--bg-hover);
-}
-
-.ai-skin-option.active {
-  background: var(--bg-active);
-  border-color: var(--border-strong);
-}
-
-.ai-skin-thumb {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  object-fit: contain;
-  flex-shrink: 0;
-}
-
-.ai-skin-name {
-  flex: 1;
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ai-skin-check {
-  font-size: 12px;
-  color: var(--text-primary);
-  font-weight: 700;
-}
-
 /* Fullscreen focus mode: board + compact bars scale proportionally to fill viewport */
 .app-root.is-fullscreen {
   height: 100vh;
@@ -7157,13 +6505,6 @@ button:active:not(:disabled) {
 .app-root.is-fullscreen .captured-mini {
   width: clamp(34px, 4.4vh, 44px);
   height: clamp(34px, 4.4vh, 44px);
-}
-
-.app-root.is-fullscreen .board-toolbar {
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  backdrop-filter: none;
 }
 
 /* Translucent floating drawer beside the right sidebar */
@@ -7272,185 +6613,6 @@ button:active:not(:disabled) {
 
 .muted-text {
   color: var(--text-secondary);
-}
-
-/* Replay playback control bar below board (borderless & transparent) */
-.replay-bar {
-  margin-top: 2px;
-  padding: 6px 2px;
-  border-radius: 0;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.replay-bar .ghost-btn {
-  background: transparent;
-  border-color: transparent;
-}
-
-.replay-bar .ghost-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-subtle);
-}
-
-.replay-bar-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.replay-bar-title {
-  font-weight: 600;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.replay-step-badge {
-  font-size: 11px;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.compact-exit {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 11px;
-}
-
-.replay-bar-controls {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.replay-slider {
-  flex: 1;
-  min-width: 60px;
-  height: 18px;
-  -webkit-appearance: none;
-  appearance: none;
-  background: transparent;
-  cursor: pointer;
-}
-
-.replay-slider::-webkit-slider-runnable-track {
-  height: 4px;
-  border-radius: 999px;
-  background: var(--border-strong);
-}
-
-.replay-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  margin-top: -5px;
-  border-radius: 50%;
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.22);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
-  transition: transform 0.14s ease, box-shadow 0.14s ease;
-}
-
-.replay-slider::-webkit-slider-thumb:hover {
-  transform: scale(1.12);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.42);
-}
-
-.replay-slider::-moz-range-track {
-  height: 4px;
-  border-radius: 999px;
-  background: var(--border-strong);
-}
-
-.replay-slider::-moz-range-thumb {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.22);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
-  transition: transform 0.14s ease, box-shadow 0.14s ease;
-}
-
-.replay-slider::-moz-range-thumb:hover {
-  transform: scale(1.12);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.42);
-}
-
-.replay-bar-analysis {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 2px;
-  border-top: none;
-  font-size: 12px;
-}
-
-.replay-analysis-info {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  color: var(--text-secondary);
-}
-
-.replay-analysis-info strong {
-  color: #38bdf8;
-}
-
-.replay-analysis-btns {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.replay-analyzing-hint {
-  color: var(--text-muted);
-  font-size: 11.5px;
-}
-
-.replay-analysis-progress {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-top: 2px;
-}
-
-.replay-analysis-progress-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.replay-analysis-progress-track {
-  width: 100%;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--border-subtle);
-  overflow: hidden;
-}
-
-.replay-analysis-progress-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #38bdf8, #22c55e);
-  transition: width 0.25s ease;
 }
 
 .form-stack {
@@ -7590,42 +6752,6 @@ button:active:not(:disabled) {
   .captured-strip {
     min-height: 24px;
     gap: 2px;
-  }
-  .board-toolbar {
-    width: 100%;
-    max-width: min(560px, calc(100vw - 16px));
-    box-sizing: border-box;
-    flex-direction: row;
-    flex-wrap: wrap;
-    justify-content: center;
-    padding: 6px 6px;
-    gap: 4px;
-  }
-  .difficulty-group {
-    flex-direction: row;
-    align-items: center;
-    gap: 3px;
-  }
-  .toolbar-divider {
-    width: 1px;
-    height: 22px;
-    margin: 0 2px;
-  }
-  .tool-btn {
-    min-width: 44px;
-    padding: 5px 6px;
-    font-size: 10.5px;
-  }
-  .ai-skin-popover {
-    right: auto;
-    left: 50%;
-    top: auto;
-    bottom: calc(100% + 8px);
-    transform: translateX(-50%);
-    width: min(220px, calc(100vw - 24px));
-  }
-  .replay-bar-controls {
-    flex-wrap: wrap;
   }
   .side-drawer {
     top: 52px;
@@ -7772,19 +6898,8 @@ button:active:not(:disabled) {
 
 .app-root.has-battle-wallpaper .player-name,
 .app-root.has-battle-wallpaper .clock-area,
-.app-root.has-battle-wallpaper .status-line,
-.app-root.has-battle-wallpaper .replay-bar-title,
-.app-root.has-battle-wallpaper .replay-step-badge,
-.app-root.has-battle-wallpaper .replay-analysis-info,
-.app-root.has-battle-wallpaper .replay-bar .ghost-btn,
-.app-root.has-battle-wallpaper .board-toolbar .tool-btn,
-.app-root.has-battle-wallpaper .board-toolbar .diff-pill,
-.app-root.has-battle-wallpaper .board-toolbar .toolbar-group-label {
+.app-root.has-battle-wallpaper .status-line {
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.78), 0 0 8px rgba(0, 0, 0, 0.45);
-}
-
-.app-root.has-battle-wallpaper .board-toolbar .tool-btn svg {
-  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
 }
 
 .app-root.has-battle-wallpaper .avatar-circle {
