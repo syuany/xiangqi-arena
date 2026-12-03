@@ -20,9 +20,13 @@ import RoomChatPopover from './components/RoomChatPopover.vue';
 import RoomDialogs from './components/RoomDialogs.vue';
 import ShopBackpackDrawer from './components/ShopBackpackDrawer.vue';
 import WallpaperContextMenu from './components/WallpaperContextMenu.vue';
-import WallpaperGalleryModal, {
-  type WallpaperGalleryTab,
-} from './components/WallpaperGalleryModal.vue';
+import WallpaperGalleryModal from './components/WallpaperGalleryModal.vue';
+import { useReplay } from './composables/useReplay';
+import {
+  MAX_BOARD_OPACITY,
+  MIN_BOARD_OPACITY,
+  useWallpaper,
+} from './composables/useWallpaper';
 import {
   AI_AVATAR_URL,
   type PreloadProgress,
@@ -42,16 +46,8 @@ import {
   isPositionInTargets,
 } from './game/jieqiRules';
 import {
-  MAX_REPLAY_IMPORT_BYTES,
-  type ReplayFrame,
   type SavedReplay,
-  type StepAnalysis,
-  deleteUserReplay,
   getCustomAvatarUrl,
-  loadUserReplays,
-  parseImportedReplayJson,
-  saveUserReplay,
-  updateReplayStepAnalysis,
 } from './game/replayStorage';
 import { soundEngine } from './game/sound';
 import {
@@ -108,29 +104,6 @@ import {
   type WsEnvelope,
 } from './game/types';
 import { type ConnectionStatus, WsClient } from './net/wsClient';
-import {
-  SOLID_WALLPAPERS,
-  WALLHAVEN_MAX_PAGE,
-  WALLHAVEN_MIN_PAGE,
-  WALLPAPER_LOW_WATERMARK,
-  WallpaperSlidingWindow,
-  type WallhavenCategory,
-  type WallhavenSort,
-  type WallpaperItem,
-  type WallpaperSource,
-  buildWallpaperDownloadUrl,
-  buildWallpaperImageUrl,
-  clearSavedWallpaper,
-  decodeWallpaperImage,
-  fetchRemoteWallpapers,
-  formatProxiedCssImageUrl,
-  isWallpaperFavorited,
-  loadFavoriteWallpapers,
-  loadSavedWallpaper,
-  pickRandomWallpaper,
-  saveWallpaper,
-  toggleFavoriteWallpaper,
-} from './game/wallpapers';
 
 type DrawerTab =
   | 'create'
@@ -152,11 +125,6 @@ const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
 const STORAGE_AI_PIECE_SKIN_KEY = 'xiangqi_ai_piece_skin_id';
 const STORAGE_PVE_SIDE_KEY = 'xiangqi_pve_preferred_side';
-const STORAGE_BOARD_OPACITY_KEY = 'xiangqi_board_opacity';
-
-const MIN_BOARD_OPACITY = 45;
-const MAX_BOARD_OPACITY = 100;
-const DEFAULT_BOARD_OPACITY = 100;
 
 const CANVAS_LOGICAL_WIDTH = 630;
 const CANVAS_LOGICAL_HEIGHT = 700;
@@ -389,16 +357,6 @@ const updateAvailable = ref(false);
 const updateBannerDismissed = ref(false);
 let versionCheckTimer: number | null = null;
 
-// Replay state (auto-saved recent 10 games per user + AI step-by-step analysis)
-const savedReplays = ref<SavedReplay[]>([]);
-const activeGameFrames = ref<ReplayFrame[]>([]);
-const activeReplay = ref<SavedReplay | null>(null);
-const replayStepIndex = ref(0);
-const isAnalyzingStep = ref(false);
-const isBatchAnalyzing = ref(false);
-const analyzingStepIndex = ref<number | null>(null);
-let batchAnalyzeCancelled = false;
-
 interface TimeControlPreset {
   readonly id: string;
   readonly label: string;
@@ -423,10 +381,6 @@ const LOW_TIME_WARN_SEC = 10;
 const LOW_TIME_URGENT_SEC = 5;
 let lastCountdownTickKey = '';
 let lastClockTickAtMs = 0;
-let pendingAnalyzeWaiter: {
-  requestId: string;
-  resolve: (res: StepAnalysis | null) => void;
-} | null = null;
 const isCheck = ref(false);
 const manualFlip = ref(false);
 const lastSettlement = ref<GameOverNotify | null>(null);
@@ -437,85 +391,10 @@ const roomChatRef = ref<InstanceType<typeof RoomChatPopover> | null>(null);
 const unreadChatCount = ref(0);
 const roomMessages = ref<ChatBroadcast[]>([]);
 
-const WALLPAPER_INFINITE_SCROLL_THRESHOLD_PX = 160;
-
-const WALLPAPER_MENU_WIDTH_PX = 196;
-const WALLPAPER_MENU_HEIGHT_PX = 196;
-const WALLPAPER_MENU_PADDING_PX = 12;
-const WALLPAPER_FADE_MS = 380;
 const RELOAD_AFTER_LEAVE_TIMEOUT_MS = 600;
-
-function clampBoardOpacity(value: number): number {
-  if (!Number.isFinite(value)) return DEFAULT_BOARD_OPACITY;
-  return Math.min(MAX_BOARD_OPACITY, Math.max(MIN_BOARD_OPACITY, Math.round(value)));
-}
-
-function loadSavedBoardOpacity(): number {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_BOARD_OPACITY_KEY);
-    if (raw === null || raw === '') return DEFAULT_BOARD_OPACITY;
-    return clampBoardOpacity(Number(raw));
-  } catch {
-    return DEFAULT_BOARD_OPACITY;
-  }
-}
-
-const boardOpacity = ref<number>(loadSavedBoardOpacity());
-
-function updateBoardOpacity(value: number): void {
-  const next = clampBoardOpacity(value);
-  boardOpacity.value = next;
-  try {
-    window.localStorage.setItem(STORAGE_BOARD_OPACITY_KEY, String(next));
-  } catch {
-    // Ignore storage quota or private-mode errors.
-  }
-}
-
-const activeWallpaper = ref<WallpaperItem | null>(loadSavedWallpaper());
-const displayedWallpaper = ref<WallpaperItem | null>(null);
-const previousWallpaper = ref<WallpaperItem | null>(null);
-const wallpaperLayerOpacity = ref(1);
-const isWallpaperImageLoading = ref(false);
-const wallpaperGalleryOpen = ref(false);
-const wallpaperTab = ref<WallpaperGalleryTab>('wallhaven');
-const wallhavenCategory = ref<WallhavenCategory>('all');
-const wallhavenSort = ref<WallhavenSort>('toplist');
-const wallhavenPage = ref<number>(WALLHAVEN_MIN_PAGE);
-const wallhavenItems = ref<WallpaperItem[]>([]);
-const bingItems = ref<WallpaperItem[]>([]);
-const favoriteWallpapers = ref<WallpaperItem[]>(loadFavoriteWallpapers());
-const wallpaperLoading = ref(false);
-const wallpaperLoadingMore = ref(false);
-const wallhavenHasMore = ref(true);
-const wallpaperError = ref('');
-const wallpaperGalleryRef = ref<InstanceType<typeof WallpaperGalleryModal> | null>(null);
-const isSwitchingRandomWallpaper = ref(false);
 const leaveRoomConfirmOpen = ref(false);
-const wallpaperContextMenu = ref<{ open: boolean; x: number; y: number }>({
-  open: false,
-  x: 0,
-  y: 0,
-});
-const wallpaperContextMenuRef = ref<InstanceType<typeof WallpaperContextMenu> | null>(null);
-const wallpaperWindow = new WallpaperSlidingWindow();
-let activeDecodedWallpaperImg: HTMLImageElement | null = null;
-let wallpaperFetchController: AbortController | null = null;
-let wallpaperAppendController: AbortController | null = null;
-let wallpaperBgFetchController: AbortController | null = null;
-let wallpaperNextPageController: AbortController | null = null;
-let wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
-let wallpaperLoadSeq = 0;
-let wallpaperFadeCleanupTimer: number | null = null;
 let pendingReloadAfterLeave = false;
 let reloadAfterLeaveTimer: number | null = null;
-
-function clearWallpaperFadeTimer(): void {
-  if (wallpaperFadeCleanupTimer !== null) {
-    window.clearTimeout(wallpaperFadeCleanupTimer);
-    wallpaperFadeCleanupTimer = null;
-  }
-}
 
 function clearReloadAfterLeaveTimer(): void {
   if (reloadAfterLeaveTimer !== null) {
@@ -524,567 +403,54 @@ function clearReloadAfterLeaveTimer(): void {
   }
 }
 
-function buildWallpaperCssStyle(wp: WallpaperItem | null): Record<string, string> {
-  const style: Record<string, string> = {};
-  if (!wp) return style;
-  if (wp.fullUrl) {
-    const proxiedCssUrl = formatProxiedCssImageUrl(wp.fullUrl);
-    if (proxiedCssUrl) {
-      style.backgroundImage = proxiedCssUrl;
-    }
-  } else if (wp.cssBackground) {
-    style.background = wp.cssBackground;
-  }
-  return style;
-}
-
 const isBattleView = computed(
   () => currentView.value === 'game' || isFullscreen.value,
 );
-const showBattleWallpaper = computed(
-  () =>
-    isBattleView.value &&
-    (displayedWallpaper.value !== null || previousWallpaper.value !== null),
-);
-const battleWallpaperStyle = computed<Record<string, string>>(() => ({
-  ...buildWallpaperCssStyle(displayedWallpaper.value),
-  opacity: String(wallpaperLayerOpacity.value),
-}));
-const previousWallpaperStyle = computed<Record<string, string>>(() =>
-  buildWallpaperCssStyle(previousWallpaper.value),
-);
-const activeWallpaperDownloadUrl = computed(() =>
-  buildWallpaperDownloadUrl(activeWallpaper.value),
-);
-const isActiveWallpaperFavorited = computed(() =>
-  isWallpaperFavorited(activeWallpaper.value?.id, favoriteWallpapers.value),
-);
-const galleryItems = computed<readonly WallpaperItem[]>(() => {
-  if (wallpaperTab.value === 'wallhaven') return wallhavenItems.value;
-  if (wallpaperTab.value === 'bing') return bingItems.value;
-  if (wallpaperTab.value === 'favorites') return favoriteWallpapers.value;
-  return SOLID_WALLPAPERS;
+
+const {
+  boardOpacity,
+  activeWallpaper,
+  displayedWallpaper,
+  previousWallpaper,
+  isWallpaperImageLoading,
+  wallpaperGalleryOpen,
+  wallpaperTab,
+  wallhavenCategory,
+  wallhavenSort,
+  favoriteWallpapers,
+  wallpaperLoading,
+  wallpaperLoadingMore,
+  wallhavenHasMore,
+  wallpaperError,
+  wallpaperGalleryRef,
+  isSwitchingRandomWallpaper,
+  wallpaperContextMenu,
+  wallpaperContextMenuRef,
+  showBattleWallpaper,
+  battleWallpaperStyle,
+  previousWallpaperStyle,
+  activeWallpaperDownloadUrl,
+  isActiveWallpaperFavorited,
+  galleryItems,
+  updateBoardOpacity,
+  handleToggleFavoriteWallpaper,
+  applyWallpaper,
+  resetBattleWallpaper,
+  loadWallpaperSource,
+  handleWallpaperGridScroll,
+  openWallpaperGallery,
+  closeWallpaperGallery,
+  selectWallpaperTab,
+  selectWallhavenCategory,
+  selectWallhavenSort,
+  handleWallhavenNextBatch,
+  handleRandomSwitchWallpaper,
+  triggerWallpaperDownload,
+  handleStageContextMenu,
+} = useWallpaper({
+  isBattleView,
+  showToast,
 });
-
-function handleToggleFavoriteWallpaper(item: WallpaperItem | null): void {
-  if (!item) {
-    showToast('当前为默认背景，暂不支持收藏');
-    return;
-  }
-  const result = toggleFavoriteWallpaper(item, favoriteWallpapers.value);
-  favoriteWallpapers.value = result.items;
-  showToast(result.favorited ? '已收藏壁纸' : '已取消收藏');
-}
-
-function resetWallpaperGridScroll(): void {
-  wallpaperGalleryRef.value?.resetScrollTop();
-}
-
-function swapDisplayedWallpaper(item: WallpaperItem | null): void {
-  clearWallpaperFadeTimer();
-  previousWallpaper.value = displayedWallpaper.value;
-  displayedWallpaper.value = item;
-  wallpaperLayerOpacity.value = 0;
-  window.requestAnimationFrame(() => {
-    window.requestAnimationFrame(() => {
-      if (unmounted) return;
-      wallpaperLayerOpacity.value = 1;
-    });
-  });
-  wallpaperFadeCleanupTimer = window.setTimeout(() => {
-    previousWallpaper.value = null;
-    wallpaperFadeCleanupTimer = null;
-  }, WALLPAPER_FADE_MS);
-}
-
-function getCombinedWallpaperPool(): WallpaperItem[] {
-  return [...wallhavenItems.value, ...bingItems.value];
-}
-
-function syncWallpaperWindowPool(): void {
-  const pool = getCombinedWallpaperPool();
-  if (pool.length > 0) {
-    wallpaperWindow.setPool(pool, activeWallpaper.value?.id ?? null);
-  }
-}
-
-function stopBattleWallpaperWindow(): void {
-  if (wallpaperBgFetchController) {
-    wallpaperBgFetchController.abort();
-    wallpaperBgFetchController = null;
-  }
-  if (wallpaperNextPageController) {
-    wallpaperNextPageController.abort();
-    wallpaperNextPageController = null;
-  }
-  wallpaperWindow.stop();
-}
-
-async function maybePrefetchNextWallhavenPage(): Promise<void> {
-  if (!isBattleView.value || unmounted || wallpaperNextPageController) {
-    return;
-  }
-  if (wallpaperWindow.getRemainingUnshownCount() >= WALLPAPER_LOW_WATERMARK) {
-    return;
-  }
-  const nextPage =
-    wallpaperPrefetchPage >= WALLHAVEN_MAX_PAGE
-      ? WALLHAVEN_MIN_PAGE
-      : wallpaperPrefetchPage + 1;
-  const controller = new AbortController();
-  wallpaperNextPageController = controller;
-  try {
-    const items = await fetchRemoteWallpapers(
-      'wallhaven',
-      {
-        category: wallhavenCategory.value,
-        sort: wallhavenSort.value,
-        page: nextPage,
-      },
-      controller.signal,
-    );
-    if (controller.signal.aborted || unmounted || !isBattleView.value) {
-      return;
-    }
-    wallpaperPrefetchPage = nextPage;
-    if (items.length > 0) {
-      wallpaperWindow.appendPool(items);
-    }
-  } catch {
-    // Silent background pagination failure; existing pool will recycle cleanly.
-  } finally {
-    if (wallpaperNextPageController === controller) {
-      wallpaperNextPageController = null;
-    }
-  }
-}
-
-async function startBattleWallpaperWindow(): Promise<void> {
-  if (!isBattleView.value || unmounted) return;
-  const existingPool = getCombinedWallpaperPool();
-  if (existingPool.length >= 2) {
-    wallpaperWindow.start(existingPool, activeWallpaper.value?.id ?? null);
-    return;
-  }
-  if (wallpaperBgFetchController) {
-    return;
-  }
-  const controller = new AbortController();
-  wallpaperBgFetchController = controller;
-  try {
-    const items = await fetchRemoteWallpapers(
-      'wallhaven',
-      {
-        category: wallhavenCategory.value,
-        sort: wallhavenSort.value,
-        page: wallhavenPage.value,
-      },
-      controller.signal,
-    );
-    if (controller.signal.aborted || unmounted || !isBattleView.value) {
-      return;
-    }
-    if (wallhavenItems.value.length === 0 && items.length > 0) {
-      wallhavenItems.value = items;
-    }
-    const pool = getCombinedWallpaperPool();
-    wallpaperWindow.start(
-      pool.length > 0 ? pool : items,
-      activeWallpaper.value?.id ?? null,
-    );
-  } catch {
-    // Silent background preload failure; manual switch will retry on demand.
-  } finally {
-    if (wallpaperBgFetchController === controller) {
-      wallpaperBgFetchController = null;
-    }
-  }
-}
-
-async function applyWallpaper(
-  item: WallpaperItem,
-  persist = true,
-): Promise<void> {
-  const seq = ++wallpaperLoadSeq;
-
-  if (!item.fullUrl) {
-    isWallpaperImageLoading.value = false;
-    activeDecodedWallpaperImg = null;
-    activeWallpaper.value = item;
-    wallpaperWindow.setActiveId(item.id);
-    if (persist) {
-      saveWallpaper(item);
-    }
-    swapDisplayedWallpaper(item);
-    return;
-  }
-
-  const proxiedUrl = buildWallpaperImageUrl(item.fullUrl);
-  if (!proxiedUrl) {
-    showToast('壁纸地址无效');
-    return;
-  }
-
-  isWallpaperImageLoading.value = true;
-  try {
-    const decodedImg = await decodeWallpaperImage(proxiedUrl);
-    if (seq !== wallpaperLoadSeq || unmounted) {
-      return;
-    }
-    activeDecodedWallpaperImg = decodedImg;
-    activeWallpaper.value = item;
-    wallpaperWindow.setActiveId(item.id);
-    if (persist) {
-      saveWallpaper(item);
-    }
-    swapDisplayedWallpaper(item);
-  } catch {
-    if (seq === wallpaperLoadSeq && !unmounted) {
-      showToast('壁纸加载失败，已保留当前背景');
-    }
-  } finally {
-    if (seq === wallpaperLoadSeq) {
-      isWallpaperImageLoading.value = false;
-    }
-  }
-}
-
-function resetBattleWallpaper(): void {
-  wallpaperLoadSeq += 1;
-  isWallpaperImageLoading.value = false;
-  clearWallpaperFadeTimer();
-  activeDecodedWallpaperImg = null;
-  activeWallpaper.value = null;
-  displayedWallpaper.value = null;
-  previousWallpaper.value = null;
-  wallpaperLayerOpacity.value = 1;
-  wallpaperWindow.setActiveId(null);
-  clearSavedWallpaper();
-  wallpaperContextMenu.value.open = false;
-  showToast('已恢复默认背景');
-}
-
-interface WallpaperLoadResult {
-  readonly items: readonly WallpaperItem[];
-  readonly aborted: boolean;
-}
-
-async function loadWallpaperSource(
-  source: 'wallhaven' | 'bing',
-  forceRefresh = false,
-): Promise<WallpaperLoadResult> {
-  if (!forceRefresh) {
-    if (source === 'bing' && bingItems.value.length > 0) {
-      return { items: bingItems.value, aborted: false };
-    }
-    if (source === 'wallhaven' && wallhavenItems.value.length > 0) {
-      return { items: wallhavenItems.value, aborted: false };
-    }
-  }
-  if (wallpaperFetchController) {
-    wallpaperFetchController.abort();
-  }
-  if (source === 'wallhaven' && wallpaperAppendController) {
-    wallpaperAppendController.abort();
-    wallpaperAppendController = null;
-    wallpaperLoadingMore.value = false;
-  }
-  const controller = new AbortController();
-  wallpaperFetchController = controller;
-  wallpaperLoading.value = true;
-  wallpaperError.value = '';
-  try {
-    const items = await fetchRemoteWallpapers(
-      source,
-      source === 'wallhaven'
-        ? {
-            category: wallhavenCategory.value,
-            sort: wallhavenSort.value,
-            page: wallhavenPage.value,
-          }
-        : {},
-      controller.signal,
-    );
-    if (source === 'wallhaven') {
-      wallhavenItems.value = items;
-      wallhavenHasMore.value =
-        items.length > 0 && wallhavenPage.value < WALLHAVEN_MAX_PAGE;
-    } else {
-      bingItems.value = items;
-    }
-    syncWallpaperWindowPool();
-    if (items.length === 0) {
-      wallpaperError.value = '暂无可用壁纸，请稍后重试或切换分类';
-    }
-    return { items, aborted: false };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      return { items: [], aborted: true };
-    }
-    wallpaperError.value =
-      err instanceof Error ? err.message : '加载壁纸失败，请稍后重试';
-    return { items: [], aborted: false };
-  } finally {
-    if (wallpaperFetchController === controller) {
-      wallpaperFetchController = null;
-      wallpaperLoading.value = false;
-    }
-  }
-}
-
-async function loadNextWallhavenPage(): Promise<void> {
-  if (
-    wallpaperTab.value !== 'wallhaven' ||
-    wallpaperLoading.value ||
-    wallpaperLoadingMore.value ||
-    !wallhavenHasMore.value ||
-    wallhavenPage.value >= WALLHAVEN_MAX_PAGE
-  ) {
-    return;
-  }
-  const nextPage = wallhavenPage.value + 1;
-  if (wallpaperAppendController) {
-    wallpaperAppendController.abort();
-  }
-  const controller = new AbortController();
-  wallpaperAppendController = controller;
-  wallpaperLoadingMore.value = true;
-  try {
-    const items = await fetchRemoteWallpapers(
-      'wallhaven',
-      {
-        category: wallhavenCategory.value,
-        sort: wallhavenSort.value,
-        page: nextPage,
-      },
-      controller.signal,
-    );
-    if (controller.signal.aborted || unmounted) {
-      return;
-    }
-    wallhavenPage.value = nextPage;
-    wallpaperPrefetchPage = Math.max(wallpaperPrefetchPage, nextPage);
-    if (items.length === 0) {
-      wallhavenHasMore.value = false;
-      return;
-    }
-    const existingIds = new Set(wallhavenItems.value.map((item) => item.id));
-    const uniqueNew = items.filter((item) => !existingIds.has(item.id));
-    if (uniqueNew.length > 0) {
-      wallhavenItems.value = [...wallhavenItems.value, ...uniqueNew];
-      wallpaperWindow.appendPool(uniqueNew);
-    }
-    if (nextPage >= WALLHAVEN_MAX_PAGE) {
-      wallhavenHasMore.value = false;
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      return;
-    }
-    showToast('加载更多壁纸失败，请稍后重试');
-  } finally {
-    if (wallpaperAppendController === controller) {
-      wallpaperAppendController = null;
-      wallpaperLoadingMore.value = false;
-    }
-  }
-}
-
-function handleWallpaperGridScroll(ev: Event): void {
-  if (wallpaperTab.value !== 'wallhaven') return;
-  const el = ev.target as HTMLElement | null;
-  if (!el) return;
-  if (
-    el.scrollTop + el.clientHeight >=
-    el.scrollHeight - WALLPAPER_INFINITE_SCROLL_THRESHOLD_PX
-  ) {
-    void loadNextWallhavenPage();
-  }
-}
-
-function openWallpaperGallery(): void {
-  wallpaperContextMenu.value.open = false;
-  wallpaperGalleryOpen.value = true;
-  if (wallpaperTab.value === 'wallhaven' && wallhavenItems.value.length === 0) {
-    void loadWallpaperSource('wallhaven');
-  } else if (wallpaperTab.value === 'bing' && bingItems.value.length === 0) {
-    void loadWallpaperSource('bing');
-  }
-}
-
-function closeWallpaperGallery(): void {
-  if (wallpaperAppendController) {
-    wallpaperAppendController.abort();
-    wallpaperAppendController = null;
-    wallpaperLoadingMore.value = false;
-  }
-  wallpaperGalleryOpen.value = false;
-}
-
-function selectWallpaperTab(tab: WallpaperGalleryTab): void {
-  if (tab !== 'wallhaven' && wallpaperAppendController) {
-    wallpaperAppendController.abort();
-    wallpaperAppendController = null;
-    wallpaperLoadingMore.value = false;
-  }
-  wallpaperTab.value = tab;
-  wallpaperError.value = '';
-  resetWallpaperGridScroll();
-  if (tab === 'wallhaven' && wallhavenItems.value.length === 0) {
-    void loadWallpaperSource('wallhaven');
-  } else if (tab === 'bing' && bingItems.value.length === 0) {
-    void loadWallpaperSource('bing');
-  }
-}
-
-function selectWallhavenCategory(category: WallhavenCategory): void {
-  if (wallhavenCategory.value === category && wallhavenItems.value.length > 0) {
-    return;
-  }
-  if (wallpaperNextPageController) {
-    wallpaperNextPageController.abort();
-    wallpaperNextPageController = null;
-  }
-  wallhavenCategory.value = category;
-  wallhavenPage.value = WALLHAVEN_MIN_PAGE;
-  wallhavenHasMore.value = true;
-  wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
-  resetWallpaperGridScroll();
-  void loadWallpaperSource('wallhaven', true);
-}
-
-function selectWallhavenSort(sort: WallhavenSort): void {
-  if (wallhavenSort.value === sort && wallhavenItems.value.length > 0) {
-    return;
-  }
-  if (wallpaperNextPageController) {
-    wallpaperNextPageController.abort();
-    wallpaperNextPageController = null;
-  }
-  wallhavenSort.value = sort;
-  wallhavenPage.value = WALLHAVEN_MIN_PAGE;
-  wallhavenHasMore.value = true;
-  wallpaperPrefetchPage = WALLHAVEN_MIN_PAGE;
-  resetWallpaperGridScroll();
-  void loadWallpaperSource('wallhaven', true);
-}
-
-function handleWallhavenNextBatch(): void {
-  wallhavenPage.value =
-    wallhavenPage.value >= WALLHAVEN_MAX_PAGE
-      ? WALLHAVEN_MIN_PAGE
-      : wallhavenPage.value + 1;
-  wallhavenHasMore.value = wallhavenPage.value < WALLHAVEN_MAX_PAGE;
-  resetWallpaperGridScroll();
-  void loadWallpaperSource('wallhaven', true);
-}
-
-async function handleRandomSwitchWallpaper(): Promise<void> {
-  wallpaperContextMenu.value.open = false;
-
-  // Fast path: pop already-decoded wallpaper from the sliding window for 0ms swap
-  const preloaded = wallpaperWindow.popNext(activeWallpaper.value?.id ?? null);
-  if (preloaded) {
-    wallpaperLoadSeq += 1;
-    isWallpaperImageLoading.value = false;
-    activeDecodedWallpaperImg = preloaded.image;
-    activeWallpaper.value = preloaded.item;
-    saveWallpaper(preloaded.item);
-    swapDisplayedWallpaper(preloaded.item);
-    void maybePrefetchNextWallhavenPage();
-    return;
-  }
-
-  // Coalesced fallback path: wait for single active preload instead of bursting requests
-  if (isSwitchingRandomWallpaper.value) return;
-  isSwitchingRandomWallpaper.value = true;
-  try {
-    let pool: WallpaperItem[] = getCombinedWallpaperPool();
-    if (pool.length < 2) {
-      const result = await loadWallpaperSource('wallhaven', pool.length === 0);
-      if (result.aborted || unmounted || !isBattleView.value) {
-        return;
-      }
-      pool = [...result.items, ...bingItems.value];
-      if (pool.length > 0 && isBattleView.value) {
-        wallpaperWindow.start(pool, activeWallpaper.value?.id ?? null);
-      }
-    } else if (isBattleView.value && !wallpaperWindow.isRunning()) {
-      wallpaperWindow.start(pool, activeWallpaper.value?.id ?? null);
-    }
-
-    const nextEntry = await wallpaperWindow.waitForNext(
-      activeWallpaper.value?.id ?? null,
-    );
-    if (unmounted || !isBattleView.value) {
-      return;
-    }
-    if (nextEntry) {
-      wallpaperLoadSeq += 1;
-      isWallpaperImageLoading.value = false;
-      activeDecodedWallpaperImg = nextEntry.image;
-      activeWallpaper.value = nextEntry.item;
-      saveWallpaper(nextEntry.item);
-      swapDisplayedWallpaper(nextEntry.item);
-      void maybePrefetchNextWallhavenPage();
-      return;
-    }
-
-    // Entire remote pool is unreachable: silently fall back to a solid preset
-    const fallback = pickRandomWallpaper(
-      SOLID_WALLPAPERS,
-      activeWallpaper.value?.id ?? null,
-    );
-    if (fallback) {
-      await applyWallpaper(fallback);
-      showToast('在线壁纸暂不可用，已切换至纯色背景');
-    }
-  } finally {
-    isSwitchingRandomWallpaper.value = false;
-  }
-}
-
-function triggerWallpaperDownload(item: WallpaperItem | null): void {
-  const url = buildWallpaperDownloadUrl(item);
-  if (!url || !item) {
-    showToast('当前背景为纯色渐变，暂不支持下载');
-    return;
-  }
-  wallpaperContextMenu.value.open = false;
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `${item.id}.jpg`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-}
-
-function handleStageContextMenu(ev: MouseEvent): void {
-  if (!isBattleView.value) return;
-  const target = ev.target as HTMLElement | null;
-  if (
-    target &&
-    target.closest(
-      'canvas, button, input, textarea, select, a, .side-drawer, .wallpaper-modal-backdrop, .wallpaper-context-menu, .emoji-popover, .account-popover, .ai-skin-picker, .chat-popover',
-    )
-  ) {
-    return;
-  }
-  ev.preventDefault();
-  const maxX = Math.max(
-    WALLPAPER_MENU_PADDING_PX,
-    window.innerWidth - WALLPAPER_MENU_WIDTH_PX - WALLPAPER_MENU_PADDING_PX,
-  );
-  const maxY = Math.max(
-    WALLPAPER_MENU_PADDING_PX,
-    window.innerHeight - WALLPAPER_MENU_HEIGHT_PX - WALLPAPER_MENU_PADDING_PX,
-  );
-  wallpaperContextMenu.value = {
-    open: true,
-    x: Math.min(Math.max(WALLPAPER_MENU_PADDING_PX, ev.clientX), maxX),
-    y: Math.min(Math.max(WALLPAPER_MENU_PADDING_PX, ev.clientY), maxY),
-  };
-}
 
 const leaderboardEntries = ref<LeaderboardEntry[]>([]);
 const selfRank = ref<number>(0);
@@ -1421,6 +787,64 @@ const isInPlayingMatch = computed(
     snapshot.value.winner === Side.NONE &&
     (!pvpLobbyState.value || pvpLobbyState.value.phase === 'playing'),
 );
+
+const {
+  savedReplays,
+  activeGameFrames,
+  activeReplay,
+  replayStepIndex,
+  isAnalyzingStep,
+  isBatchAnalyzing,
+  analyzingStepIndex,
+  currentReplayFrame,
+  currentReplayNextMove,
+  currentReplayAnalysis,
+  replayTotalAnalyzableSteps,
+  replayAnalyzedCount,
+  replayAnalysisPercent,
+  loadSavedReplaysForUser,
+  clearSavedReplays,
+  saveCompletedReplay,
+  enterReplay,
+  clearReplayState,
+  exitReplay,
+  setReplayStep,
+  handleReplayFileChange,
+  handleDeleteReplay,
+  analyzeWholeReplay,
+  stopBatchAnalysis,
+  handleAnalyzeResp,
+  handleAnalyzeError,
+} = useReplay({
+  myUid,
+  loggedIn,
+  isInPlayingMatch,
+  hasActiveRoom,
+  hasSnapshot: () => snapshot.value !== null,
+  isInGameView: () => currentView.value === 'game',
+  getActiveRoomId: () =>
+    snapshot.value?.room_id || pvpLobbyState.value?.room_id || '',
+  hasLobbyOrSnapshot: () => Boolean(snapshot.value || pvpLobbyState.value),
+  ensureLoggedIn,
+  ensureAssetsPreloaded,
+  showToast,
+  sendWs: (cmd, payload) => wsClient.send(cmd, payload),
+  isWsOpen: () => wsClient.isOpen(),
+  getRenderer: () => renderer,
+  redrawBoard,
+  onBeforeEnterReplay: () => {
+    const activeRoomId =
+      snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+    if (activeRoomId || snapshot.value || pvpLobbyState.value) {
+      resetBoardAndMatchState();
+    }
+    clearPveReadyTimer();
+    pveReadyStage.value = 'none';
+    showAiSkinPicker.value = false;
+  },
+  enterGameLobby,
+  goJieqiLobby,
+});
 
 const isUnlimitedGame = computed(() => {
   if (!snapshot.value) return false;
@@ -1922,49 +1346,6 @@ const displayPieces = computed<VisiblePiece[]>(() => {
   return next;
 });
 
-const currentReplayFrame = computed<ReplayFrame | null>(() => {
-  if (!activeReplay.value) return null;
-  const idx = Math.max(
-    0,
-    Math.min(replayStepIndex.value, activeReplay.value.frames.length - 1),
-  );
-  return activeReplay.value.frames[idx] ?? null;
-});
-
-const currentReplayNextMove = computed<Move | null>(() => {
-  if (!activeReplay.value) return null;
-  return activeReplay.value.frames[replayStepIndex.value + 1]?.move ?? null;
-});
-
-const currentReplayAnalysis = computed<StepAnalysis | null>(() => {
-  if (!activeReplay.value) return null;
-  return activeReplay.value.analysis?.[replayStepIndex.value] ?? null;
-});
-
-const replayTotalAnalyzableSteps = computed<number>(() => {
-  if (!activeReplay.value) return 0;
-  return Math.max(0, activeReplay.value.frames.length - 1);
-});
-
-const replayAnalyzedCount = computed<number>(() => {
-  const replay = activeReplay.value;
-  if (!replay || !replay.analysis) return 0;
-  const total = Math.max(0, replay.frames.length - 1);
-  let count = 0;
-  for (let i = 0; i < total; i++) {
-    if (replay.analysis[i]) {
-      count += 1;
-    }
-  }
-  return count;
-});
-
-const replayAnalysisPercent = computed<number>(() => {
-  const total = replayTotalAnalyzableSteps.value;
-  if (total <= 0) return 0;
-  return Math.min(100, Math.round((replayAnalyzedCount.value / total) * 100));
-});
-
 const selectedLegalTargets = computed<Position[]>(() => {
   if (
     activeReplay.value ||
@@ -2167,12 +1548,7 @@ function handleEnvelope(env: WsEnvelope): void {
       }
     }
     if (env.cmd === CmdId.ANALYZE_REQ || env.cmd === CmdId.ANALYZE_RESP) {
-      isAnalyzingStep.value = false;
-      if (pendingAnalyzeWaiter) {
-        const waiter = pendingAnalyzeWaiter;
-        pendingAnalyzeWaiter = null;
-        waiter.resolve(null);
-      }
+      handleAnalyzeError();
     }
     const isMoveRejection =
       env.cmd === CmdId.MOVE_BROADCAST ||
@@ -2220,7 +1596,7 @@ function handleEnvelope(env: WsEnvelope): void {
       myAvatarId.value = data.avatar_id || '';
       remainingRenames.value = data.remaining_renames ?? WEEKLY_FREE_RENAMES;
       renameInput.value = data.nickname;
-      savedReplays.value = loadUserReplays(data.uid);
+      loadSavedReplaysForUser(data.uid);
       myToken.value = data.token;
       myElo.value = data.elo;
       myWins.value = data.wins;
@@ -2651,20 +2027,7 @@ function handleEnvelope(env: WsEnvelope): void {
     }
 
     case CmdId.ANALYZE_RESP: {
-      const resp = env.payload as AnalyzeResp;
-      const analysis: StepAnalysis = {
-        from: { ...resp.from },
-        to: { ...resp.to },
-        winrateEstimate: resp.winrate_estimate,
-      };
-      if (
-        pendingAnalyzeWaiter &&
-        (!resp.request_id || resp.request_id === pendingAnalyzeWaiter.requestId)
-      ) {
-        const waiter = pendingAnalyzeWaiter;
-        pendingAnalyzeWaiter = null;
-        waiter.resolve(analysis);
-      }
+      handleAnalyzeResp(env.payload as AnalyzeResp);
       break;
     }
 
@@ -2885,7 +2248,7 @@ function handleEnvelope(env: WsEnvelope): void {
             pvpLobbyState.value?.black_avatar ||
             undefined,
         };
-        savedReplays.value = saveUserReplay(saved);
+        saveCompletedReplay(saved);
       }
       redrawBoard();
       break;
@@ -3213,7 +2576,7 @@ function handleLogout(): void {
   myPoints.value = DEFAULT_INITIAL_POINTS;
   myPvEStats.value = emptyPvEStats();
   myPvPStats.value = { wins: 0, losses: 0, draws: 0 };
-  savedReplays.value = [];
+  clearSavedReplays();
   shopItems.value = [];
   aiPieceSkinId.value = 0;
   mySkins.value = {
@@ -4098,357 +3461,6 @@ function handleRename(): void {
   wsClient.send(CmdId.UPDATE_PROFILE_REQ, { nickname: nextNick });
 }
 
-async function enterReplay(replay: SavedReplay): Promise<void> {
-  if (isInPlayingMatch.value) {
-    showToast('对局进行中，请先结束当前对局再复盘');
-    return;
-  }
-  const assetsOk = await ensureAssetsPreloaded(undefined, () =>
-    enterReplay(replay),
-  );
-  if (unmounted || !assetsOk) return;
-  if (isInPlayingMatch.value) {
-    showToast('对局进行中，请先结束当前对局再复盘');
-    return;
-  }
-  const activeRoomId =
-    snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
-  if (activeRoomId && wsClient.isOpen()) {
-    wsClient.send(CmdId.LEAVE_ROOM_REQ, { room_id: activeRoomId });
-  }
-  if (activeRoomId || snapshot.value || pvpLobbyState.value) {
-    resetBoardAndMatchState();
-  }
-  clearPveReadyTimer();
-  pveReadyStage.value = 'none';
-  stopBatchAnalysis();
-  showAiSkinPicker.value = false;
-  activeReplay.value = {
-    ...replay,
-    analysis: { ...(replay.analysis || {}) },
-  };
-  replayStepIndex.value = 0;
-  enterGameLobby();
-  renderer?.cancelAnimations();
-  redrawBoard();
-}
-
-function clearReplayState(): void {
-  if (!activeReplay.value) return;
-  stopBatchAnalysis();
-  activeReplay.value = null;
-  replayStepIndex.value = 0;
-  renderer?.cancelAnimations();
-}
-
-function exitReplay(): void {
-  if (!activeReplay.value) return;
-  clearReplayState();
-  redrawBoard();
-  if (!hasActiveRoom.value && !snapshot.value && currentView.value === 'game') {
-    goJieqiLobby();
-  }
-}
-
-function setReplayStep(step: number, animate = true): void {
-  if (!activeReplay.value) return;
-  const frames = activeReplay.value.frames;
-  const maxStep = Math.max(0, frames.length - 1);
-  const prevStep = replayStepIndex.value;
-  const nextStep = Math.max(0, Math.min(step, maxStep));
-  if (nextStep === prevStep) return;
-
-  const delta = nextStep - prevStep;
-  const prevFrame = frames[prevStep];
-  const nextFrame = frames[nextStep];
-  replayStepIndex.value = nextStep;
-
-  if (animate && renderer && prevFrame && nextFrame && delta === 1 && nextFrame.move) {
-    const move = nextFrame.move;
-    const movedPiece = nextFrame.pieces.find(
-      (p) => p.row === move.to.row && p.col === move.to.col,
-    );
-    const prevPieceAtFrom = prevFrame.pieces.find(
-      (p) => p.row === move.from.row && p.col === move.from.col,
-    );
-    const capturedPiece =
-      prevFrame.pieces.find(
-        (p) => p.row === move.to.row && p.col === move.to.col,
-      ) ?? null;
-    if (movedPiece) {
-      const revealed = Boolean(
-        nextFrame.revealed ??
-          (prevPieceAtFrom?.is_hidden && !movedPiece.is_hidden),
-      );
-      const captured = Boolean(nextFrame.captured ?? capturedPiece !== null);
-      if (captured) {
-        soundEngine.playCapture();
-      } else if (revealed) {
-        soundEngine.playFlip();
-      } else {
-        soundEngine.playMove();
-      }
-      renderer.cancelAnimations();
-      renderer.animateMove({
-        from: move.from,
-        to: move.to,
-        side: movedPiece.side,
-        finalType: movedPiece.type,
-        revealed,
-        finalIsHidden: movedPiece.is_hidden,
-        captured,
-        capturedPiece,
-      });
-    } else {
-      soundEngine.playMove();
-      renderer.cancelAnimations();
-    }
-  } else if (
-    animate &&
-    renderer &&
-    prevFrame &&
-    nextFrame &&
-    delta === -1 &&
-    prevFrame.move
-  ) {
-    soundEngine.playMove();
-    const undoneMove = prevFrame.move;
-    const pieceBeforeUndo = prevFrame.pieces.find(
-      (p) => p.row === undoneMove.to.row && p.col === undoneMove.to.col,
-    );
-    const pieceAfterUndo = nextFrame.pieces.find(
-      (p) => p.row === undoneMove.from.row && p.col === undoneMove.from.col,
-    );
-    const revivedPiece = nextFrame.pieces.find(
-      (p) => p.row === undoneMove.to.row && p.col === undoneMove.to.col,
-    );
-    const undoMoves: UndoMoveItem[] = [];
-    const undoRevived: UndoReviveItem[] = [];
-    if (pieceBeforeUndo && pieceAfterUndo) {
-      undoMoves.push({
-        from: undoneMove.to,
-        to: undoneMove.from,
-        side: pieceAfterUndo.side,
-        beforeType: pieceBeforeUndo.type,
-        beforeIsHidden: pieceBeforeUndo.is_hidden,
-        afterType: pieceAfterUndo.type,
-        afterIsHidden: pieceAfterUndo.is_hidden,
-        rehide: !pieceBeforeUndo.is_hidden && pieceAfterUndo.is_hidden,
-      });
-    }
-    if (revivedPiece) {
-      undoRevived.push({ piece: { ...revivedPiece } });
-    }
-    if (undoMoves.length > 0 || undoRevived.length > 0) {
-      renderer.animateUndo({ moves: undoMoves, revived: undoRevived });
-    } else {
-      renderer.cancelAnimations();
-    }
-  } else {
-    renderer?.cancelAnimations();
-  }
-
-  redrawBoard();
-}
-
-async function handleReplayFileChange(ev: Event): Promise<void> {
-  const input = ev.target as HTMLInputElement | null;
-  const file = input?.files?.[0];
-  if (input) {
-    input.value = '';
-  }
-  if (!file) return;
-  if (file.size > MAX_REPLAY_IMPORT_BYTES) {
-    showToast('棋谱文件过大（最大支持 2MB）');
-    return;
-  }
-  if (isInPlayingMatch.value) {
-    showToast('对局进行中，请先结束当前对局再导入复盘');
-    return;
-  }
-  try {
-    const rawText = await file.text();
-    if (unmounted) return;
-    if (isInPlayingMatch.value) {
-      showToast('对局进行中，请先结束当前对局再导入复盘');
-      return;
-    }
-    const result = parseImportedReplayJson(rawText, myUid.value, file.name);
-    if (!result.ok) {
-      showToast(result.error);
-      return;
-    }
-    if (myUid.value > 0) {
-      savedReplays.value = saveUserReplay(result.replay);
-    }
-    await enterReplay(result.replay);
-    if (!unmounted && activeReplay.value?.id === result.replay.id) {
-      showToast('棋谱导入成功');
-    }
-  } catch {
-    if (!unmounted) {
-      showToast('读取棋谱文件失败，请重试');
-    }
-  }
-}
-
-function handleDeleteReplay(replayId: string): void {
-  if (myUid.value <= 0) return;
-  if (activeReplay.value?.id === replayId) {
-    exitReplay();
-  }
-  savedReplays.value = deleteUserReplay(myUid.value, replayId);
-  showToast('已删除该条复盘记录');
-}
-
-function requestStepAnalysis(
-  replay: SavedReplay,
-  stepIdx: number,
-): Promise<StepAnalysis | null> {
-  const frame = replay.frames[stepIdx];
-  if (!frame || !wsClient.isOpen() || !loggedIn.value) {
-    return Promise.resolve(null);
-  }
-  const requestId = `ana-${replay.id}-${stepIdx}-${Date.now()}`;
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (res: StepAnalysis | null): void => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      if (pendingAnalyzeWaiter?.requestId === requestId) {
-        pendingAnalyzeWaiter = null;
-      }
-      isAnalyzingStep.value = false;
-      resolve(res);
-    };
-    const timer = window.setTimeout(() => finish(null), 6_000);
-    pendingAnalyzeWaiter = { requestId, resolve: finish };
-    isAnalyzingStep.value = true;
-    wsClient.send(CmdId.ANALYZE_REQ, {
-      request_id: requestId,
-      mode: GameMode.JIEQI,
-      current_turn: frame.turn,
-      pieces: frame.pieces,
-    });
-  });
-}
-
-async function analyzeWholeReplay(): Promise<void> {
-  if (!activeReplay.value || isBatchAnalyzing.value) return;
-  if (!ensureLoggedIn()) return;
-  const replay = activeReplay.value;
-  const totalStepsToAnalyze = Math.max(0, replay.frames.length - 1);
-  if (totalStepsToAnalyze === 0) {
-    showToast('暂无可分析的走法');
-    return;
-  }
-  isBatchAnalyzing.value = true;
-  batchAnalyzeCancelled = false;
-  const attemptedFailed = new Set<number>();
-  let pausedByDisconnect = false;
-
-  const pickNextStepIndex = (): number | null => {
-    const curReplay = activeReplay.value;
-    if (!curReplay || curReplay.id !== replay.id) return null;
-    const analysisMap = curReplay.analysis ?? {};
-    // Prioritize the ply currently viewed by the user so they get instant feedback while browsing.
-    const viewedIdx = replayStepIndex.value;
-    if (
-      viewedIdx >= 0 &&
-      viewedIdx < totalStepsToAnalyze &&
-      !analysisMap[viewedIdx] &&
-      !attemptedFailed.has(viewedIdx)
-    ) {
-      return viewedIdx;
-    }
-    for (let idx = 0; idx < totalStepsToAnalyze; idx++) {
-      if (!analysisMap[idx] && !attemptedFailed.has(idx)) {
-        return idx;
-      }
-    }
-    return null;
-  };
-
-  try {
-    while (!batchAnalyzeCancelled && !unmounted) {
-      if (!wsClient.isOpen() || !loggedIn.value) {
-        pausedByDisconnect = true;
-        break;
-      }
-      const nextIdx = pickNextStepIndex();
-      if (nextIdx === null || !activeReplay.value || activeReplay.value.id !== replay.id) {
-        break;
-      }
-      analyzingStepIndex.value = nextIdx;
-      const res = await requestStepAnalysis(activeReplay.value, nextIdx);
-      if (
-        batchAnalyzeCancelled ||
-        unmounted ||
-        !activeReplay.value ||
-        activeReplay.value.id !== replay.id
-      ) {
-        break;
-      }
-      if (!res && (!wsClient.isOpen() || !loggedIn.value)) {
-        pausedByDisconnect = true;
-        break;
-      }
-      if (res) {
-        activeReplay.value = {
-          ...activeReplay.value,
-          analysis: {
-            ...(activeReplay.value.analysis || {}),
-            [nextIdx]: res,
-          },
-        };
-        savedReplays.value = updateReplayStepAnalysis(
-          myUid.value,
-          replay.id,
-          nextIdx,
-          res,
-        );
-        if (replayStepIndex.value === nextIdx) {
-          redrawBoard();
-        }
-      } else {
-        attemptedFailed.add(nextIdx);
-      }
-    }
-    if (!batchAnalyzeCancelled && !unmounted && activeReplay.value?.id === replay.id) {
-      if (pausedByDisconnect) {
-        showToast('连接已断开，分析已暂停');
-      } else if (attemptedFailed.size > 0) {
-        showToast('部分局面分析失败，可点击继续分析重试');
-      } else {
-        showToast('整局 AI 逐手分析完成');
-      }
-    }
-  } finally {
-    isBatchAnalyzing.value = false;
-    analyzingStepIndex.value = null;
-  }
-}
-
-function stopBatchAnalysis(): void {
-  const hadInflight = isBatchAnalyzing.value || isAnalyzingStep.value || pendingAnalyzeWaiter !== null;
-  const inflightReqId = pendingAnalyzeWaiter?.requestId ?? '';
-  batchAnalyzeCancelled = true;
-  isBatchAnalyzing.value = false;
-  isAnalyzingStep.value = false;
-  analyzingStepIndex.value = null;
-  if (pendingAnalyzeWaiter) {
-    const waiter = pendingAnalyzeWaiter;
-    pendingAnalyzeWaiter = null;
-    waiter.resolve(null);
-  }
-  if (hadInflight && wsClient.isOpen() && loggedIn.value) {
-    wsClient.send(CmdId.ANALYZE_CANCEL_REQ, {
-      request_id: inflightReqId,
-    });
-  }
-}
-
 function handleBoardClick(ev: MouseEvent): void {
   if (activeReplay.value) return;
   if (!renderer || !snapshot.value) return;
@@ -4547,14 +3559,6 @@ watch(isInPlayingMatch, (playing, wasPlaying) => {
   }
 });
 
-watch(isBattleView, (inBattle) => {
-  if (inBattle) {
-    void startBattleWallpaperWindow();
-  } else {
-    stopBattleWallpaperWindow();
-  }
-});
-
 onMounted(() => {
   document.documentElement.dataset.theme = 'dark';
   try {
@@ -4564,17 +3568,6 @@ onMounted(() => {
     }
   } catch {
     // Fallback to defaults.
-  }
-
-  if (activeWallpaper.value) {
-    if (activeWallpaper.value.fullUrl) {
-      void applyWallpaper(activeWallpaper.value, false);
-    } else {
-      displayedWallpaper.value = activeWallpaper.value;
-    }
-  }
-  if (isBattleView.value) {
-    void startBattleWallpaperWindow();
   }
 
   const savedToken = sessionStorage.getItem(STORAGE_JWT_KEY) || '';
@@ -4680,18 +3673,7 @@ onBeforeUnmount(() => {
   unmounted = true;
   clearPreloadOverlayTimer();
   clearPveReadyTimer();
-  clearWallpaperFadeTimer();
   clearReloadAfterLeaveTimer();
-  stopBattleWallpaperWindow();
-  activeDecodedWallpaperImg = null;
-  if (wallpaperFetchController) {
-    wallpaperFetchController.abort();
-    wallpaperFetchController = null;
-  }
-  if (wallpaperAppendController) {
-    wallpaperAppendController.abort();
-    wallpaperAppendController = null;
-  }
   settlePendingRoomRestore();
   settlePendingAuthLogin(false);
   if (sessionChannel) {
