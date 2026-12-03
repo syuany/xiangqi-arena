@@ -220,12 +220,15 @@ type UpdateProfileReq struct {
 	AvatarID string `json:"avatar_id,omitempty"`
 }
 
-// UpdateProfileResp 表示资料更新成功响应。
+// UpdateProfileResp 表示资料更新成功响应（若触发礼品码兑换则附带最新积分）。
 type UpdateProfileResp struct {
 	UID              int64  `json:"uid"`
 	Nickname         string `json:"nickname"`
 	AvatarID         string `json:"avatar_id,omitempty"`
 	RemainingRenames int    `json:"remaining_renames"`
+	GiftRedeemed     bool   `json:"gift_redeemed,omitempty"`
+	GiftDelta        int64  `json:"gift_delta,omitempty"`
+	Points           int64  `json:"points,omitempty"`
 }
 
 // HeartbeatResp 表示心跳响应载荷。

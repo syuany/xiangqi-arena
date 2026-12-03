@@ -11,6 +11,7 @@ type Config struct {
 	StaticDir       string // 可选：H5 静态资源目录（如 web-client/dist），非空时由 Gateway 同端口托管
 	DataDir         string // 可选：用户档案与商城皮肤持久化目录（落盘 users.json 与 shop.json）
 	DevAccounts     []string
+	GiftCode        string // 改名入口隐藏礼品码（兑换 +1,000,000 积分）
 	MatchAddr       string
 	LobbyAddr       string
 	ShopAddr        string
@@ -38,6 +39,7 @@ func LoadFromEnv() Config {
 		StaticDir:       getEnv("STATIC_DIR", ""),
 		DataDir:         getEnv("DATA_DIR", ""),
 		DevAccounts:     parseCSVList(rawDevAccounts),
+		GiftCode:        getEnv("GIFT_CODE", "XIANGQI2026MILLION"),
 		MatchAddr:       getEnv("MATCH_ADDR", ":8081"),
 		LobbyAddr:       getEnv("LOBBY_ADDR", ":8082"),
 		ShopAddr:        getEnv("SHOP_ADDR", ":8083"),

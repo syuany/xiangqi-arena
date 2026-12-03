@@ -14,7 +14,15 @@ const INVALID_SOUND_GAIN = 0.28;
 const INVALID_PLAYBACK_RATE = 0.72;
 const DEFAULT_PLAYBACK_RATE = 1.0;
 
-type SoundKey = 'select' | 'move' | 'capture' | 'flip' | 'check' | 'win' | 'lose';
+type SoundKey =
+  | 'select'
+  | 'move'
+  | 'capture'
+  | 'flip'
+  | 'check'
+  | 'win'
+  | 'lose'
+  | 'lowtime';
 
 const SOUND_KEYS: readonly SoundKey[] = [
   'select',
@@ -24,6 +32,7 @@ const SOUND_KEYS: readonly SoundKey[] = [
   'check',
   'win',
   'lose',
+  'lowtime',
 ];
 
 const SOUND_GAIN: Readonly<Record<SoundKey, number>> = {
@@ -34,6 +43,7 @@ const SOUND_GAIN: Readonly<Record<SoundKey, number>> = {
   check: 0.85,
   win: 0.88,
   lose: 0.84,
+  lowtime: 0.6,
 };
 
 interface SamplePlayOptions {
@@ -109,14 +119,49 @@ export class SoundEngine {
     this.playSample(ctx, 'select');
   }
 
-  /** Plays a crisp low-time countdown tick (pitched higher under 5 seconds). */
+  /** Plays a crisp low-time countdown tick using the Lichess LowTime sample (with WebAudio synth fallback). */
   playCountdownTick(urgent = false): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
-    this.playSample(ctx, 'select', {
-      gain: urgent ? 0.44 : 0.28,
-      playbackRate: urgent ? 1.42 : 1.18,
-    });
+    if (this.buffers.has('lowtime')) {
+      this.playSample(ctx, 'lowtime', {
+        gain: urgent ? 0.68 : 0.44,
+        playbackRate: urgent ? 1.12 : 1.0,
+      });
+      return;
+    }
+    if (!this.loading.has('lowtime')) {
+      void this.loadSample(ctx, 'lowtime');
+    }
+    this.playSynthCountdownTick(ctx, urgent);
+  }
+
+  private playSynthCountdownTick(ctx: AudioContext, urgent: boolean): void {
+    const trigger = (): void => {
+      try {
+        if (ctx.state !== 'running') return;
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(urgent ? 880 : 660, now);
+        gain.gain.setValueAtTime(urgent ? 0.16 : 0.1, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.08);
+      } catch {
+        // Ignore playback errors on closed/interrupted contexts.
+      }
+    };
+    if (ctx.state === 'suspended') {
+      void ctx.resume().then(trigger, () => {
+        // Autoplay policy blocked resume until next user gesture.
+      });
+      return;
+    }
+    trigger();
   }
 
   /** Plays a crisp hardwood placement click ("da") for a standard move. */

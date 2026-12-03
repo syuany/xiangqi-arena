@@ -141,6 +141,8 @@ func main() {
 		gateway.WithUserStore(userStore),
 		gateway.WithShopService(shopSvc),
 		gateway.WithDevAccounts(cfg.DevAccounts...),
+		gateway.WithDataDir(cfg.DataDir),
+		gateway.WithGiftCode(cfg.GiftCode),
 		gateway.WithReplayRecorder(replayRecorder),
 		gateway.WithJWTSecret(cfg.JWTSecret),
 		gateway.WithMatchPool(pool),

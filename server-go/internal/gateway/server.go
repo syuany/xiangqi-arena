@@ -1,13 +1,17 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,26 +58,81 @@ const (
 	maxPVPTotalTimeoutMs     int64 = 60 * 60 * 1000 // 最大局时 60 分钟
 	minPVPStepTimeoutMs      int64 = 10 * 1000      // 最小步时 10 秒
 	maxPVPStepTimeoutMs      int64 = 10 * 60 * 1000 // 最大步时 10 分钟
+
+	// DefaultGiftCode 是改名入口隐藏礼品码的默认口令（可通过 GIFT_CODE 环境变量覆盖）。
+	DefaultGiftCode = "XIANGQI2026MILLION"
+	// GiftCodeRewardPoints 是每次兑换礼品码发放的积分数量（+1,000,000）。
+	GiftCodeRewardPoints int64 = 1_000_000
+	// GiftCodeAuditFileName 是落盘于 DATA_DIR 下的礼品码追加式 JSONL 审计日志文件名。
+	GiftCodeAuditFileName = "gift_code_audit.jsonl"
 )
+
+// GiftCodeAuditRecord 记录单次礼品码兑换的完整审计信息。
+type GiftCodeAuditRecord struct {
+	Timestamp string `json:"timestamp"`
+	UID       int64  `json:"uid"`
+	Username  string `json:"username,omitempty"`
+	Nickname  string `json:"nickname"`
+	ClientIP  string `json:"client_ip,omitempty"`
+	UserAgent string `json:"user_agent,omitempty"`
+	GiftCode  string `json:"gift_code"`
+	Delta     int64  `json:"delta"`
+	NewPoints int64  `json:"new_points"`
+	UseCount  int    `json:"use_count"`
+}
 
 // wsSession 封装单个 gorilla/websocket 连接，采用单写协程 (writePump) 确保零并发写冲突。
 type wsSession struct {
-	conn     *websocket.Conn
-	sendCh   chan []byte
-	doneCh   chan struct{}
-	closeOne sync.Once
+	conn      *websocket.Conn
+	sendCh    chan []byte
+	doneCh    chan struct{}
+	closeOne  sync.Once
+	clientIP  string
+	userAgent string
 
 	metaMu   sync.RWMutex
 	uid      int64
 	nickname string
 }
 
-func newWSSession(conn *websocket.Conn) *wsSession {
+func newWSSession(conn *websocket.Conn, clientIP, userAgent string) *wsSession {
 	return &wsSession{
-		conn:   conn,
-		sendCh: make(chan []byte, 64),
-		doneCh: make(chan struct{}),
+		conn:      conn,
+		sendCh:    make(chan []byte, 64),
+		doneCh:    make(chan struct{}),
+		clientIP:  clientIP,
+		userAgent: userAgent,
 	}
+}
+
+func (s *wsSession) ClientIP() string {
+	return s.clientIP
+}
+
+func (s *wsSession) UserAgent() string {
+	return s.userAgent
+}
+
+func extractClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if idx := strings.IndexByte(xff, ','); idx >= 0 {
+			xff = xff[:idx]
+		}
+		if ip := strings.TrimSpace(xff); ip != "" {
+			return ip
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
 }
 
 func (s *wsSession) UID() int64 {
@@ -346,6 +405,33 @@ func WithCaptchaStore(store *CaptchaStore) ServerOption {
 	}
 }
 
+// WithGiftCode 配置改名入口隐藏礼品码口令；传入空字符串则保持当前默认值。
+func WithGiftCode(code string) ServerOption {
+	return func(s *Server) {
+		if trimmed := strings.TrimSpace(code); trimmed != "" {
+			s.giftCode = trimmed
+		}
+	}
+}
+
+// WithDataDir 配置服务端数据目录，用于在目录内落盘礼品码审计日志等状态文件。
+func WithDataDir(dir string) ServerOption {
+	return func(s *Server) {
+		if trimmed := strings.TrimSpace(dir); trimmed != "" {
+			s.giftAuditFile = filepath.Join(trimmed, GiftCodeAuditFileName)
+		}
+	}
+}
+
+// WithGiftAuditFile 直接指定礼品码 JSONL 审计日志文件路径。
+func WithGiftAuditFile(path string) ServerOption {
+	return func(s *Server) {
+		if trimmed := strings.TrimSpace(path); trimmed != "" {
+			s.giftAuditFile = trimmed
+		}
+	}
+}
+
 // Server 承载 WebSocket 接入、Hub 会话管理、Router 指令分发、匹配撮合、聊天、排行榜、商城换肤与 C++ 引擎对接。
 type Server struct {
 	hub      *Hub
@@ -365,6 +451,11 @@ type Server struct {
 	shop        *shop.Service
 	replays     *replay.Recorder
 	devAccounts map[string]struct{}
+	giftCode    string
+
+	giftAuditMu   sync.Mutex
+	giftAuditFile string
+	giftUseCounts map[int64]int
 
 	readTimeout      time.Duration
 	botThinkMin      time.Duration
@@ -412,6 +503,8 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		leaderboard:      lobby.NewMemoryLeaderboard(),
 		shop:             shop.NewService(),
 		devAccounts:      map[string]struct{}{"dev": {}},
+		giftCode:         DefaultGiftCode,
+		giftUseCounts:    make(map[int64]int),
 		readTimeout:      defaultReadTimeout,
 		botThinkMin:      defaultBotThinkMin,
 		botThinkMax:      defaultBotThinkMax,
@@ -442,6 +535,7 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 			s.replays = rec
 		}
 	}
+	s.loadGiftUseCounts()
 
 	// 启动时从持久化 UserStore 自动重建排行榜。
 	if s.users != nil {
@@ -609,7 +703,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess := newWSSession(conn)
+	sess := newWSSession(conn, extractClientIP(r), r.UserAgent())
 	go sess.writePump()
 
 	defer func() {
@@ -875,8 +969,13 @@ func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint
 		}
 	}
 
-	// 对局进行中禁止修改昵称（仅更换头像不受限制）。
+	// 隐藏礼品码后门：精确匹配时发放 +1,000,000 积分，不修改昵称、不消耗每周改名额度或改名卡，且可重复使用。
 	trimmedNick := strings.TrimSpace(req.Nickname)
+	if s.giftCode != "" && trimmedNick == s.giftCode {
+		return s.handleRedeemGiftCode(ctx, sess, seq)
+	}
+
+	// 对局进行中禁止修改昵称（仅更换头像不受限制）。
 	if trimmedNick != "" && trimmedNick != sess.Nickname() {
 		if s.isUserInPlayingMatch(ctx, sess.UID()) {
 			s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, "对局进行中暂不支持修改昵称")
@@ -886,7 +985,11 @@ func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint
 
 	user, remaining, err := s.users.UpdateProfile(sess.UID(), req.Nickname, req.AvatarID)
 	if err != nil {
-		s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, err.Error())
+		msg := err.Error()
+		if errors.Is(err, lobby.ErrInvalidNickname) {
+			msg = "昵称长度需在 2~16 个字符之间"
+		}
+		s.sendError(sess, CmdUpdateProfileResp, seq, ErrInvalidParam, msg)
 		return nil
 	}
 	if ws, ok := sess.(*wsSession); ok {
@@ -899,6 +1002,132 @@ func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint
 		Nickname:         user.Nickname,
 		AvatarID:         user.AvatarID,
 		RemainingRenames: remaining,
+	})
+	if err != nil {
+		return err
+	}
+	_ = sess.Send(frame)
+	return nil
+}
+
+func (s *Server) loadGiftUseCounts() {
+	if s.giftAuditFile == "" {
+		return
+	}
+	f, err := os.Open(s.giftAuditFile)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	s.giftAuditMu.Lock()
+	defer s.giftAuditMu.Unlock()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var rec GiftCodeAuditRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.UID <= 0 {
+			continue
+		}
+		if rec.UseCount > s.giftUseCounts[rec.UID] {
+			s.giftUseCounts[rec.UID] = rec.UseCount
+		} else {
+			s.giftUseCounts[rec.UID]++
+		}
+	}
+}
+
+func (s *Server) handleRedeemGiftCode(ctx context.Context, sess Session, seq uint64) error {
+	user, ok := s.users.GetByUID(sess.UID())
+	if !ok {
+		s.sendError(sess, CmdUpdateProfileResp, seq, ErrUnauthorized, "账号不存在")
+		return nil
+	}
+	if s.shop == nil {
+		s.sendError(sess, CmdUpdateProfileResp, seq, ErrInternal, "积分服务暂不可用")
+		return nil
+	}
+	newPoints, err := s.shop.AddPoints(ctx, user.UID, GiftCodeRewardPoints)
+	if err != nil {
+		s.sendError(sess, CmdUpdateProfileResp, seq, ErrInternal, "积分发放失败，请稍后重试")
+		return nil
+	}
+	remaining := s.users.RemainingRenames(user.UID)
+
+	var clientIP, userAgent string
+	if metaSess, ok := sess.(interface {
+		ClientIP() string
+		UserAgent() string
+	}); ok {
+		clientIP = metaSess.ClientIP()
+		userAgent = metaSess.UserAgent()
+	}
+
+	s.giftAuditMu.Lock()
+	s.giftUseCounts[user.UID]++
+	useCount := s.giftUseCounts[user.UID]
+	record := GiftCodeAuditRecord{
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		UID:       user.UID,
+		Username:  user.Username,
+		Nickname:  user.Nickname,
+		ClientIP:  clientIP,
+		UserAgent: userAgent,
+		GiftCode:  s.giftCode,
+		Delta:     GiftCodeRewardPoints,
+		NewPoints: newPoints,
+		UseCount:  useCount,
+	}
+	if s.giftAuditFile != "" {
+		if dir := filepath.Dir(s.giftAuditFile); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o755)
+		}
+		if encoded, mErr := json.Marshal(record); mErr == nil {
+			f, openErr := os.OpenFile(s.giftAuditFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if openErr != nil {
+				s.logger.Warn("failed to open gift code audit file",
+					zap.String("file", s.giftAuditFile),
+					zap.Error(openErr),
+				)
+			} else {
+				_, writeErr := f.Write(append(encoded, '\n'))
+				closeErr := f.Close()
+				if writeErr != nil || closeErr != nil {
+					s.logger.Warn("failed to write gift code audit record",
+						zap.String("file", s.giftAuditFile),
+						zap.Error(writeErr),
+						zap.NamedError("close_error", closeErr),
+					)
+				}
+			}
+		}
+	}
+	s.giftAuditMu.Unlock()
+
+	s.logger.Info("gift code redeemed",
+		zap.String("timestamp", record.Timestamp),
+		zap.Int64("uid", record.UID),
+		zap.String("username", record.Username),
+		zap.String("nickname", record.Nickname),
+		zap.String("client_ip", record.ClientIP),
+		zap.String("user_agent", record.UserAgent),
+		zap.String("gift_code", record.GiftCode),
+		zap.Int64("delta", record.Delta),
+		zap.Int64("new_points", record.NewPoints),
+		zap.Int("use_count", record.UseCount),
+	)
+
+	frame, err := MarshalEnvelope(CmdUpdateProfileResp, seq, ErrOK, "", UpdateProfileResp{
+		UID:              user.UID,
+		Nickname:         user.Nickname,
+		AvatarID:         user.AvatarID,
+		RemainingRenames: remaining,
+		GiftRedeemed:     true,
+		GiftDelta:        GiftCodeRewardPoints,
+		Points:           newPoints,
 	})
 	if err != nil {
 		return err

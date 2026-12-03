@@ -205,6 +205,21 @@ func (s *Service) EnsureMinPoints(ctx context.Context, uid, minPoints int64) (in
 	return s.repo.EnsureMinPoints(ctx, uid, minPoints)
 }
 
+// AddPoints acquires the per-user lock and atomically adds delta (> 0) to the
+// player's points balance, returning the updated total.
+func (s *Service) AddPoints(ctx context.Context, uid, delta int64) (int64, error) {
+	if uid <= 0 || delta <= 0 {
+		return 0, ErrInvalidParam
+	}
+	unlock, err := s.locker.Lock(ctx, fmt.Sprintf("%s%d", userLockPrefix, uid), s.lockTTL)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
+	return s.repo.AddPoints(ctx, uid, delta)
+}
+
 // RewardMatch idempotently distributes default post-match points (+100 win /
 // +40 draw / +20 loss) keyed by matchID.
 func (s *Service) RewardMatch(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {

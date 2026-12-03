@@ -309,12 +309,15 @@ export interface LoginResp {
   room_id?: string;
 }
 
-/** Response confirming updated nickname/avatar and remaining daily rename quota. */
+/** Response confirming updated nickname/avatar, remaining rename quota, or gift redemption. */
 export interface UpdateProfileResp {
   uid: number;
   nickname: string;
   avatar_id?: string;
   remaining_renames: number;
+  gift_redeemed?: boolean;
+  gift_delta?: number;
+  points?: number;
 }
 
 /** Single shop catalog skin or utility item with ownership and equip status. */

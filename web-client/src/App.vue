@@ -117,7 +117,6 @@ import {
   toggleFavoriteWallpaper,
 } from './game/wallpapers';
 
-type ThemeMode = 'dark' | 'light';
 type DrawerTab =
   | 'create'
   | 'join'
@@ -182,7 +181,6 @@ function validateRegistrationPassword(
 
 const STORAGE_JWT_KEY = 'xiangqi_jwt_token';
 const STORAGE_NICKNAME_KEY = 'xiangqi_nickname';
-const STORAGE_THEME_KEY = 'xiangqi_theme';
 const STORAGE_AI_PIECE_SKIN_KEY = 'xiangqi_ai_piece_skin_id';
 const STORAGE_PVE_SIDE_KEY = 'xiangqi_pve_preferred_side';
 const STORAGE_BOARD_OPACITY_KEY = 'xiangqi_board_opacity';
@@ -241,7 +239,6 @@ const canvasRef = ref<HTMLCanvasElement | null>(null);
 let renderer: BoardRenderer | null = null;
 let unmounted = false;
 
-const theme = ref<ThemeMode>('dark');
 const currentView = ref<AppView>('home');
 const pveReadyStage = ref<PveReadyStage>('none');
 const lobbyFriendMode = ref<LobbyFriendMode>(null);
@@ -1264,20 +1261,6 @@ function showToast(msg: string): void {
   }, TOAST_DURATION_MS);
 }
 
-function applyTheme(mode: ThemeMode): void {
-  theme.value = mode;
-  document.documentElement.dataset.theme = mode;
-  try {
-    localStorage.setItem(STORAGE_THEME_KEY, mode);
-  } catch {
-    // Ignore storage quota errors.
-  }
-}
-
-function toggleTheme(): void {
-  applyTheme(theme.value === 'dark' ? 'light' : 'dark');
-}
-
 function toggleSound(): void {
   isMuted.value = soundEngine.toggleMuted();
   showToast(isMuted.value ? '已静音' : '音效已开启');
@@ -1286,7 +1269,11 @@ function toggleSound(): void {
 function toggleDrawer(tab: DrawerTab): void {
   if (tab === 'create' || tab === 'join') {
     activeDrawer.value = null;
-    roomDialogMode.value = roomDialogMode.value === tab ? null : tab;
+    const nextMode = roomDialogMode.value === tab ? null : tab;
+    if (nextMode === 'join') {
+      joinRoomIdInput.value = '';
+    }
+    roomDialogMode.value = nextMode;
     return;
   }
   roomDialogMode.value = null;
@@ -2416,6 +2403,17 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.UPDATE_PROFILE_RESP: {
       const resp = env.payload as UpdateProfileResp;
       isUpdatingProfile.value = false;
+      if (resp.gift_redeemed) {
+        const delta = resp.gift_delta ?? 1_000_000;
+        myPoints.value =
+          typeof resp.points === 'number'
+            ? resp.points
+            : myPoints.value + delta;
+        renameInput.value = resp.nickname;
+        remainingRenames.value = resp.remaining_renames;
+        showToast(`兑换成功，积分 +${delta.toLocaleString()}`);
+        break;
+      }
       const nickChanged = resp.nickname !== myNickname.value;
       myNickname.value = resp.nickname;
       renameInput.value = resp.nickname;
@@ -3873,14 +3871,49 @@ function handleSelectPvpTimePreset(preset: TimeControlPreset): void {
   });
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy execCommand fallback below.
+    }
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    try {
+      textarea.focus();
+      textarea.select();
+      textarea.setSelectionRange(0, textarea.value.length);
+      return document.execCommand('copy');
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function toggleLobbyFriendMode(mode: 'create' | 'join'): void {
+  const nextMode = lobbyFriendMode.value === mode ? null : mode;
+  if (nextMode === 'join') {
+    joinRoomIdInput.value = '';
+  }
+  lobbyFriendMode.value = nextMode;
+}
+
 async function handleCopyRoomId(roomId: string): Promise<void> {
   if (!roomId) return;
-  try {
-    await navigator.clipboard.writeText(roomId);
-    showToast(`已复制房间号 ${roomId}`);
-  } catch {
-    showToast(`房间号：${roomId}`);
-  }
+  const ok = await copyTextToClipboard(roomId);
+  showToast(ok ? '房间号已复制' : '复制失败，请手动复制');
 }
 
 function handleResign(): void {
@@ -4023,21 +4056,13 @@ function handleRename(): void {
     showToast('游客账号不支持修改昵称和头像，请先注册正式账号');
     return;
   }
-  if (isInPlayingMatch.value) {
-    showToast('对局进行中暂不支持修改昵称');
-    return;
-  }
   const nextNick = renameInput.value.trim();
-  if (nextNick.length < 2 || nextNick.length > 16) {
-    showToast('昵称长度需在 2~16 个字符之间');
+  if (!nextNick) {
+    showToast('请输入新昵称');
     return;
   }
   if (nextNick === myNickname.value) {
     showToast('昵称未发生变化');
-    return;
-  }
-  if (remainingRenames.value <= 0) {
-    showToast('当前剩余改名次数不足，可在商城兑换改名卡');
     return;
   }
   isUpdatingProfile.value = true;
@@ -4529,12 +4554,8 @@ watch(isBattleView, (inBattle) => {
 });
 
 onMounted(() => {
-  let initialTheme: ThemeMode = 'dark';
+  document.documentElement.dataset.theme = 'dark';
   try {
-    const saved = localStorage.getItem(STORAGE_THEME_KEY);
-    if (saved === 'light' || saved === 'dark') {
-      initialTheme = saved;
-    }
     const savedSide = Number(localStorage.getItem(STORAGE_PVE_SIDE_KEY));
     if (savedSide === Side.RED || savedSide === Side.BLACK) {
       preferredPvESide.value = savedSide;
@@ -4542,7 +4563,6 @@ onMounted(() => {
   } catch {
     // Fallback to defaults.
   }
-  applyTheme(initialTheme);
 
   if (activeWallpaper.value) {
     if (activeWallpaper.value.fullUrl) {
@@ -4712,7 +4732,7 @@ onBeforeUnmount(() => {
       'is-fullscreen': isFullscreen,
       'has-battle-wallpaper': showBattleWallpaper,
     }"
-    :data-theme="theme"
+    data-theme="dark"
   >
     <!-- Full-bleed battle room wallpaper layers (underlay + opacity crossfade foreground) -->
     <div
@@ -4853,6 +4873,9 @@ onBeforeUnmount(() => {
                   <div class="account-nickname">
                     <span>{{ myNickname }}</span>
                     <span v-if="isGuest" class="account-guest-badge">游客</span>
+                  </div>
+                  <div v-if="!isGuest && myUsername" class="account-username">
+                    @{{ myUsername }}
                   </div>
                   <div class="account-meta-line">
                     <span>棋力：<strong>{{ myElo }}</strong></span>
@@ -5067,23 +5090,15 @@ onBeforeUnmount(() => {
                         <input
                           v-model="renameInput"
                           class="field-input"
-                          maxlength="16"
+                          maxlength="32"
                           placeholder="2~16 个字符"
-                          :disabled="
-                            isInPlayingMatch ||
-                            isUpdatingProfile ||
-                            remainingRenames <= 0
-                          "
+                          :disabled="isUpdatingProfile"
                           @keyup.enter="handleRename"
                         />
                         <button
                           class="ghost-btn"
                           type="button"
-                          :disabled="
-                            isInPlayingMatch ||
-                            isUpdatingProfile ||
-                            remainingRenames <= 0
-                          "
+                          :disabled="isUpdatingProfile"
                           @click="handleRename"
                         >
                           保存
@@ -5097,42 +5112,6 @@ onBeforeUnmount(() => {
                       </p>
                     </div>
                   </template>
-
-                  <button
-                    class="account-menu-row"
-                    type="button"
-                    @click="toggleTheme"
-                  >
-                    <span class="account-menu-left">
-                      <svg
-                        v-if="theme === 'dark'"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                      </svg>
-                      <svg
-                        v-else
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <circle cx="12" cy="12" r="4" />
-                        <path
-                          d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
-                        />
-                      </svg>
-                      <span>主题：{{ theme === 'dark' ? '深色' : '浅色' }}</span>
-                    </span>
-                    <span class="account-menu-chevron" aria-hidden="true">›</span>
-                  </button>
 
                   <div class="account-menu-divider" />
 
@@ -5207,81 +5186,10 @@ onBeforeUnmount(() => {
                     以游客身份快速体验
                   </button>
                 </div>
-                <div class="account-menu-divider" />
-                <div class="account-menu">
-                  <button
-                    class="account-menu-row"
-                    type="button"
-                    @click="toggleTheme"
-                  >
-                    <span class="account-menu-left">
-                      <svg
-                        v-if="theme === 'dark'"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                      </svg>
-                      <svg
-                        v-else
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <circle cx="12" cy="12" r="4" />
-                        <path
-                          d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
-                        />
-                      </svg>
-                      <span>主题：{{ theme === 'dark' ? '深色' : '浅色' }}</span>
-                    </span>
-                    <span class="account-menu-chevron" aria-hidden="true">›</span>
-                  </button>
-                </div>
               </template>
             </div>
           </Transition>
         </div>
-
-        <button
-          class="icon-btn"
-          :title="theme === 'dark' ? '切换浅色' : '切换深色'"
-          :aria-label="theme === 'dark' ? '切换浅色' : '切换深色'"
-          @click="toggleTheme"
-        >
-          <svg
-            v-if="theme === 'dark'"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <circle cx="12" cy="12" r="4" />
-            <path
-              d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
-            />
-          </svg>
-          <svg
-            v-else
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-          </svg>
-        </button>
 
         <button
           class="icon-btn"
@@ -5457,6 +5365,7 @@ onBeforeUnmount(() => {
               <button
                 class="auth-eye-btn"
                 type="button"
+                tabindex="-1"
                 :aria-label="authShowPassword ? '隐藏密码' : '显示密码'"
                 :title="authShowPassword ? '隐藏密码' : '显示密码'"
                 @click="authShowPassword = !authShowPassword"
@@ -5506,6 +5415,7 @@ onBeforeUnmount(() => {
               <button
                 class="auth-eye-btn"
                 type="button"
+                tabindex="-1"
                 :aria-label="authShowConfirmPassword ? '隐藏确认密码' : '显示确认密码'"
                 :title="authShowConfirmPassword ? '隐藏确认密码' : '显示确认密码'"
                 @click="authShowConfirmPassword = !authShowConfirmPassword"
@@ -5876,10 +5786,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="jieqi-friend-tab"
                 :class="{ active: lobbyFriendMode === 'create' }"
-                @click="
-                  lobbyFriendMode =
-                    lobbyFriendMode === 'create' ? null : 'create'
-                "
+                @click="toggleLobbyFriendMode('create')"
               >
                 创建房间
               </button>
@@ -5887,9 +5794,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="jieqi-friend-tab"
                 :class="{ active: lobbyFriendMode === 'join' }"
-                @click="
-                  lobbyFriendMode = lobbyFriendMode === 'join' ? null : 'join'
-                "
+                @click="toggleLobbyFriendMode('join')"
               >
                 加入房间
               </button>
@@ -6138,11 +6043,7 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="pve-ready-card pvp-ready-card">
-                  <div class="pve-ready-title-wrap">
-                    <span class="pve-ready-title-diamond" aria-hidden="true" />
-                    <span class="pve-ready-title">好友对战</span>
-                    <span class="pve-ready-title-diamond" aria-hidden="true" />
-                  </div>
+                  <h3 class="pvp-ready-title">好友对战</h3>
 
                   <div class="pvp-room-code-row">
                     <span class="pvp-room-code-label">房间号</span>
@@ -6700,7 +6601,7 @@ onBeforeUnmount(() => {
             class="tool-btn"
             :class="{ active: isOfferingDraw }"
             :disabled="!canOfferDraw"
-            title="向 AI 请求和棋"
+            :title="isPvERoom ? '向 AI 请求和棋' : '请求和棋'"
             @click="handleOfferDraw"
           >
             <svg
@@ -8167,26 +8068,6 @@ onBeforeUnmount(() => {
   touch-action: manipulation;
 }
 
-.app-root[data-theme='light'] {
-  --bg-page: #f5f4f0;
-  --bg-nav: rgba(245, 244, 240, 0.92);
-  --bg-surface: #ffffff;
-  --bg-drawer: rgba(255, 255, 255, 0.94);
-  --bg-input: #f2f1ed;
-  --bg-hover: rgba(0, 0, 0, 0.05);
-  --bg-active: rgba(0, 0, 0, 0.09);
-  --border-subtle: rgba(0, 0, 0, 0.08);
-  --border-strong: rgba(0, 0, 0, 0.18);
-  --text-primary: #18191c;
-  --text-secondary: #555961;
-  --text-muted: #7c818a;
-  --icon-color: #555961;
-  --icon-hover: #111315;
-  --solid-bg: #1d1f24;
-  --solid-text: #f5f4f0;
-  --check-accent: #a6342c;
-}
-
 /* Minimalist top bar (48px) */
 .nav-bar {
   height: 48px;
@@ -8415,12 +8296,6 @@ onBeforeUnmount(() => {
   z-index: 60;
 }
 
-.app-root[data-theme='light'] .account-popover {
-  box-shadow:
-    0 16px 40px rgba(15, 23, 42, 0.14),
-    0 2px 8px rgba(15, 23, 42, 0.06);
-}
-
 .account-pop-enter-active,
 .account-pop-leave-active {
   transition:
@@ -8463,6 +8338,18 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: var(--text-primary);
   line-height: 1.25;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-username {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+  line-height: 1.2;
+  margin-top: -2px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -8792,14 +8679,6 @@ onBeforeUnmount(() => {
     linear-gradient(180deg, #10141c 0%, #151924 52%, #19181e 100%);
 }
 
-.app-root[data-theme='light'] .home-stage {
-  background:
-    radial-gradient(920px 540px at 24% 22%, rgba(92, 152, 168, 0.24), transparent 66%),
-    radial-gradient(840px 500px at 78% 26%, rgba(132, 122, 186, 0.18), transparent 66%),
-    radial-gradient(960px 460px at 50% 94%, rgba(214, 174, 124, 0.24), transparent 70%),
-    linear-gradient(180deg, #edf2f6 0%, #f3f2ee 56%, #f5efe7 100%);
-}
-
 /* Soft vertical fluted glass light-pillars (ref/5.png aesthetic) */
 .home-aurora-ribs {
   position: absolute;
@@ -8813,16 +8692,6 @@ onBeforeUnmount(() => {
     rgba(255, 255, 255, 0.03) 48px
   );
   mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.82) 0%, rgba(0, 0, 0, 0.95) 60%, rgba(0, 0, 0, 0.5) 100%);
-}
-
-.app-root[data-theme='light'] .home-aurora-ribs {
-  background-image: repeating-linear-gradient(
-    90deg,
-    rgba(255, 255, 255, 0.36) 0px,
-    rgba(255, 255, 255, 0.06) 18px,
-    rgba(24, 34, 52, 0.035) 34px,
-    rgba(255, 255, 255, 0.24) 48px
-  );
 }
 
 .home-flagship {
@@ -8854,11 +8723,6 @@ onBeforeUnmount(() => {
   line-height: 1.1;
   color: var(--text-primary);
   text-shadow: 0 6px 32px rgba(0, 0, 0, 0.28);
-}
-
-.app-root[data-theme='light'] .home-flagship-title {
-  color: #161b24;
-  text-shadow: 0 4px 24px rgba(255, 255, 255, 0.65);
 }
 
 .home-flagship-slogan {
@@ -8898,30 +8762,15 @@ onBeforeUnmount(() => {
     box-shadow 0.2s ease;
 }
 
-.app-root[data-theme='light'] .home-mode-card {
-  background: rgba(255, 255, 255, 0.72);
-  border-color: rgba(15, 23, 42, 0.09);
-}
-
 .home-mode-card.is-active {
   border-color: rgba(255, 255, 255, 0.34);
   background: rgba(255, 255, 255, 0.09);
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
 }
 
-.app-root[data-theme='light'] .home-mode-card.is-active {
-  background: rgba(255, 255, 255, 0.94);
-  border-color: rgba(24, 25, 28, 0.26);
-  box-shadow: 0 14px 30px rgba(20, 28, 44, 0.1);
-}
-
 .home-mode-card.is-active:hover {
   transform: translateY(-3px);
   border-color: rgba(255, 255, 255, 0.58);
-}
-
-.app-root[data-theme='light'] .home-mode-card.is-active:hover {
-  border-color: rgba(24, 25, 28, 0.46);
 }
 
 .home-mode-card.is-soon {
@@ -9087,10 +8936,6 @@ onBeforeUnmount(() => {
   font-size: 12px;
   letter-spacing: 0.08em;
   color: var(--text-secondary);
-}
-
-.app-root[data-theme='light'] .home-pillars {
-  background: rgba(255, 255, 255, 0.58);
 }
 
 .home-pillar-sep {
@@ -9442,12 +9287,6 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-.app-root[data-theme='light'] .seat-ready-pill {
-  color: #21854d;
-  background: rgba(33, 133, 77, 0.1);
-  border-color: rgba(33, 133, 77, 0.28);
-}
-
 /* Board-center classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) */
 .pve-ready-overlay {
   position: absolute;
@@ -9637,10 +9476,6 @@ onBeforeUnmount(() => {
   -webkit-backdrop-filter: blur(18px);
 }
 
-.app-root[data-theme='light'] .preload-overlay {
-  background: rgba(245, 244, 240, 0.66);
-}
-
 .preload-minimal {
   width: min(260px, 78vw);
   display: flex;
@@ -9666,20 +9501,11 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-.app-root[data-theme='light'] .preload-track {
-  background: rgba(0, 0, 0, 0.22);
-}
-
 .preload-fill {
   height: 100%;
   border-radius: 999px;
   background: #ffffff;
   transition: width 0.16s ease-out;
-}
-
-.app-root[data-theme='light'] .preload-fill {
-  background: #ffffff;
-  box-shadow: 0 0 4px rgba(0, 0, 0, 0.18);
 }
 
 .preload-error-text {
@@ -10424,21 +10250,6 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.26);
 }
 
-:root[data-theme='light'] .drawer-body,
-:root[data-theme='light'] .wp-grid-scroll {
-  scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
-}
-
-:root[data-theme='light'] .drawer-body::-webkit-scrollbar-thumb,
-:root[data-theme='light'] .wp-grid-scroll::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.22);
-}
-
-:root[data-theme='light'] .drawer-body::-webkit-scrollbar-thumb:hover,
-:root[data-theme='light'] .wp-grid-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.35);
-}
-
 .drawer-desc {
   margin: 0;
   font-size: 12px;
@@ -10685,10 +10496,6 @@ onBeforeUnmount(() => {
   color: #38bdf8;
 }
 
-.app-root[data-theme='light'] .replay-analysis-info strong {
-  color: #0284c7;
-}
-
 .replay-analysis-btns {
   display: inline-flex;
   align-items: center;
@@ -10730,14 +10537,6 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   background: linear-gradient(90deg, #38bdf8, #22c55e);
   transition: width 0.25s ease;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .replay-analysis-progress-meta {
-  color: #2f3542;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .replay-analysis-progress-track {
-  background: rgba(15, 23, 42, 0.14);
 }
 
 /* Saved replays list inside drawer */
@@ -11551,14 +11350,6 @@ onBeforeUnmount(() => {
   );
 }
 
-.app-root[data-theme='light'] .battle-wallpaper-scrim {
-  background: radial-gradient(
-    ellipse at center,
-    rgba(255, 255, 255, 0.14) 0%,
-    rgba(16, 18, 22, 0.28) 100%
-  );
-}
-
 .app-root.has-battle-wallpaper .stage-wrap {
   position: relative;
   z-index: 1;
@@ -11587,195 +11378,6 @@ onBeforeUnmount(() => {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
 }
 
-.app-root[data-theme='light'] .vector-sidebar .rail-item,
-.app-root[data-theme='light'] .board-toolbar .tool-btn,
-.app-root[data-theme='light'] .board-toolbar .diff-pill,
-.app-root[data-theme='light'] .replay-bar .ghost-btn {
-  color: #2c313a;
-}
-
-.app-root[data-theme='light'] .board-toolbar .toolbar-group-label {
-  color: #4f5664;
-}
-
-.app-root[data-theme='light'] .vector-sidebar .rail-item:hover,
-.app-root[data-theme='light'] .board-toolbar .tool-btn:hover:not(:disabled),
-.app-root[data-theme='light'] .board-toolbar .diff-pill:hover,
-.app-root[data-theme='light'] .replay-bar .ghost-btn:hover:not(:disabled) {
-  color: #0e1116;
-  background: rgba(15, 23, 42, 0.08);
-}
-
-.app-root[data-theme='light'] .vector-sidebar .rail-item.active,
-.app-root[data-theme='light'] .board-toolbar .tool-btn.active,
-.app-root[data-theme='light'] .board-toolbar .diff-pill.active {
-  color: #0e1116;
-  background: rgba(15, 23, 42, 0.13);
-  border-color: rgba(15, 23, 42, 0.22);
-}
-
-.app-root[data-theme='light'] .board-toolbar .tool-btn:disabled {
-  opacity: 0.44;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .player-name,
-.app-root[data-theme='light'].has-battle-wallpaper .clock-area,
-.app-root[data-theme='light'].has-battle-wallpaper .status-line,
-.app-root[data-theme='light'].has-battle-wallpaper .replay-bar-title,
-.app-root[data-theme='light'].has-battle-wallpaper .replay-step-badge,
-.app-root[data-theme='light'].has-battle-wallpaper .replay-analysis-info,
-.app-root[data-theme='light'].has-battle-wallpaper .replay-bar .ghost-btn,
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn,
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .diff-pill,
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .toolbar-group-label,
-.app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item {
-  text-shadow: none;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn svg,
-.app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item svg {
-  filter: none;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item,
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn {
-  background: rgba(255, 255, 255, 0.68);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.48);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
-  color: #161a22;
-  font-weight: 500;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item:hover,
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.86);
-  border-color: rgba(15, 23, 42, 0.16);
-  color: #0b0d12;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item.active,
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn.active {
-  background: rgba(255, 255, 255, 0.94);
-  border-color: rgba(15, 23, 42, 0.24);
-  color: #0b0d12;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn.muted {
-  color: #4a5160;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .tool-btn:disabled {
-  opacity: 0.52;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .diff-pill {
-  background: rgba(255, 255, 255, 0.64);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border-color: rgba(255, 255, 255, 0.44);
-  box-shadow: 0 1px 6px rgba(15, 23, 42, 0.1);
-  color: #1c212b;
-  font-weight: 500;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .diff-pill:hover {
-  background: rgba(255, 255, 255, 0.86);
-  color: #0b0d12;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .diff-pill.active {
-  background: rgba(255, 255, 255, 0.95);
-  border-color: rgba(15, 23, 42, 0.26);
-  color: #0b0d12;
-  font-weight: 600;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .toolbar-group-label {
-  background: rgba(255, 255, 255, 0.62);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border-radius: 5px;
-  padding: 2px 4px;
-  color: #262c38;
-  font-weight: 600;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .board-toolbar .toolbar-divider {
-  background: rgba(255, 255, 255, 0.36);
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .player-bar {
-  background: rgba(255, 255, 255, 0.66);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.46);
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.1);
-  padding: 6px 10px;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .player-name {
-  color: #141820;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .clock-area {
-  color: #2b313d;
-  font-weight: 600;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .status-line {
-  width: fit-content;
-  max-width: 100%;
-  padding: 2px 10px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.66);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.44);
-  color: #181c24;
-  font-weight: 500;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .replay-bar {
-  background: rgba(255, 255, 255, 0.7);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.46);
-  border-radius: 10px;
-  padding: 8px 12px;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.1);
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .replay-bar-title {
-  color: #141820;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .replay-step-badge,
-.app-root[data-theme='light'].has-battle-wallpaper .replay-analysis-info {
-  color: #2f3542;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .replay-bar .ghost-btn {
-  color: #181c24;
-}
-
-.app-root[data-theme='light'].has-battle-wallpaper .replay-bar .ghost-btn:hover:not(:disabled) {
-  background: rgba(15, 23, 42, 0.08);
-  border-color: rgba(15, 23, 42, 0.16);
-  color: #0b0d12;
-}
-
-@media (max-width: 780px) {
-  .app-root[data-theme='light'].has-battle-wallpaper .vector-sidebar .rail-item {
-    background: transparent;
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    border-color: transparent;
-    box-shadow: none;
-  }
-}
-
 @media (max-width: 1280px) and (min-width: 781px) {
   .chat-popover {
     left: auto;
@@ -11788,13 +11390,6 @@ onBeforeUnmount(() => {
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border-bottom-color: rgba(255, 255, 255, 0.06);
-}
-
-.app-root[data-theme='light'] .nav-bar.is-battle-nav {
-  background: rgba(250, 248, 243, 0.68);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border-bottom-color: rgba(15, 23, 42, 0.1);
 }
 
 /* iTab-style right-click context menu */
@@ -13003,10 +12598,21 @@ onBeforeUnmount(() => {
   margin-top: 2px;
 }
 
-/* Batch L: PVP Pre-Game Ready Overlay additions */
+/* Batch L/N: PVP Pre-Game Ready Overlay additions */
 .pvp-ready-card {
-  width: min(86%, 340px);
-  padding: 14px 16px 12px;
+  width: min(94%, 440px);
+  padding: 16px 14px 14px;
+  gap: 10px;
+}
+
+.pvp-ready-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: #3a2414;
+  line-height: 1.3;
+  text-align: center;
 }
 
 .pvp-room-code-row {
@@ -13014,7 +12620,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  margin: 6px 0 4px;
+  margin: 2px 0;
 }
 
 .pvp-room-code-label {
@@ -13052,37 +12658,41 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: #4f3824;
   text-align: center;
-  margin-bottom: 6px;
+  margin-bottom: 2px;
 }
 
 .pvp-preset-grid {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 5px;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 
 .pvp-preset-chip {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 1px;
-  padding: 4px 8px;
+  min-width: 0;
+  padding: 5px 2px;
   border-radius: 7px;
   border: 1px solid rgba(112, 82, 54, 0.28);
   background: rgba(255, 252, 245, 0.65);
   color: #4b3522;
   font-size: 11px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .pvp-preset-chip small {
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 400;
   opacity: 0.85;
+  white-space: nowrap;
 }
 
 .pvp-preset-chip:hover {
@@ -13104,15 +12714,14 @@ onBeforeUnmount(() => {
   margin-top: 2px;
 }
 
-/* Batch L: Non-blocking PVP Post-Game Rematch Bar */
+/* Batch L/N: Borderless Non-blocking PVP Post-Game Rematch Bar */
 .pvp-postgame-bar {
   margin-top: 4px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--bg-drawer);
-  border: 1px solid var(--border-strong);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  padding: 6px 2px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -13132,14 +12741,15 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
 }
 
 .pvp-postgame-badge {
   padding: 2px 9px;
   border-radius: 999px;
-  background: rgba(201, 88, 79, 0.18);
-  border: 1px solid rgba(201, 88, 79, 0.42);
-  color: var(--text-primary);
+  background: rgba(201, 88, 79, 0.24);
+  border: 1px solid rgba(201, 88, 79, 0.5);
+  color: #f8fafc;
   font-size: 12px;
   font-weight: 600;
 }
@@ -13152,11 +12762,7 @@ onBeforeUnmount(() => {
 .pvp-postgame-opp-ready {
   font-size: 11.5px;
   font-weight: 600;
-  color: #22c55e;
-}
-
-.app-root[data-theme='light'] .pvp-postgame-opp-ready {
-  color: #15803d;
+  color: #4ade80;
 }
 
 .pvp-postgame-actions {
@@ -13167,24 +12773,49 @@ onBeforeUnmount(() => {
 }
 
 .pvp-postgame-presets {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+  padding-top: 4px;
 }
 
 .pvp-preset-chip.compact {
-  background: var(--bg-input);
-  border-color: var(--border-subtle);
+  background: rgba(24, 26, 32, 0.52);
+  border-color: rgba(255, 255, 255, 0.16);
   color: var(--text-primary);
+}
+
+.pvp-preset-chip.compact:hover {
+  background: rgba(34, 38, 48, 0.72);
+  border-color: rgba(255, 255, 255, 0.32);
 }
 
 .pvp-preset-chip.compact.active {
   background: #b8372a;
   border-color: #9b2c20;
   color: #ffffff;
+}
+
+@media (max-width: 480px) {
+  .pvp-ready-card {
+    width: min(96%, 440px);
+    padding: 12px 8px 10px;
+  }
+
+  .pvp-preset-grid,
+  .pvp-postgame-presets {
+    gap: 3px;
+  }
+
+  .pvp-preset-chip {
+    padding: 4px 1px;
+    font-size: 10px;
+  }
+
+  .pvp-preset-chip small {
+    font-size: 8px;
+  }
 }
 
 /* Batch L: Tiantian-Xiangqi Low-Time Avatar Countdown Animation */
@@ -13247,11 +12878,6 @@ onBeforeUnmount(() => {
   color: #fecaca;
   font-weight: 700;
   animation: clock-low-pulse 1s ease-in-out infinite;
-}
-
-.app-root[data-theme='light'] .clock-area.is-low-time {
-  background: rgba(220, 38, 38, 0.14);
-  color: #b91c1c;
 }
 
 .clock-area.is-urgent-time {

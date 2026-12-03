@@ -156,6 +156,7 @@ type Repository interface {
 	GetLoadout(ctx context.Context, uid int64) (Loadout, error)
 	GetPoints(ctx context.Context, uid int64) (int64, error)
 	EnsureMinPoints(ctx context.Context, uid, minPoints int64) (int64, error)
+	AddPoints(ctx context.Context, uid, delta int64) (int64, error)
 	RewardMatchTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error)
 	RewardMatchWithRuleTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32, rule MatchRewardRule) (MatchReward, error)
 }
@@ -724,6 +725,21 @@ func (r *MemoryRepository) EnsureMinPoints(_ context.Context, uid, minPoints int
 	return acc.points, nil
 }
 
+// AddPoints adds a positive delta to the user's wallet balance and persists it.
+func (r *MemoryRepository) AddPoints(_ context.Context, uid, delta int64) (int64, error) {
+	if uid <= 0 || delta <= 0 {
+		return 0, ErrInvalidParam
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	acc, _ := r.ensureAccountLocked(uid)
+	acc.points += delta
+	if err := r.persistLocked(); err != nil {
+		return 0, err
+	}
+	return acc.points, nil
+}
+
 // RewardMatchTx idempotently grants default post-match points for matchID.
 func (r *MemoryRepository) RewardMatchTx(ctx context.Context, matchID string, redUID, blackUID int64, winner int32) (MatchReward, error) {
 	return r.RewardMatchWithRuleTx(ctx, matchID, redUID, blackUID, winner, DefaultMatchRewardRule())
@@ -1153,6 +1169,36 @@ func (r *MySQLRepository) EnsureMinPoints(ctx context.Context, uid, minPoints in
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE user_wallets SET points = ?, version = version + 1 WHERE uid = ? AND points < ?`,
 		minPoints, uid, minPoints,
+	); err != nil {
+		return 0, err
+	}
+	var points int64
+	if err := tx.QueryRowContext(ctx, `SELECT points FROM user_wallets WHERE uid = ?`, uid).Scan(&points); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return points, nil
+}
+
+// AddPoints adds a positive delta to the user's MySQL wallet balance.
+func (r *MySQLRepository) AddPoints(ctx context.Context, uid, delta int64) (int64, error) {
+	if r.db == nil || uid <= 0 || delta <= 0 {
+		return 0, ErrInvalidParam
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := r.ensureWalletTx(ctx, tx, uid); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE user_wallets SET points = points + ?, version = version + 1 WHERE uid = ?`,
+		delta, uid,
 	); err != nil {
 		return 0, err
 	}

@@ -3276,3 +3276,128 @@ func TestGatewayPVPLobbyReadyConfigAndRematchFlow(t *testing.T) {
 		t.Fatalf("unexpected rematchLobby: %+v", rematchLobby)
 	}
 }
+
+func TestGiftCodeBackdoorRedemptionAndAudit(t *testing.T) {
+	dataDir := t.TempDir()
+	users := lobby.NewUserStore()
+	registered, err := users.RegisterWithPassword("gift_tester", "棋友小王", "StrongPass123")
+	if err != nil {
+		t.Fatalf("RegisterWithPassword failed: %v", err)
+	}
+	tokens := lobby.NewTokenManager("test-secret", time.Hour)
+	token, err := tokens.Sign(registered.UID, registered.Nickname)
+	if err != nil {
+		t.Fatalf("Sign token failed: %v", err)
+	}
+
+	shopSvc := shop.NewService()
+	gw := NewServer(
+		NewHub(),
+		NewRouter(),
+		nil,
+		WithUserStore(users),
+		WithJWTSecret("test-secret"),
+		WithShopService(shopSvc),
+		WithDataDir(dataDir),
+		WithGiftCode("SECRET_MILLION_2026"),
+	)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	headers := http.Header{}
+	headers.Set("X-Forwarded-For", "203.0.113.42, 10.0.0.1")
+	headers.Set("User-Agent", "XiangqiTestAgent/1.0")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatalf("dial ws failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// 1. JWT 登录
+	loginEnv := wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Token: token})
+	if loginEnv.Cmd != CmdLoginResp || loginEnv.Code != ErrOK {
+		t.Fatalf("expected login success, got %+v", loginEnv)
+	}
+	var loginResp LoginResp
+	_ = json.Unmarshal(loginEnv.Payload, &loginResp)
+	if loginResp.Points != shop.DefaultInitialPoints || loginResp.RemainingRenames != lobby.WeeklyFreeRenames {
+		t.Fatalf("unexpected initial login state: %+v", loginResp)
+	}
+
+	// 2. 连续两次在改名入口输入礼品码：积分累加 +2,000,000，昵称与改名次数不变
+	for i := 1; i <= 2; i++ {
+		env := wsSendAndRead(t, conn, CmdUpdateProfileReq, uint64(10+i), UpdateProfileReq{
+			Nickname: "SECRET_MILLION_2026",
+		})
+		if env.Cmd != CmdUpdateProfileResp || env.Code != ErrOK {
+			t.Fatalf("gift redemption #%d failed: %+v", i, env)
+		}
+		var resp UpdateProfileResp
+		_ = json.Unmarshal(env.Payload, &resp)
+		wantPoints := shop.DefaultInitialPoints + int64(i)*GiftCodeRewardPoints
+		if !resp.GiftRedeemed || resp.GiftDelta != GiftCodeRewardPoints || resp.Points != wantPoints {
+			t.Fatalf("redemption #%d unexpected gift payload: %+v", i, resp)
+		}
+		if resp.Nickname != "棋友小王" || resp.RemainingRenames != lobby.WeeklyFreeRenames {
+			t.Fatalf("redemption #%d mutated nickname or quota: %+v", i, resp)
+		}
+	}
+
+	// 3. 消耗掉本周免费改名额度，再第 3 次兑换礼品码（应不受改名额度限制）
+	renameEnv := wsSendAndRead(t, conn, CmdUpdateProfileReq, 20, UpdateProfileReq{
+		Nickname: "棋友老王",
+	})
+	if renameEnv.Cmd != CmdUpdateProfileResp || renameEnv.Code != ErrOK {
+		t.Fatalf("normal rename failed: %+v", renameEnv)
+	}
+	var renameResp UpdateProfileResp
+	_ = json.Unmarshal(renameEnv.Payload, &renameResp)
+	if renameResp.Nickname != "棋友老王" || renameResp.RemainingRenames != 0 || renameResp.GiftRedeemed {
+		t.Fatalf("unexpected normal rename resp: %+v", renameResp)
+	}
+
+	env3 := wsSendAndRead(t, conn, CmdUpdateProfileReq, 21, UpdateProfileReq{
+		Nickname: "SECRET_MILLION_2026",
+	})
+	if env3.Cmd != CmdUpdateProfileResp || env3.Code != ErrOK {
+		t.Fatalf("gift redemption #3 failed after quota exhausted: %+v", env3)
+	}
+	var resp3 UpdateProfileResp
+	_ = json.Unmarshal(env3.Payload, &resp3)
+	wantPoints3 := shop.DefaultInitialPoints + 3*GiftCodeRewardPoints
+	if !resp3.GiftRedeemed || resp3.Points != wantPoints3 || resp3.Nickname != "棋友老王" || resp3.RemainingRenames != 0 {
+		t.Fatalf("unexpected gift redemption #3 resp: %+v", resp3)
+	}
+
+	// 4. 校验落盘 JSONL 审计日志完整记录所有 3 次兑换
+	auditPath := filepath.Join(dataDir, GiftCodeAuditFileName)
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit file failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 audit lines, got %d: %s", len(lines), string(raw))
+	}
+	for idx, line := range lines {
+		var rec GiftCodeAuditRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal audit line %d failed: %v", idx, err)
+		}
+		wantUseCount := idx + 1
+		wantNewPoints := shop.DefaultInitialPoints + int64(wantUseCount)*GiftCodeRewardPoints
+		wantNick := "棋友小王"
+		if idx == 2 {
+			wantNick = "棋友老王"
+		}
+		if rec.Timestamp == "" || rec.UID != registered.UID || rec.Username != "gift_tester" ||
+			rec.Nickname != wantNick || rec.ClientIP != "203.0.113.42" ||
+			rec.UserAgent != "XiangqiTestAgent/1.0" || rec.GiftCode != "SECRET_MILLION_2026" ||
+			rec.Delta != GiftCodeRewardPoints || rec.NewPoints != wantNewPoints || rec.UseCount != wantUseCount {
+			t.Fatalf("unexpected audit record #%d: %+v", wantUseCount, rec)
+		}
+	}
+}
