@@ -45,6 +45,12 @@
 ### 4. Shell（`scripts/`）
 - `set -euo pipefail`、文件头用途说明、`readonly UPPER_CASE` 全局常量、`local lower_case` 局部变量、错误输出定向 `>&2`、逻辑封装在 `main()` 中并以 `main "$@"` 调用。
 
+### 5. Git Commit 原子性与提交规范（对标 `google/eng-practices` Small CLs）
+- **单一职责（Atomic Commit）**：每次 commit 只做一件独立、完整的事（一个独立 Bug 修复、一个内聚特性或一次纯重构），禁止把互不相关的 UI 改动、后端重构、文档修改打包进同一个巨型 commit。
+- **独立可编译、可测试、可回滚**：每个 commit 检出后都必须能通过 `make lint`、`go test -race ./...` 与前端构建，且 `git revert <sha>` 不会误伤其他功能。
+- **Conventional Commits 格式**：`<type>(<scope>): <concise summary>`（如 `fix(gateway): purge stale room binding on postgame disconnect`、`feat(web): add browser history navigation for lobby and room`）。
+- **结构变更与行为变更分离**：涉及有限状态机/模块重构时，先提交重构或明确界定边界，再提交功能/修复，便于 Code Review 逐行把关。
+
 ---
 
 ## 三、自动化格式与检查命令
