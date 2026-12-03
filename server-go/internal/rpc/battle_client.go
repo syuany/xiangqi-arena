@@ -99,6 +99,7 @@ type SkinLoadout struct {
 type PlayerView struct {
 	UID         int64        `json:"uid"`
 	Nickname    string       `json:"nickname"`
+	AvatarID    string       `json:"avatar_id,omitempty"`
 	Online      bool         `json:"online"`
 	TotalLeftMs int64        `json:"total_left_ms"`
 	StepLeftMs  int64        `json:"step_left_ms"`

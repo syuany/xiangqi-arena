@@ -95,6 +95,8 @@ const (
 	CmdRoomConfigReq uint32 = 323
 	// CmdRoomLobbyNotify 推送 PVP 房间准备态、局时/步时配置与阶段变化。
 	CmdRoomLobbyNotify uint32 = 324
+	// CmdPeerPresenceNotify 实时推送同房间对手的在线/掉线状态变更。
+	CmdPeerPresenceNotify uint32 = 325
 
 	// CmdShopListReq 请求积分商城皮肤列表与当前积分余额。
 	CmdShopListReq uint32 = 401
@@ -334,9 +336,11 @@ type RoomLobbyNotify struct {
 	HostUID        int64  `json:"host_uid"`
 	RedUID         int64  `json:"red_uid"`
 	RedNickname    string `json:"red_nickname,omitempty"`
+	RedAvatar      string `json:"red_avatar,omitempty"`
 	RedReady       bool   `json:"red_ready"`
 	BlackUID       int64  `json:"black_uid"`
 	BlackNickname  string `json:"black_nickname,omitempty"`
+	BlackAvatar    string `json:"black_avatar,omitempty"`
 	BlackReady     bool   `json:"black_ready"`
 	TotalTimeoutMs int64  `json:"total_timeout_ms"`
 	StepTimeoutMs  int64  `json:"step_timeout_ms"`
@@ -344,6 +348,13 @@ type RoomLobbyNotify struct {
 	RoundNum       int32  `json:"round_num"`
 	ConfigChanged  bool   `json:"config_changed,omitempty"`
 	Notice         string `json:"notice,omitempty"`
+}
+
+// PeerPresenceNotify 表示同房间对手在线/离线状态实时推送。
+type PeerPresenceNotify struct {
+	RoomID string `json:"room_id"`
+	UID    int64  `json:"uid"`
+	Online bool   `json:"online"`
 }
 
 // RoomJoinReq 表示手动加入房间请求。

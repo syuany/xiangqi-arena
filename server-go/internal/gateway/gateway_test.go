@@ -159,11 +159,17 @@ func newMockBattleBackend() *mockBattleBackend {
 	}
 }
 
-func (m *mockBattleBackend) Target() string                           { return "mock://battle" }
-func (m *mockBattleBackend) HealthCheck(context.Context) error        { return nil }
-func (m *mockBattleBackend) Events() <-chan rpc.RoomEvent             { return m.eventsCh }
-func (m *mockBattleBackend) Close() error                             { close(m.eventsCh); return nil }
-func (m *mockBattleBackend) RemoveRoom(context.Context, string) error { return nil }
+func (m *mockBattleBackend) Target() string                    { return "mock://battle" }
+func (m *mockBattleBackend) HealthCheck(context.Context) error { return nil }
+func (m *mockBattleBackend) Events() <-chan rpc.RoomEvent      { return m.eventsCh }
+func (m *mockBattleBackend) Close() error                      { close(m.eventsCh); return nil }
+func (m *mockBattleBackend) RemoveRoom(_ context.Context, roomID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.rooms, roomID)
+	delete(m.history, roomID)
+	return nil
+}
 
 func (m *mockBattleBackend) CreateRoom(_ context.Context, p rpc.CreateRoomParams) (*rpc.RoomSnapshot, error) {
 	m.mu.Lock()
@@ -488,6 +494,10 @@ func TestGatewayWSFullRoomFlowAndReconnect(t *testing.T) {
 	kickEnv := wsReadEnv(t, redConn)
 	if kickEnv.Cmd != CmdKickOutNotify {
 		t.Fatalf("expected old redConn to receive KickOutNotify, got cmd=%d", kickEnv.Cmd)
+	}
+	presEnv := wsReadEnv(t, blackConn)
+	if presEnv.Cmd != CmdPeerPresenceNotify {
+		t.Fatalf("expected blackConn to receive PeerPresenceNotify on red reconnect, got cmd=%d", presEnv.Cmd)
 	}
 
 	// 5. 黑方认输，双方收到 GameOverNotify
@@ -3399,5 +3409,253 @@ func TestGiftCodeBackdoorRedemptionAndAudit(t *testing.T) {
 			rec.Delta != GiftCodeRewardPoints || rec.NewPoints != wantNewPoints || rec.UseCount != wantUseCount {
 			t.Fatalf("unexpected audit record #%d: %+v", wantUseCount, rec)
 		}
+	}
+}
+
+func TestGatewayPVPPostGameSingleLeaveKeepsPeerAndEmptyPurgesRoom(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial host failed: %v", err)
+	}
+	defer func() { _ = hostConn.Close() }()
+	guestConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial guest failed: %v", err)
+	}
+	defer func() { _ = guestConn.Close() }()
+
+	var hostLogin, guestLogin LoginResp
+	_ = json.Unmarshal(wsSendAndRead(t, hostConn, CmdLoginReq, 1, LoginReq{Nickname: "HostLeave"}).Payload, &hostLogin)
+	_ = json.Unmarshal(wsSendAndRead(t, guestConn, CmdLoginReq, 1, LoginReq{Nickname: "GuestLeave"}).Payload, &guestLogin)
+
+	// 1. A 建房、B 加入、双方准备开局、B 认输进入 postgame。
+	createEnv := wsSendAndRead(t, hostConn, CmdRoomCreateReq, 2, RoomCreateReq{RequireReady: true})
+	var createSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &createSnap)
+	roomID := createSnap.RoomID
+	_ = wsReadEnv(t, hostConn) // RoomLobbyNotify(pregame)
+
+	_ = wsSendAndRead(t, guestConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: roomID}) // Snapshot
+	_ = wsReadEnv(t, guestConn)                                                     // RoomLobbyNotify
+	_ = wsReadEnv(t, hostConn)                                                      // Snapshot
+	_ = wsReadEnv(t, hostConn)                                                      // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, hostConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, guestConn)
+	_ = wsSendAndRead(t, guestConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true}) // Snapshot(playing)
+	_ = wsReadEnv(t, guestConn)                                                                    // RoomLobbyNotify(playing)
+	_ = wsReadEnv(t, hostConn)                                                                     // Snapshot(playing)
+	_ = wsReadEnv(t, hostConn)                                                                     // RoomLobbyNotify(playing)
+
+	_ = wsSendAndRead(t, guestConn, CmdResignReq, 4, ResignReq{RoomID: roomID})
+	_ = wsReadEnv(t, guestConn) // GameOverNotify / RoomLobbyNotify(postgame)
+	_ = wsReadEnv(t, hostConn)  // GameOverNotify
+	_ = wsReadEnv(t, hostConn)  // RoomLobbyNotify(postgame)
+
+	// 2. 赛后房主 A 离开 -> 仅 A 退房，B 留在房间内并接任房主（红方、pregame、空黑席）。
+	leaveA := wsSendAndRead(t, hostConn, CmdLeaveRoomReq, 5, LeaveRoomReq{RoomID: roomID})
+	if leaveA.Cmd != CmdLeaveRoomResp || leaveA.Code != ErrOK {
+		t.Fatalf("expected LeaveRoomResp OK for A, got %+v", leaveA)
+	}
+	if got := gw.roomOfUID(hostLogin.UID); got != "" {
+		t.Fatalf("expected A unbound from room, still bound to %q", got)
+	}
+	if got := gw.roomOfUID(guestLogin.UID); got != roomID {
+		t.Fatalf("expected B to remain in room %q, got %q", roomID, got)
+	}
+
+	// B 应收到新的等待态快照与 pregame 房间通知（房主转移给 B）。
+	bEv1 := wsReadEnv(t, guestConn)
+	bEv2 := wsReadEnv(t, guestConn)
+	var bSnap rpc.RoomSnapshot
+	var bLobby RoomLobbyNotify
+	for _, ev := range []Envelope{bEv1, bEv2} {
+		switch ev.Cmd {
+		case CmdRoomSnapshotNotify:
+			_ = json.Unmarshal(ev.Payload, &bSnap)
+		case CmdRoomLobbyNotify:
+			_ = json.Unmarshal(ev.Payload, &bLobby)
+		}
+	}
+	if bSnap.State != rpc.RoomStateWaiting || bSnap.RedPlayer.UID != guestLogin.UID || bSnap.BlackPlayer.UID != 0 {
+		t.Fatalf("expected B waiting snapshot as Red with empty Black seat, got %+v", bSnap)
+	}
+	if bLobby.Phase != "pregame" || bLobby.HostUID != guestLogin.UID || bLobby.RedUID != guestLogin.UID || bLobby.BlackUID != 0 || bLobby.Notice != "对手已离开房间" {
+		t.Fatalf("expected B transferred to pregame host, got %+v", bLobby)
+	}
+
+	// 3. B 也离开 -> 房间为空，彻底销毁。
+	leaveB := wsSendAndRead(t, guestConn, CmdLeaveRoomReq, 5, LeaveRoomReq{RoomID: roomID})
+	if leaveB.Cmd != CmdLeaveRoomResp || leaveB.Code != ErrOK {
+		t.Fatalf("expected LeaveRoomResp OK for B, got %+v", leaveB)
+	}
+	if gw.getRoomBinding(roomID) != nil || gw.roomOfUID(guestLogin.UID) != "" {
+		t.Fatalf("expected empty room %q completely purged", roomID)
+	}
+
+	// 4. A 再次尝试加入旧房号 -> 返回 ErrRoomNotFound，绝不复活僵尸房间。
+	rejoinEnv := wsSendAndRead(t, hostConn, CmdRoomJoinReq, 6, RoomJoinReq{RoomID: roomID})
+	if rejoinEnv.Code != ErrRoomNotFound {
+		t.Fatalf("expected ErrRoomNotFound when rejoining purged room %q, got %+v", roomID, rejoinEnv)
+	}
+}
+
+func TestGatewayOpponentAvatarSyncInLobbyAndSnapshot(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial host failed: %v", err)
+	}
+	defer func() { _ = hostConn.Close() }()
+	guestConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial guest failed: %v", err)
+	}
+	defer func() { _ = guestConn.Close() }()
+
+	_ = wsSendAndRead(t, hostConn, CmdLoginReq, 1, LoginReq{Nickname: "AvatarHost"})
+	_ = wsSendAndRead(t, guestConn, CmdLoginReq, 1, LoginReq{Nickname: "AvatarGuest"})
+
+	avatarA := "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	avatarB := "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA="
+
+	// 1. A 先上传自定义头像并建房。
+	upA := wsSendAndRead(t, hostConn, CmdUpdateProfileReq, 2, UpdateProfileReq{AvatarID: avatarA})
+	if upA.Cmd != CmdUpdateProfileResp || upA.Code != ErrOK {
+		t.Fatalf("update host avatar failed: %+v", upA)
+	}
+
+	createEnv := wsSendAndRead(t, hostConn, CmdRoomCreateReq, 3, RoomCreateReq{RequireReady: true})
+	var createSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &createSnap)
+	roomID := createSnap.RoomID
+	if createSnap.RedPlayer.AvatarID != avatarA {
+		t.Fatalf("expected host snapshot RedPlayer.AvatarID=%q, got %q", avatarA, createSnap.RedPlayer.AvatarID)
+	}
+	_ = wsReadEnv(t, hostConn) // RoomLobbyNotify
+
+	// 2. B 加入房间 -> B 的快照与 LobbyNotify 均能看到 A 上传的头像。
+	joinSnapEnv := wsSendAndRead(t, guestConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: roomID})
+	var joinSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(joinSnapEnv.Payload, &joinSnap)
+	if joinSnap.RedPlayer.AvatarID != avatarA {
+		t.Fatalf("expected guest snapshot to include host avatar %q, got %q", avatarA, joinSnap.RedPlayer.AvatarID)
+	}
+	guestLobbyEnv := wsReadEnv(t, guestConn)
+	var guestLobby RoomLobbyNotify
+	_ = json.Unmarshal(guestLobbyEnv.Payload, &guestLobby)
+	if guestLobby.RedAvatar != avatarA {
+		t.Fatalf("expected RoomLobbyNotify RedAvatar=%q, got %q", avatarA, guestLobby.RedAvatar)
+	}
+	_ = wsReadEnv(t, hostConn) // Snapshot
+	_ = wsReadEnv(t, hostConn) // RoomLobbyNotify
+
+	// 3. B 在房间内更换头像 -> A 实时收到更新后的黑方头像。
+	upB := wsSendAndRead(t, guestConn, CmdUpdateProfileReq, 3, UpdateProfileReq{AvatarID: avatarB})
+	if upB.Cmd != CmdUpdateProfileResp || upB.Code != ErrOK {
+		t.Fatalf("update guest avatar failed: %+v", upB)
+	}
+	// A 收到 RoomLobbyNotify 与 RoomSnapshotNotify，均包含 B 的新头像。
+	hEv1 := wsReadEnv(t, hostConn)
+	hEv2 := wsReadEnv(t, hostConn)
+	var hostLobby RoomLobbyNotify
+	var hostSnap rpc.RoomSnapshot
+	for _, ev := range []Envelope{hEv1, hEv2} {
+		switch ev.Cmd {
+		case CmdRoomLobbyNotify:
+			_ = json.Unmarshal(ev.Payload, &hostLobby)
+		case CmdRoomSnapshotNotify:
+			_ = json.Unmarshal(ev.Payload, &hostSnap)
+		}
+	}
+	if hostLobby.BlackAvatar != avatarB || hostSnap.BlackPlayer.AvatarID != avatarB {
+		t.Fatalf("expected host to see updated guest avatar %q, got lobby=%q snap=%q",
+			avatarB, hostLobby.BlackAvatar, hostSnap.BlackPlayer.AvatarID)
+	}
+}
+
+func TestGatewayRealTimePeerPresenceOnDisconnectAndReconnect(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial host failed: %v", err)
+	}
+	guestConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial guest failed: %v", err)
+	}
+	defer func() { _ = guestConn.Close() }()
+
+	var hostLogin, guestLogin LoginResp
+	_ = json.Unmarshal(wsSendAndRead(t, hostConn, CmdLoginReq, 1, LoginReq{Nickname: "PresHost"}).Payload, &hostLogin)
+	_ = json.Unmarshal(wsSendAndRead(t, guestConn, CmdLoginReq, 1, LoginReq{Nickname: "PresGuest"}).Payload, &guestLogin)
+
+	createEnv := wsSendAndRead(t, hostConn, CmdRoomCreateReq, 2, RoomCreateReq{RequireReady: true})
+	var createSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &createSnap)
+	roomID := createSnap.RoomID
+	_ = wsReadEnv(t, hostConn) // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, guestConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: roomID})
+	_ = wsReadEnv(t, guestConn) // RoomLobbyNotify
+	_ = wsReadEnv(t, hostConn)  // Snapshot
+	_ = wsReadEnv(t, hostConn)  // RoomLobbyNotify
+
+	// 1. A 掉线 -> B 无需刷新即可实时收到 PeerPresenceNotify(online=false)。
+	_ = hostConn.Close()
+	offEnv := wsReadEnv(t, guestConn)
+	if offEnv.Cmd != CmdPeerPresenceNotify || offEnv.Code != ErrOK {
+		t.Fatalf("expected CmdPeerPresenceNotify on disconnect, got %+v", offEnv)
+	}
+	var offEv PeerPresenceNotify
+	_ = json.Unmarshal(offEnv.Payload, &offEv)
+	if offEv.RoomID != roomID || offEv.UID != hostLogin.UID || offEv.Online {
+		t.Fatalf("unexpected disconnect presence payload: %+v", offEv)
+	}
+
+	// 2. A 使用 JWT 重连 -> B 实时收到 PeerPresenceNotify(online=true)。
+	hostReconnect, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("reconnect host failed: %v", err)
+	}
+	defer func() { _ = hostReconnect.Close() }()
+	_ = wsSendAndRead(t, hostReconnect, CmdLoginReq, 1, LoginReq{Token: hostLogin.Token})
+
+	onEnv := wsReadEnv(t, guestConn)
+	if onEnv.Cmd != CmdPeerPresenceNotify || onEnv.Code != ErrOK {
+		t.Fatalf("expected CmdPeerPresenceNotify on reconnect, got %+v", onEnv)
+	}
+	var onEv PeerPresenceNotify
+	_ = json.Unmarshal(onEnv.Payload, &onEv)
+	if onEv.RoomID != roomID || onEv.UID != hostLogin.UID || !onEv.Online {
+		t.Fatalf("unexpected reconnect presence payload: %+v", onEv)
 	}
 }

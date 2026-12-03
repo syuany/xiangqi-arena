@@ -754,7 +754,8 @@ export class BoardRenderer {
       if (
         existing.loaded &&
         existing.img.complete &&
-        existing.img.naturalWidth > 0
+        existing.img.naturalWidth > 0 &&
+        existing.img.naturalHeight > 0
       ) {
         return existing.img;
       }
@@ -766,7 +767,7 @@ export class BoardRenderer {
     }
 
     const img = new Image();
-    img.decoding = 'async';
+    img.decoding = 'sync';
     const entry: CachedImage = {
       img,
       loaded: false,
@@ -788,19 +789,29 @@ export class BoardRenderer {
       entry.retryAfterMs = performance.now() + IMAGE_RETRY_COOLDOWN_MS;
     };
 
-    img.onload = () => {
-      if (!img.complete || img.naturalWidth <= 0) {
+    const markReady = (): void => {
+      if (this.destroyed || this.imageCache.get(url) !== entry) {
+        return;
+      }
+      if (!img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
         handleFailure();
         return;
       }
       entry.loaded = true;
       entry.retryAfterMs = 0;
-      if (typeof img.decode === 'function') {
-        void img.decode().catch(() => {
-          // Ignore decode rejection on already-loaded image.
-        });
-      }
       this.scheduleRedraw();
+    };
+
+    img.onload = () => {
+      if (!img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+        handleFailure();
+        return;
+      }
+      if (typeof img.decode === 'function') {
+        img.decode().then(markReady, markReady);
+      } else {
+        markReady();
+      }
     };
     img.onerror = handleFailure;
     img.src = url;
@@ -1531,8 +1542,8 @@ export class BoardRenderer {
     }
 
     // Phase 2: 3D vertical bottom-to-top reveal flip (scaleY: 1 -> 0 -> 1)
-    const flipElapsed = elapsed - anim.flightDurationMs;
-    const fp = easeInOutQuad(flipElapsed / REVEAL_FLIP_DURATION_MS);
+    const flipElapsed = Math.max(0, elapsed - anim.flightDurationMs);
+    const fp = easeInOutQuad(clamp01(flipElapsed / REVEAL_FLIP_DURATION_MS));
     const scaleY = Math.max(MIN_FLIP_SCALE_Y, Math.abs(Math.cos(fp * Math.PI)));
     const showingFace = fp >= 0.5;
     const liftSine = Math.sin(fp * Math.PI);

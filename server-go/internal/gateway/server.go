@@ -716,10 +716,13 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 		if removed && uid != 0 {
 			s.matchPool.Cancel(uid)
 			s.cancelAnalyzeForUID(uid)
-			if roomID := s.roomOfUID(uid); roomID != "" && s.battle != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = s.battle.UpdatePresence(ctx, roomID, uid, false)
-				cancel()
+			if roomID := s.roomOfUID(uid); roomID != "" {
+				if s.battle != nil {
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = s.battle.UpdatePresence(ctx, roomID, uid, false)
+					cancel()
+				}
+				s.notifyPeerPresence(roomID, uid, false)
 			}
 		}
 	}()
@@ -842,8 +845,11 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	if prevUID != 0 && prevUID != user.UID {
 		if s.hub.Unregister(sess) {
 			s.matchPool.Cancel(prevUID)
-			if prevRoom := s.roomOfUID(prevUID); prevRoom != "" && s.battle != nil {
-				_ = s.battle.UpdatePresence(ctx, prevRoom, prevUID, false)
+			if prevRoom := s.roomOfUID(prevUID); prevRoom != "" {
+				if s.battle != nil {
+					_ = s.battle.UpdatePresence(ctx, prevRoom, prevUID, false)
+				}
+				s.notifyPeerPresence(prevRoom, prevUID, false)
 			}
 		}
 	}
@@ -889,6 +895,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 	// 若玩家在活跃房间中断线重连，取消 60s 掉线倒计时并立刻推送最新脱敏快照。
 	if activeRoom != "" && s.battle != nil {
 		_ = s.battle.UpdatePresence(ctx, activeRoom, user.UID, true)
+		s.notifyPeerPresence(activeRoom, user.UID, true)
 		if snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID); snapErr == nil && snap != nil {
 			s.ensureRoomRuntime(snap)
 			binding := s.getRoomBinding(activeRoom)
@@ -904,6 +911,12 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 			if binding != nil && binding.requireReady {
 				s.sendRoomLobbyNotify(sess, activeRoom, binding, false, "")
 			}
+		} else if s.getRoomBinding(activeRoom) == nil {
+			s.roomMu.Lock()
+			if s.uidRoom[user.UID] == activeRoom {
+				delete(s.uidRoom, user.UID)
+			}
+			s.roomMu.Unlock()
 		}
 	}
 	return nil
@@ -954,7 +967,7 @@ func (s *Server) isUserInPlayingMatch(ctx context.Context, uid int64) bool {
 			return snap.State == rpc.RoomStatePlaying
 		}
 	}
-	return true
+	return false
 }
 
 func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint64, payload []byte) error {
@@ -1007,6 +1020,40 @@ func (s *Server) handleUpdateProfile(ctx context.Context, sess Session, seq uint
 		return err
 	}
 	_ = sess.Send(frame)
+
+	// 若玩家当前在房间中，实时将更新后的头像/昵称同步给同房间对手。
+	if roomID := s.roomOfUID(user.UID); roomID != "" {
+		var updatedBinding *roomBinding
+		s.roomMu.Lock()
+		if cur, ok := s.rooms[roomID]; ok && cur != nil {
+			if cur.redUID == user.UID {
+				cur.redNickname = user.Nickname
+			} else if cur.blackUID == user.UID {
+				cur.blackNickname = user.Nickname
+			}
+			cp := *cur
+			updatedBinding = &cp
+		}
+		s.roomMu.Unlock()
+		if updatedBinding != nil {
+			if updatedBinding.requireReady {
+				s.broadcastRoomLobbyNotify(roomID, updatedBinding, false, "")
+			}
+			var peerUID int64
+			if updatedBinding.redUID == user.UID {
+				peerUID = updatedBinding.blackUID
+			} else if updatedBinding.blackUID == user.UID {
+				peerUID = updatedBinding.redUID
+			}
+			if peerUID > 0 && peerUID != user.UID && s.battle != nil {
+				if peerSnap := s.snapshotForViewer(ctx, roomID, peerUID, nil); peerSnap != nil {
+					if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", peerSnap); mErr == nil {
+						s.hub.SendTo(peerUID, snapFrame)
+					}
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -1305,13 +1352,28 @@ func inferAIDifficultyFromNickname(nick string) rpc.AIDifficulty {
 	}
 }
 
-// abandonPvERoom 直接中止当前人机对局并释放房间与 Bot 协程，不触发认输、不计胜负、不扣棋力也不下发结算。
-func (s *Server) abandonPvERoom(roomID string) {
+func (s *Server) removeBattleRoom(roomID string) {
+	if roomID == "" || s.battle == nil {
+		return
+	}
+	rmCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = s.battle.RemoveRoom(rmCtx, roomID)
+}
+
+// destroyRoom 彻底销毁房间：停止 Bot、清理 Gateway 内存绑定与聊天记录，并移除 C++ 战斗服房间实例。
+func (s *Server) destroyRoom(roomID string) {
 	if roomID == "" {
 		return
 	}
 	s.stopBotForRoom(roomID)
 	s.unbindRoom(roomID)
+	s.removeBattleRoom(roomID)
+}
+
+// abandonPvERoom 直接中止当前人机对局并释放房间与 Bot 协程，不触发认输、不计胜负、不扣棋力也不下发结算。
+func (s *Server) abandonPvERoom(roomID string) {
+	s.destroyRoom(roomID)
 }
 
 func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, payload []byte) error {
@@ -1363,6 +1425,12 @@ func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, 
 	}
 
 	if sess.UID() != binding.redUID && sess.UID() != binding.blackUID {
+		// 清理可能残留的陈旧 uidRoom 映射，避免玩家被卡死。
+		s.roomMu.Lock()
+		if s.uidRoom[sess.UID()] == roomID {
+			delete(s.uidRoom, sess.UID())
+		}
+		s.roomMu.Unlock()
 		s.sendError(sess, CmdLeaveRoomResp, seq, ErrUnauthorized, "not a member of the room")
 		return nil
 	}
@@ -1375,53 +1443,97 @@ func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, 
 			s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
 			return nil
 		}
-		if binding.inLobby && sess.UID() == binding.blackUID && binding.hostUID != sess.UID() {
-			// 赛前阶段非房主退出：保留房主房间等待其他好友加入。
-			var updated *roomBinding
-			s.roomMu.Lock()
-			if cur, ok := s.rooms[roomID]; ok && cur != nil {
-				if s.uidRoom[sess.UID()] == roomID {
-					delete(s.uidRoom, sess.UID())
-				}
+		// 赛前或赛后退出：仅解绑退出方；若房内仍有另一位玩家，则将其保留在房间内并转移房主至红方空席待新对手加入；
+		// 仅当双方全部离开（房间为空）时才彻底销毁房间。
+		var (
+			updated  *roomBinding
+			otherUID int64
+		)
+		s.roomMu.Lock()
+		if s.uidRoom[sess.UID()] == roomID {
+			delete(s.uidRoom, sess.UID())
+		}
+		if cur, ok := s.rooms[roomID]; ok && cur != nil {
+			var otherNick string
+			var otherELO int32
+			if sess.UID() == cur.redUID {
+				otherUID = cur.blackUID
+				otherNick = cur.blackNickname
+				otherELO = cur.blackELO
+			} else if sess.UID() == cur.blackUID {
+				otherUID = cur.redUID
+				otherNick = cur.redNickname
+				otherELO = cur.redELO
+			}
+			if otherUID > 0 {
+				cur.hostUID = otherUID
+				cur.redUID = otherUID
+				cur.redNickname = otherNick
+				cur.redELO = otherELO
 				cur.blackUID = 0
 				cur.blackNickname = ""
 				cur.blackELO = 0
-				cur.blackReady = false
 				cur.redReady = false
+				cur.blackReady = false
+				cur.inLobby = true
+				cur.postGame = false
+				cur.replayStarted = false
+				s.uidRoom[otherUID] = roomID
 				cp := *cur
 				updated = &cp
 			}
-			s.roomMu.Unlock()
-			if updated != nil {
-				if hostSnap, snapErr := s.battle.GetSnapshot(ctx, roomID, updated.redUID); snapErr == nil && hostSnap != nil {
-					s.attachSnapshotSkins(ctx, hostSnap)
-					if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitizeSnapshotForViewer(hostSnap, updated.redUID)); mErr == nil {
-						s.hub.SendTo(updated.redUID, snapFrame)
+		}
+		s.roomMu.Unlock()
+
+		if otherUID > 0 && updated != nil {
+			// 为留房玩家重建干净的 C++ 等待态房间（执红、空黑席），避免残留终局快照或旧红黑映射。
+			var hostSnap *rpc.RoomSnapshot
+			if s.battle != nil {
+				s.removeBattleRoom(roomID)
+				newMatchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
+				createdSnap, createErr := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
+					RoomID:         roomID,
+					MatchID:        newMatchID,
+					Mode:           updated.mode,
+					RedUID:         updated.redUID,
+					RedNickname:    updated.redNickname,
+					BlackUID:       0,
+					StepTimeoutMs:  updated.stepTimeoutMs,
+					TotalTimeoutMs: updated.totalTimeoutMs,
+				})
+				if createErr == nil && createdSnap != nil {
+					hostSnap = createdSnap
+					s.roomMu.Lock()
+					if cur, ok := s.rooms[roomID]; ok && cur != nil {
+						cur.matchID = createdSnap.MatchID
+						cp := *cur
+						updated = &cp
 					}
+					s.roomMu.Unlock()
 				}
-				s.broadcastRoomLobbyNotify(roomID, updated, false, "对手已离开房间")
 			}
+			if hostSnap != nil {
+				s.attachSnapshotSkins(ctx, hostSnap)
+				if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitizeSnapshotForViewer(hostSnap, updated.redUID)); mErr == nil {
+					s.hub.SendTo(updated.redUID, snapFrame)
+				}
+			}
+			s.broadcastRoomLobbyNotify(roomID, updated, false, "对手已离开房间")
 		} else {
-			// 房主退出或赛后任意一方退出：关闭房间并通知另一位玩家。
-			otherUID := binding.blackUID
-			if sess.UID() == binding.blackUID {
-				otherUID = binding.redUID
-			}
-			s.unbindRoom(roomID)
-			if otherUID > 0 {
-				closedNotify := s.buildRoomLobbyNotify(roomID, binding, false, "对手已退出房间，房间已关闭")
-				closedNotify.Phase = "closed"
-				if nFrame, mErr := MarshalEnvelope(CmdRoomLobbyNotify, 0, ErrOK, "", closedNotify); mErr == nil {
-					s.hub.SendTo(otherUID, nFrame)
-				}
-			}
+			// 双方均已离开，彻底销毁房间及 C++ 实例，防止旧房号被重新拉起僵尸局。
+			s.destroyRoom(roomID)
 		}
 	} else {
 		if s.isUserInPlayingMatch(ctx, sess.UID()) {
 			s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
 			return nil
 		}
-		s.unbindRoom(roomID)
+		s.roomMu.Lock()
+		if s.uidRoom[sess.UID()] == roomID {
+			delete(s.uidRoom, sess.UID())
+		}
+		s.roomMu.Unlock()
+		s.destroyRoom(roomID)
 	}
 
 	frame, err := MarshalEnvelope(CmdLeaveRoomResp, seq, ErrOK, "", LeaveRoomResp{
@@ -1904,9 +2016,11 @@ func (s *Server) buildRoomLobbyNotify(roomID string, b *roomBinding, configChang
 		HostUID:        b.hostUID,
 		RedUID:         b.redUID,
 		RedNickname:    b.redNickname,
+		RedAvatar:      s.userAvatarID(b.redUID),
 		RedReady:       b.redReady,
 		BlackUID:       b.blackUID,
 		BlackNickname:  b.blackNickname,
+		BlackAvatar:    s.userAvatarID(b.blackUID),
 		BlackReady:     b.blackReady,
 		TotalTimeoutMs: b.totalTimeoutMs,
 		StepTimeoutMs:  b.stepTimeoutMs,
@@ -2137,12 +2251,15 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 
 	snap, err := s.battle.JoinRoom(ctx, roomID, sess.UID(), sess.Nickname())
 	if err != nil {
-		// 若该玩家本就在该房间内，允许以重连方式直接拉取最新快照。
+		// 若该玩家本就在进行中/等待中的房间内，允许以重连方式拉取最新快照；
+		// 但绝不复活已结束（RoomStateFinished）的僵尸房间。
 		if existing, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID()); snapErr == nil && existing != nil &&
+			existing.State != rpc.RoomStateFinished &&
 			(existing.RedPlayer.UID == sess.UID() || existing.BlackPlayer.UID == sess.UID()) {
 			_ = s.battle.UpdatePresence(ctx, roomID, sess.UID(), true)
 			s.ensureRoomRuntime(existing)
 			s.updateRoomPlayers(roomID, existing.MatchID, existing.RedPlayer.UID, existing.BlackPlayer.UID)
+			s.notifyPeerPresence(roomID, sess.UID(), true)
 			s.attachSnapshotSkins(ctx, existing)
 			frame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, seq, ErrOK, "", sanitizeSnapshotForViewer(existing, sess.UID()))
 			if mErr != nil {
@@ -2155,7 +2272,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 			}
 			return nil
 		}
-		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, err.Error())
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "房间不存在或已关闭")
 		return nil
 	}
 
@@ -3813,6 +3930,40 @@ func (s *Server) userSkinLoadout(ctx context.Context, uid int64) rpc.SkinLoadout
 	return toRPCSkinLoadout(loadout)
 }
 
+func (s *Server) userAvatarID(uid int64) string {
+	if s.users == nil || uid <= 0 {
+		return ""
+	}
+	if u, ok := s.users.GetByUID(uid); ok {
+		return u.AvatarID
+	}
+	return ""
+}
+
+func (s *Server) notifyPeerPresence(roomID string, uid int64, online bool) {
+	if roomID == "" || uid <= 0 {
+		return
+	}
+	redUID, blackUID := s.playersOfRoom(roomID)
+	var peerUID int64
+	if uid == redUID {
+		peerUID = blackUID
+	} else if uid == blackUID {
+		peerUID = redUID
+	}
+	if peerUID <= 0 || peerUID == uid {
+		return
+	}
+	frame, err := MarshalEnvelope(CmdPeerPresenceNotify, 0, ErrOK, "", PeerPresenceNotify{
+		RoomID: roomID,
+		UID:    uid,
+		Online: online,
+	})
+	if err == nil {
+		s.hub.SendTo(peerUID, frame)
+	}
+}
+
 func (s *Server) attachSnapshotSkins(ctx context.Context, snap *rpc.RoomSnapshot) {
 	if snap == nil {
 		return
@@ -3820,10 +3971,12 @@ func (s *Server) attachSnapshotSkins(ctx context.Context, snap *rpc.RoomSnapshot
 	if snap.RedPlayer.UID != 0 {
 		redSkins := s.userSkinLoadout(ctx, snap.RedPlayer.UID)
 		snap.RedPlayer.Skins = &redSkins
+		snap.RedPlayer.AvatarID = s.userAvatarID(snap.RedPlayer.UID)
 	}
 	if snap.BlackPlayer.UID != 0 {
 		blackSkins := s.userSkinLoadout(ctx, snap.BlackPlayer.UID)
 		snap.BlackPlayer.Skins = &blackSkins
+		snap.BlackPlayer.AvatarID = s.userAvatarID(snap.BlackPlayer.UID)
 	}
 }
 

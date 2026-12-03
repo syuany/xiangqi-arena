@@ -57,6 +57,7 @@ import {
   ErrorCode,
   GameMode,
   type GameOverNotify,
+  GameOverReason,
   type HintResp,
   type LeaderboardEntry,
   type LeaderboardResp,
@@ -64,6 +65,7 @@ import {
   type MatchCancelResp,
   type MatchFoundNotify,
   type MatchStartResp,
+  type PeerPresenceNotify,
   type RoomLobbyNotify,
   MatchType,
   type Move,
@@ -1714,12 +1716,22 @@ function buildSeatBar(side: SideValue): SeatBarData {
     : side === bottomSide.value && loggedIn.value
       ? myNickname.value
       : '等待入座';
+  const lobby = pvpLobbyState.value;
+  const peerAvatarId =
+    player?.avatar_id ||
+    (lobby && (!snap || lobby.room_id === snap.room_id)
+      ? isRed
+        ? lobby.red_avatar
+        : lobby.black_avatar
+      : '');
+  const peerCustomAvatar = getCustomAvatarUrl(peerAvatarId || '');
   const avatarUrl = isBot
     ? AI_AVATAR_URL
     : isMe
       ? myAvatarSrc.value
       : seated
-        ? getIdenticonDataUrl(player?.uid || player?.nickname || nickname)
+        ? peerCustomAvatar ||
+          getIdenticonDataUrl(player?.uid || player?.nickname || nickname)
         : null;
   const avatarFallback = seated ? nickname.slice(0, 1) || '棋' : '待';
   const rawCaptured = snap
@@ -1757,7 +1769,6 @@ function buildSeatBar(side: SideValue): SeatBarData {
       isUrgentLowTime = sec <= LOW_TIME_URGENT_SEC;
     }
   }
-  const lobby = pvpLobbyState.value;
   const pvpReady = Boolean(
     lobby &&
       (lobby.phase === 'pregame' || lobby.phase === 'postgame') &&
@@ -2041,10 +2052,10 @@ function stopMatchTimer(): void {
 }
 
 function syncClocksFromSnapshot(snap: RoomSnapshot): void {
-  redStepLeftMs.value = snap.red_player.step_left_ms;
-  redTotalLeftMs.value = snap.red_player.total_left_ms;
-  blackStepLeftMs.value = snap.black_player.step_left_ms;
-  blackTotalLeftMs.value = snap.black_player.total_left_ms;
+  redStepLeftMs.value = Math.max(0, snap.red_player.step_left_ms || 0);
+  redTotalLeftMs.value = Math.max(0, snap.red_player.total_left_ms || 0);
+  blackStepLeftMs.value = Math.max(0, snap.black_player.step_left_ms || 0);
+  blackTotalLeftMs.value = Math.max(0, snap.black_player.total_left_ms || 0);
 }
 
 const displayPieces = computed<VisiblePiece[]>(() => {
@@ -3022,6 +3033,25 @@ function handleEnvelope(env: WsEnvelope): void {
       break;
     }
 
+    case CmdId.PEER_PRESENCE_NOTIFY: {
+      const ev = env.payload as PeerPresenceNotify;
+      if (!ev || !snapshot.value || snapshot.value.room_id !== ev.room_id) {
+        break;
+      }
+      if (snapshot.value.red_player.uid === ev.uid) {
+        snapshot.value = {
+          ...snapshot.value,
+          red_player: { ...snapshot.value.red_player, online: ev.online },
+        };
+      } else if (snapshot.value.black_player.uid === ev.uid) {
+        snapshot.value = {
+          ...snapshot.value,
+          black_player: { ...snapshot.value.black_player, online: ev.online },
+        };
+      }
+      break;
+    }
+
     case CmdId.KICK_OUT_NOTIFY: {
       clearPveReadyTimer();
       pveReadyStage.value = 'none';
@@ -3707,7 +3737,7 @@ function handleNewPvEGame(): void {
 function executeLeaveRoom(): void {
   leaveRoomConfirmOpen.value = false;
   const activeRoomId =
-    snapshot.value && hasActiveRoom.value ? snapshot.value.room_id : '';
+    snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
 
   if (updateAvailable.value) {
     if (activeRoomId && wsClient.isOpen()) {
@@ -3777,9 +3807,30 @@ async function checkAppVersion(): Promise<void> {
   }
 }
 
+function getChatSenderAvatar(msg: ChatBroadcast): string {
+  const snap = snapshot.value;
+  if (snap) {
+    if (msg.sender_uid === snap.red_player.uid) {
+      const custom = getCustomAvatarUrl(
+        snap.red_player.avatar_id || pvpLobbyState.value?.red_avatar || '',
+      );
+      if (custom) return custom;
+    } else if (msg.sender_uid === snap.black_player.uid) {
+      const custom = getCustomAvatarUrl(
+        snap.black_player.avatar_id || pvpLobbyState.value?.black_avatar || '',
+      );
+      if (custom) return custom;
+    }
+  }
+  return getIdenticonDataUrl(msg.sender_uid || msg.sender_nickname);
+}
+
 function handleVisibilityChange(): void {
   if (document.visibilityState === 'visible') {
     void checkAppVersion();
+    if (currentView.value === 'game') {
+      redrawBoard();
+    }
   }
 }
 
@@ -4638,6 +4689,9 @@ onMounted(() => {
     if (
       !snapshot.value ||
       snapshot.value.state !== RoomState.PLAYING ||
+      snapshot.value.winner !== Side.NONE ||
+      snapshot.value.game_over_reason !== GameOverReason.NONE ||
+      (pvpLobbyState.value && pvpLobbyState.value.phase !== 'playing') ||
       isUnlimitedGame.value
     ) {
       lastCountdownTickKey = '';
@@ -4646,11 +4700,19 @@ onMounted(() => {
     let activeStepMs = 0;
     let activeTotalMs = 0;
     if (snapshot.value.current_turn === Side.RED) {
+      if (redStepLeftMs.value <= 0 || redTotalLeftMs.value <= 0) {
+        lastCountdownTickKey = '';
+        return;
+      }
       redStepLeftMs.value = Math.max(0, redStepLeftMs.value - CLOCK_TICK_MS);
       redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - CLOCK_TICK_MS);
       activeStepMs = redStepLeftMs.value;
       activeTotalMs = redTotalLeftMs.value;
     } else if (snapshot.value.current_turn === Side.BLACK) {
+      if (blackStepLeftMs.value <= 0 || blackTotalLeftMs.value <= 0) {
+        lastCountdownTickKey = '';
+        return;
+      }
       blackStepLeftMs.value = Math.max(
         0,
         blackStepLeftMs.value - CLOCK_TICK_MS,
@@ -6804,7 +6866,7 @@ onBeforeUnmount(() => {
                         />
                         <img
                           v-else
-                          :src="getIdenticonDataUrl(msg.sender_uid || msg.sender_nickname)"
+                          :src="getChatSenderAvatar(msg)"
                           :alt="msg.sender_nickname"
                           class="chat-avatar-img"
                         />

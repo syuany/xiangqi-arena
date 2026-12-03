@@ -48,6 +48,7 @@ export const CmdId = {
   ROOM_READY_REQ: 322,
   ROOM_CONFIG_REQ: 323,
   ROOM_LOBBY_NOTIFY: 324,
+  PEER_PRESENCE_NOTIFY: 325,
   SHOP_LIST_REQ: 401,
   SHOP_LIST_RESP: 402,
   SHOP_BUY_REQ: 403,
@@ -202,6 +203,7 @@ export interface SkinLoadout {
 export interface PlayerView {
   uid: number;
   nickname: string;
+  avatar_id?: string;
   online: boolean;
   total_left_ms: number;
   step_left_ms: number;
@@ -460,9 +462,11 @@ export interface RoomLobbyNotify {
   host_uid: number;
   red_uid: number;
   red_nickname?: string;
+  red_avatar?: string;
   red_ready: boolean;
   black_uid: number;
   black_nickname?: string;
+  black_avatar?: string;
   black_ready: boolean;
   total_timeout_ms: number;
   step_timeout_ms: number;
@@ -470,6 +474,13 @@ export interface RoomLobbyNotify {
   round_num: number;
   config_changed?: boolean;
   notice?: string;
+}
+
+/** Real-time opponent online/offline presence push for an active room. */
+export interface PeerPresenceNotify {
+  room_id: string;
+  uid: number;
+  online: boolean;
 }
 
 /** Unified WebSocket JSON envelope. */
