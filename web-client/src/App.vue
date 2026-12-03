@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import AssetPreloadOverlay from './components/AssetPreloadOverlay.vue';
 import AuthView, { type AuthViewMode } from './components/AuthView.vue';
 import BattleSidebar from './components/BattleSidebar.vue';
 import BattleToolbar from './components/BattleToolbar.vue';
@@ -8,6 +9,11 @@ import HomeView from './components/HomeView.vue';
 import JieqiLobbyView from './components/JieqiLobbyView.vue';
 import LeaderboardDrawer from './components/LeaderboardDrawer.vue';
 import NavBar from './components/NavBar.vue';
+import PlayerHudBar, {
+  type CapturedItem,
+  type SeatBarData,
+} from './components/PlayerHudBar.vue';
+import PvpOverlays from './components/PvpOverlays.vue';
 import ReplayBar from './components/ReplayBar.vue';
 import ReplayDrawer from './components/ReplayDrawer.vue';
 import RoomChatPopover from './components/RoomChatPopover.vue';
@@ -29,7 +35,6 @@ import {
   PIECE_SKINS,
   type UndoMoveItem,
   type UndoReviveItem,
-  getPieceAssetUrl,
 } from './game/boardRenderer';
 import { getIdenticonDataUrl } from './game/identicon';
 import {
@@ -101,7 +106,6 @@ import {
   type UseItemResp,
   type VisiblePiece,
   type WsEnvelope,
-  pieceLabel,
 } from './game/types';
 import { type ConnectionStatus, WsClient } from './net/wsClient';
 import {
@@ -1340,12 +1344,6 @@ const opponentPvpSeated = computed(() => {
   return false;
 });
 
-function formatTimeControlLabel(totalMs: number, stepMs: number): string {
-  const totalMin = Math.max(1, Math.round(totalMs / 60_000));
-  const stepSec = Math.max(1, Math.round(stepMs / 1000));
-  return `局时 ${totalMin} 分钟 · 步时 ${stepSec} 秒`;
-}
-
 function getSelectedPvpPreset(): TimeControlPreset {
   return (
     PVP_TIME_PRESETS.find((p) => p.id === selectedPvpPresetId.value) ??
@@ -1446,11 +1444,6 @@ const bottomSide = computed<SideValue>(() =>
   perspective.value === Side.BLACK ? Side.BLACK : Side.RED,
 );
 
-interface CapturedItem {
-  type: PieceTypeValue;
-  wasHidden: boolean;
-}
-
 const aiDifficultyLabel = computed<string>(() => {
   switch (selectedAiDifficulty.value) {
     case AiDifficulty.EASY:
@@ -1461,26 +1454,6 @@ const aiDifficultyLabel = computed<string>(() => {
       return '进阶';
   }
 });
-
-interface SeatBarData {
-  side: SideValue;
-  sideLabel: string;
-  nickname: string;
-  isBot: boolean;
-  isReady: boolean;
-  avatarUrl: string | null;
-  avatarFallback: string;
-  online: boolean;
-  seated: boolean;
-  isTurn: boolean;
-  stepLeftMs: number;
-  totalLeftMs: number;
-  lowTimeSec: number | null;
-  isUrgentLowTime: boolean;
-  capturedItems: CapturedItem[];
-  capturedSide: SideValue;
-  capturedSkinId: number;
-}
 
 function buildSeatBar(side: SideValue): SeatBarData {
   const isRed = side === Side.RED;
@@ -1845,13 +1818,6 @@ const showConnectionBanner = computed(
 
 function formatSignedDelta(delta: number): string {
   return delta >= 0 ? `+${delta}` : `${delta}`;
-}
-
-function formatMs(ms: number): string {
-  const clamped = Math.max(0, Math.ceil(ms / CLOCK_TICK_MS));
-  const minutes = Math.floor(clamped / SECONDS_PER_MINUTE);
-  const seconds = clamped % SECONDS_PER_MINUTE;
-  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
 function chatMessageKey(msg: ChatBroadcast): string {
@@ -4561,27 +4527,6 @@ function handleBoardClick(ev: MouseEvent): void {
   }
 }
 
-function capturedPieceTitle(side: SideValue, item: CapturedItem): string {
-  if (item.type === PieceType.HIDDEN) {
-    return '暗吃（未知）';
-  }
-  const label = pieceLabel(side, item.type, false);
-  return item.wasHidden ? `暗吃：${label}` : label;
-}
-
-function handleCapturedImageSrc(
-  skinId: number,
-  side: SideValue,
-  pieceType: PieceTypeValue,
-): string {
-  return getPieceAssetUrl(
-    skinId,
-    side,
-    pieceType,
-    pieceType === PieceType.HIDDEN,
-  );
-}
-
 watch([activeBoardSkinId, redPieceSkinId, blackPieceSkinId], () => {
   renderer?.preloadSkin(
     activeBoardSkinId.value,
@@ -4987,96 +4932,13 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Top player bar + compact mini captured pieces (ref/3.jpg) -->
-          <div
-            class="player-bar"
-            :class="{
-              active: topSeat.isTurn,
-              'is-low-time': topSeat.lowTimeSec !== null,
-              'is-urgent-time': topSeat.isUrgentLowTime,
-            }"
-          >
-            <div class="player-left">
-              <div
-                class="avatar-wrap"
-                :class="{
-                  'is-low-time': topSeat.lowTimeSec !== null,
-                  'is-urgent-time': topSeat.isUrgentLowTime,
-                }"
-              >
-                <div
-                  class="avatar-circle"
-                  :class="{
-                    'has-img': Boolean(topSeat.avatarUrl),
-                  }"
-                  :data-side="topSeat.side"
-                >
-                  <img
-                    v-if="topSeat.avatarUrl"
-                    :src="topSeat.avatarUrl"
-                    :alt="topSeat.nickname"
-                    class="avatar-img"
-                  />
-                  <template v-else>{{ topSeat.avatarFallback }}</template>
-                </div>
-                <span
-                  v-if="topSeat.lowTimeSec !== null"
-                  :key="`top-cd-${topSeat.lowTimeSec}`"
-                  class="avatar-countdown-badge"
-                  :class="{ urgent: topSeat.isUrgentLowTime }"
-                  aria-live="polite"
-                >
-                  {{ topSeat.lowTimeSec }}
-                </span>
-              </div>
-              <div class="player-info">
-                <div class="player-name-row">
-                  <span class="player-name">{{ topSeat.nickname }}</span>
-                  <span
-                    v-if="topSeat.seated"
-                    class="presence-dot"
-                    :class="{ online: topSeat.online }"
-                  />
-                </div>
-                <div class="captured-strip">
-                  <img
-                    v-for="(item, idx) in topSeat.capturedItems"
-                    :key="`top-cap-${idx}`"
-                    :src="
-                      handleCapturedImageSrc(
-                        topSeat.capturedSkinId,
-                        topSeat.capturedSide,
-                        item.type,
-                      )
-                    "
-                    :alt="
-                      pieceLabel(
-                        topSeat.capturedSide,
-                        item.type,
-                        item.type === PieceType.HIDDEN,
-                      )
-                    "
-                    :title="capturedPieceTitle(topSeat.capturedSide, item)"
-                    class="captured-mini"
-                    :class="{ 'was-hidden': item.wasHidden }"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div
-              v-if="snapshot && topSeat.seated && !isUnlimitedGame"
-              class="clock-area"
-              :class="{
-                'is-low-time': topSeat.lowTimeSec !== null,
-                'is-urgent-time': topSeat.isUrgentLowTime,
-              }"
-            >
-              <span class="clock-text">
-                {{ formatMs(topSeat.stepLeftMs) }} ·
-                {{ formatMs(topSeat.totalLeftMs) }}
-              </span>
-            </div>
-          </div>
+          <PlayerHudBar
+            :seat="topSeat"
+            key-prefix="top"
+            :show-clock="Boolean(snapshot && topSeat.seated && !isUnlimitedGame)"
+            :is-fullscreen="isFullscreen"
+            :has-battle-wallpaper="showBattleWallpaper"
+          />
 
           <!-- Enlarged static-asset wooden Xiangqi/Jieqi canvas -->
           <div class="board-frame">
@@ -5088,423 +4950,59 @@ onBeforeUnmount(() => {
               @click="handleBoardClick"
             />
 
-            <!-- Classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) -->
-            <Transition name="ready-fade">
-              <div
-                v-if="pveReadyStage !== 'none' && !snapshot && !activeReplay"
-                class="pve-ready-overlay"
-                role="dialog"
-                aria-label="对局准备"
-              >
-                <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
-                  <div class="pve-ready-stamp" aria-label="AI 已准备">
-                    <span>已准备</span>
-                  </div>
-                </div>
-
-                <div class="pve-ready-card">
-                  <div class="pve-ready-title-wrap">
-                    <span class="pve-ready-title-diamond" aria-hidden="true" />
-                    <span class="pve-ready-title">揭棋</span>
-                    <span class="pve-ready-title-diamond" aria-hidden="true" />
-                  </div>
-                  <div class="pve-ready-info">
-                    <div class="pve-ready-line">
-                      模式：人机对弈 · {{ aiDifficultyLabel }}
-                    </div>
-                    <div class="pve-ready-line">
-                      执子：{{
-                        preferredPvESide === Side.RED ? '执红先手' : '执黑后手'
-                      }}
-                    </div>
-                    <div class="pve-ready-line">局时：不限 · 步时：不限</div>
-                  </div>
-                </div>
-
-                <div class="pve-ready-actions">
-                  <button
-                    class="pve-ready-btn start"
-                    type="button"
-                    :disabled="pveReadyStage === 'stamped'"
-                    @click="handleConfirmPvEReady"
-                  >
-                    开始
-                  </button>
-                  <button
-                    class="pve-ready-btn back"
-                    type="button"
-                    :disabled="pveReadyStage === 'stamped'"
-                    @click="handleCancelPvEReady"
-                  >
-                    返回大厅
-                  </button>
-                </div>
-
-                <div class="pve-ready-stamp-slot">
-                  <Transition name="stamp-slam">
-                    <div
-                      v-if="pveReadyStage === 'stamped'"
-                      class="pve-ready-stamp"
-                      aria-live="polite"
-                    >
-                      <span>已准备</span>
-                    </div>
-                  </Transition>
-                </div>
-              </div>
-            </Transition>
-
-            <!-- Tiantian-Xiangqi style PVP Pre-Game Ready Overlay -->
-            <Transition name="ready-fade">
-              <div
-                v-if="pvpLobbyState && pvpLobbyState.phase === 'pregame' && !activeReplay"
-                class="pve-ready-overlay pvp-ready-overlay"
-                role="dialog"
-                aria-label="好友对战准备"
-              >
-                <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
-                  <Transition name="stamp-slam">
-                    <div
-                      v-if="opponentPvpReady"
-                      class="pve-ready-stamp"
-                      aria-label="对手已准备"
-                    >
-                      <span>已准备</span>
-                    </div>
-                  </Transition>
-                </div>
-
-                <div class="pve-ready-card pvp-ready-card">
-                  <h3 class="pvp-ready-title">好友对战</h3>
-
-                  <div class="pvp-room-code-row">
-                    <span class="pvp-room-code-label">房间号</span>
-                    <strong class="pvp-room-code-value">{{ pvpLobbyState.room_id }}</strong>
-                    <button
-                      class="pvp-copy-btn"
-                      type="button"
-                      @click="handleCopyRoomId(pvpLobbyState.room_id)"
-                    >
-                      复制
-                    </button>
-                  </div>
-
-                  <div class="pvp-time-summary">
-                    {{
-                      formatTimeControlLabel(
-                        pvpLobbyState.total_timeout_ms,
-                        pvpLobbyState.step_timeout_ms,
-                      )
-                    }}
-                  </div>
-
-                  <div
-                    v-if="isPvpHost"
-                    class="pvp-preset-grid"
-                    role="group"
-                    aria-label="局时步时预设"
-                  >
-                    <button
-                      v-for="preset in PVP_TIME_PRESETS"
-                      :key="preset.id"
-                      type="button"
-                      class="pvp-preset-chip"
-                      :class="{
-                        active:
-                          pvpLobbyState.total_timeout_ms === preset.totalMs &&
-                          pvpLobbyState.step_timeout_ms === preset.stepMs,
-                      }"
-                      @click="handleSelectPvpTimePreset(preset)"
-                    >
-                      <span>{{ preset.label }}</span>
-                      <small>{{ preset.desc }}</small>
-                    </button>
-                  </div>
-                  <div v-else class="pvp-guest-hint">
-                    由房主调整局时与步时
-                  </div>
-
-                  <div v-if="!opponentPvpSeated" class="pvp-wait-hint">
-                    等待好友输入房间号加入…
-                  </div>
-                </div>
-
-                <div class="pve-ready-actions">
-                  <button
-                    class="pve-ready-btn start"
-                    type="button"
-                    @click="handleTogglePvpReady"
-                  >
-                    {{ myPvpReady ? '取消准备' : '开始' }}
-                  </button>
-                  <button
-                    class="pve-ready-btn back"
-                    type="button"
-                    @click="handleLeaveRoomClick"
-                  >
-                    退出房间
-                  </button>
-                </div>
-
-                <div class="pve-ready-stamp-slot">
-                  <Transition name="stamp-slam">
-                    <div
-                      v-if="myPvpReady"
-                      class="pve-ready-stamp"
-                      aria-live="polite"
-                    >
-                      <span>已准备</span>
-                    </div>
-                  </Transition>
-                </div>
-              </div>
-            </Transition>
-
-            <!-- Non-blocking in-board cinnabar "已准备" stamps for PVP post-game rematch -->
-            <div
-              v-if="
-                pvpLobbyState &&
-                pvpLobbyState.phase === 'postgame' &&
-                !activeReplay &&
-                (topSeat.isReady || bottomSeat.isReady)
-              "
-              class="pvp-postgame-stamp-layer"
-              aria-live="polite"
-            >
-              <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
-                <Transition name="stamp-slam">
-                  <div
-                    v-if="topSeat.isReady"
-                    class="pve-ready-stamp"
-                    aria-label="上方已准备"
-                  >
-                    <span>已准备</span>
-                  </div>
-                </Transition>
-              </div>
-              <div class="pve-ready-stamp-slot">
-                <Transition name="stamp-slam">
-                  <div
-                    v-if="bottomSeat.isReady"
-                    class="pve-ready-stamp"
-                    aria-label="下方已准备"
-                  >
-                    <span>已准备</span>
-                  </div>
-                </Transition>
-              </div>
-            </div>
-
-            <!-- Non-blocking PVP draw/undo interactive prompt pill -->
-            <Transition name="overlay-fade">
-              <div
-                v-if="incomingDrawOffer || incomingUndoOffer"
-                class="pvp-request-stack"
-                role="alert"
-                aria-live="polite"
-              >
-                <div v-if="incomingDrawOffer" class="pvp-request-pill">
-                  <span class="pvp-request-text">对手请求和棋</span>
-                  <div class="pvp-request-actions">
-                    <button
-                      type="button"
-                      class="pvp-req-btn accept"
-                      @click="handleReplyDrawOffer(true)"
-                    >
-                      同意
-                    </button>
-                    <button
-                      type="button"
-                      class="pvp-req-btn decline"
-                      @click="handleReplyDrawOffer(false)"
-                    >
-                      拒绝
-                    </button>
-                  </div>
-                </div>
-                <div v-if="incomingUndoOffer" class="pvp-request-pill">
-                  <span class="pvp-request-text">
-                    对手请求悔棋<template v-if="undoCountdownSec > 0"> ({{ undoCountdownSec }}s)</template>
-                  </span>
-                  <div class="pvp-request-actions">
-                    <button
-                      type="button"
-                      class="pvp-req-btn accept"
-                      @click="handleReplyUndoOffer(true)"
-                    >
-                      同意
-                    </button>
-                    <button
-                      type="button"
-                      class="pvp-req-btn decline"
-                      @click="handleReplyUndoOffer(false)"
-                    >
-                      拒绝
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </Transition>
+            <PvpOverlays
+              section="board"
+              :pve-ready-stage="pveReadyStage"
+              :has-snapshot="Boolean(snapshot)"
+              :has-active-replay="Boolean(activeReplay)"
+              :ai-difficulty-label="aiDifficultyLabel"
+              :preferred-pv-e-side="preferredPvESide"
+              :pvp-lobby-state="pvpLobbyState"
+              :opponent-pvp-ready="opponentPvpReady"
+              :opponent-pvp-seated="opponentPvpSeated"
+              :my-pvp-ready="myPvpReady"
+              :is-pvp-host="isPvpHost"
+              :presets="PVP_TIME_PRESETS"
+              :top-seat-ready="topSeat.isReady"
+              :bottom-seat-ready="bottomSeat.isReady"
+              :incoming-draw-offer="Boolean(incomingDrawOffer)"
+              :incoming-undo-offer="Boolean(incomingUndoOffer)"
+              :undo-countdown-sec="undoCountdownSec"
+              @confirm-pve-ready="handleConfirmPvEReady"
+              @cancel-pve-ready="handleCancelPvEReady"
+              @copy-room-id="handleCopyRoomId"
+              @select-preset="handleSelectPvpTimePreset"
+              @toggle-pvp-ready="handleTogglePvpReady"
+              @leave-room="handleLeaveRoomClick"
+              @reply-draw-offer="handleReplyDrawOffer"
+              @reply-undo-offer="handleReplyUndoOffer"
+            />
           </div>
 
           <!-- Bottom player bar + compact mini captured pieces (ref/3.jpg) -->
-          <div
-            class="player-bar"
-            :class="{
-              active: bottomSeat.isTurn,
-              'is-low-time': bottomSeat.lowTimeSec !== null,
-              'is-urgent-time': bottomSeat.isUrgentLowTime,
-            }"
-          >
-            <div class="player-left">
-              <div
-                class="avatar-wrap"
-                :class="{
-                  'is-low-time': bottomSeat.lowTimeSec !== null,
-                  'is-urgent-time': bottomSeat.isUrgentLowTime,
-                }"
-              >
-                <div
-                  class="avatar-circle"
-                  :class="{
-                    'has-img': Boolean(bottomSeat.avatarUrl),
-                  }"
-                  :data-side="bottomSeat.side"
-                >
-                  <img
-                    v-if="bottomSeat.avatarUrl"
-                    :src="bottomSeat.avatarUrl"
-                    :alt="bottomSeat.nickname"
-                    class="avatar-img"
-                  />
-                  <template v-else>{{ bottomSeat.avatarFallback }}</template>
-                </div>
-                <span
-                  v-if="bottomSeat.lowTimeSec !== null"
-                  :key="`bot-cd-${bottomSeat.lowTimeSec}`"
-                  class="avatar-countdown-badge"
-                  :class="{ urgent: bottomSeat.isUrgentLowTime }"
-                  aria-live="polite"
-                >
-                  {{ bottomSeat.lowTimeSec }}
-                </span>
-              </div>
-              <div class="player-info">
-                <div class="player-name-row">
-                  <span class="player-name">{{ bottomSeat.nickname }}</span>
-                  <span
-                    v-if="bottomSeat.seated"
-                    class="presence-dot"
-                    :class="{ online: bottomSeat.online }"
-                  />
-                </div>
-                <div class="captured-strip">
-                  <img
-                    v-for="(item, idx) in bottomSeat.capturedItems"
-                    :key="`bot-cap-${idx}`"
-                    :src="
-                      handleCapturedImageSrc(
-                        bottomSeat.capturedSkinId,
-                        bottomSeat.capturedSide,
-                        item.type,
-                      )
-                    "
-                    :alt="
-                      pieceLabel(
-                        bottomSeat.capturedSide,
-                        item.type,
-                        item.type === PieceType.HIDDEN,
-                      )
-                    "
-                    :title="capturedPieceTitle(bottomSeat.capturedSide, item)"
-                    class="captured-mini"
-                    :class="{ 'was-hidden': item.wasHidden }"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div
-              v-if="snapshot && bottomSeat.seated && !isUnlimitedGame"
-              class="clock-area"
-              :class="{
-                'is-low-time': bottomSeat.lowTimeSec !== null,
-                'is-urgent-time': bottomSeat.isUrgentLowTime,
-              }"
-            >
-              <span class="clock-text">
-                {{ formatMs(bottomSeat.stepLeftMs) }} ·
-                {{ formatMs(bottomSeat.totalLeftMs) }}
-              </span>
-            </div>
-          </div>
+          <PlayerHudBar
+            :seat="bottomSeat"
+            key-prefix="bot"
+            :show-clock="Boolean(snapshot && bottomSeat.seated && !isUnlimitedGame)"
+            :is-fullscreen="isFullscreen"
+            :has-battle-wallpaper="showBattleWallpaper"
+          />
 
           <!-- Non-blocking PVP Post-Game Rematch Bar (keeps final checkmate board visible) -->
-          <div
-            v-if="pvpLobbyState && pvpLobbyState.phase === 'postgame' && !activeReplay"
-            class="pvp-postgame-bar"
-            role="region"
-            aria-label="对局结束操作栏"
-          >
-            <div class="pvp-postgame-top">
-              <div class="pvp-postgame-status">
-                <span class="pvp-postgame-badge">{{ boardStatusText || '对局结束' }}</span>
-                <span class="pvp-postgame-meta">
-                  房号 {{ pvpLobbyState.room_id }} ·
-                  {{
-                    formatTimeControlLabel(
-                      pvpLobbyState.total_timeout_ms,
-                      pvpLobbyState.step_timeout_ms,
-                    )
-                  }}
-                </span>
-              </div>
-              <div class="pvp-postgame-actions">
-                <button
-                  class="solid-btn compact"
-                  type="button"
-                  @click="handleTogglePvpReady"
-                >
-                  {{ myPvpReady ? '取消准备' : '再来一局' }}
-                </button>
-                <button
-                  v-if="isPvpHost"
-                  class="ghost-btn"
-                  type="button"
-                  @click="showPostgameTimePicker = !showPostgameTimePicker"
-                >
-                  调时设置
-                </button>
-                <button
-                  class="ghost-btn"
-                  type="button"
-                  @click="handleLeaveRoomClick"
-                >
-                  退出房间
-                </button>
-              </div>
-            </div>
-            <div
-              v-if="isPvpHost && showPostgameTimePicker"
-              class="pvp-postgame-presets"
-            >
-              <button
-                v-for="preset in PVP_TIME_PRESETS"
-                :key="`pg-${preset.id}`"
-                type="button"
-                class="pvp-preset-chip compact"
-                :class="{
-                  active:
-                    pvpLobbyState.total_timeout_ms === preset.totalMs &&
-                    pvpLobbyState.step_timeout_ms === preset.stepMs,
-                }"
-                @click="handleSelectPvpTimePreset(preset)"
-              >
-                <span>{{ preset.label }}</span>
-                <small>{{ preset.desc }}</small>
-              </button>
-            </div>
-          </div>
+          <PvpOverlays
+            section="postgame"
+            :has-active-replay="Boolean(activeReplay)"
+            :pvp-lobby-state="pvpLobbyState"
+            :my-pvp-ready="myPvpReady"
+            :is-pvp-host="isPvpHost"
+            :presets="PVP_TIME_PRESETS"
+            :board-status-text="boardStatusText"
+            :show-postgame-time-picker="showPostgameTimePicker"
+            @toggle-pvp-ready="handleTogglePvpReady"
+            @toggle-postgame-time-picker="showPostgameTimePicker = !showPostgameTimePicker"
+            @leave-room="handleLeaveRoomClick"
+            @select-preset="handleSelectPvpTimePreset"
+          />
 
           <!-- Compact replay playback bar when reviewing a saved match -->
           <ReplayBar
@@ -5765,46 +5263,13 @@ onBeforeUnmount(() => {
     </Transition>
 
     <!-- Full-screen ultra-minimalist frosted-glass asset preloader overlay -->
-    <Transition name="preload-fade">
-      <div
-        v-if="showPreloadOverlay"
-        class="preload-overlay"
-        role="status"
-        aria-live="polite"
-      >
-        <div class="preload-minimal">
-          <template v-if="preloadFailed">
-            <div class="preload-error-text">部分资源加载失败，请检查网络后重试</div>
-            <div class="preload-actions">
-              <button
-                type="button"
-                class="preload-btn primary"
-                @click="handleRetryPreload"
-              >
-                重试
-              </button>
-              <button
-                type="button"
-                class="preload-btn"
-                @click="handleDismissPreloadFailure"
-              >
-                返回大厅
-              </button>
-            </div>
-          </template>
-          <template v-else>
-            <div class="preload-label">加载中...</div>
-            <div class="preload-track">
-              <div
-                class="preload-fill"
-                :style="{ width: `${preloadProgress.percent}%` }"
-              />
-            </div>
-            <div class="preload-percent">{{ preloadProgress.percent }}%</div>
-          </template>
-        </div>
-      </div>
-    </Transition>
+    <AssetPreloadOverlay
+      :visible="showPreloadOverlay"
+      :failed="preloadFailed"
+      :percent="preloadProgress.percent"
+      @retry="handleRetryPreload"
+      @dismiss="handleDismissPreloadFailure"
+    />
   </div>
 </template>
 
@@ -5934,18 +5399,6 @@ onBeforeUnmount(() => {
   top: 14px;
 }
 
-.pvp-postgame-stamp-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 6;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12% 0;
-  pointer-events: none;
-}
-
 button {
   -webkit-tap-highlight-color: transparent;
 }
@@ -5963,304 +5416,6 @@ button:not(:disabled) {
 
 button:active:not(:disabled) {
   scale: 0.96;
-}
-
-/* Seat ready pill (AI opponent auto-ready indicator) */
-.seat-ready-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  color: #5cc489;
-  background: rgba(92, 196, 137, 0.14);
-  border: 1px solid rgba(92, 196, 137, 0.32);
-  flex-shrink: 0;
-}
-
-/* Board-center classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) */
-.pve-ready-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 8;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 14px;
-  padding: 18px;
-  border-radius: 6px;
-  background: rgba(24, 18, 12, 0.18);
-}
-
-.pve-ready-card {
-  width: min(82%, 410px);
-  padding: 18px 20px 20px 20px;
-  box-sizing: border-box;
-  border-radius: 10px;
-  background: linear-gradient(180deg, #f8f3e9 0%, #f1e9da 100%);
-  border: 1.5px solid #c9b99d;
-  box-shadow:
-    inset 0 0 0 3px #f6f0e4,
-    inset 0 0 0 4px rgba(186, 168, 138, 0.55),
-    0 14px 34px rgba(24, 16, 8, 0.34);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 14px;
-  color: #3a2d21;
-}
-
-.pve-ready-title-wrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 4px 22px;
-  border-top: 1px solid #cdbda2;
-  border-bottom: 1px solid #cdbda2;
-  background: rgba(235, 224, 204, 0.42);
-}
-
-.pve-ready-title-diamond {
-  width: 6px;
-  height: 6px;
-  background: #b7a280;
-  transform: rotate(45deg);
-}
-
-.pve-ready-title {
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: 0.18em;
-  color: #3b2d20;
-}
-
-.pve-ready-info {
-  width: 100%;
-  padding: 14px 16px;
-  box-sizing: border-box;
-  border-radius: 6px;
-  background: rgba(226, 215, 195, 0.52);
-  border: 1px solid rgba(196, 180, 152, 0.45);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-}
-
-.pve-ready-line {
-  font-size: 14px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  color: #463728;
-}
-
-.pve-ready-actions {
-  width: min(82%, 410px);
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.pve-ready-btn {
-  height: 40px;
-  border-radius: 999px;
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  cursor: pointer;
-  transition: transform 0.14s ease, filter 0.14s ease, opacity 0.14s ease;
-}
-
-.pve-ready-btn.start {
-  border: 1.5px solid #262930;
-  background: #1d1f24;
-  color: #ffffff;
-  box-shadow: 0 6px 16px rgba(18, 19, 22, 0.28);
-}
-
-.pve-ready-btn.back {
-  border: 1.5px solid #afa495;
-  background: linear-gradient(180deg, #efeae0 0%, #d4cab8 100%);
-  color: #42362a;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.72),
-    0 6px 16px rgba(32, 20, 8, 0.24);
-}
-
-.pve-ready-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
-  filter: brightness(1.03);
-}
-
-.pve-ready-btn:disabled {
-  opacity: 0.7;
-  cursor: default;
-}
-
-.pve-ready-stamp-slot {
-  height: 52px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.pve-ready-stamp {
-  padding: 5px 22px;
-  border-radius: 5px;
-  border: 2.5px solid rgba(196, 52, 42, 0.88);
-  box-shadow:
-    inset 0 0 0 2px rgba(248, 241, 228, 0.45),
-    inset 0 0 0 3.5px rgba(196, 52, 42, 0.65),
-    0 4px 12px rgba(120, 20, 14, 0.22);
-  background: rgba(206, 56, 44, 0.84);
-  color: #fdf6ec;
-  font-size: 20px;
-  font-weight: 800;
-  letter-spacing: 0.22em;
-  text-indent: 0.22em;
-  transform: rotate(-8deg);
-  user-select: none;
-}
-
-.stamp-slam-enter-active {
-  animation: stamp-slam 0.24s cubic-bezier(0.2, 0.9, 0.3, 1.15) forwards;
-}
-
-@keyframes stamp-slam {
-  0% {
-    opacity: 0;
-    transform: rotate(-14deg) scale(1.75);
-  }
-  70% {
-    opacity: 1;
-    transform: rotate(-7deg) scale(0.94);
-  }
-  100% {
-    opacity: 1;
-    transform: rotate(-8deg) scale(1);
-  }
-}
-
-.ready-fade-enter-active,
-.ready-fade-leave-active {
-  transition: opacity 0.22s ease;
-}
-
-.ready-fade-enter-from,
-.ready-fade-leave-to {
-  opacity: 0;
-}
-
-/* Full-screen ultra-minimalist frosted-glass asset preloader overlay */
-.preload-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 90;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(12, 13, 16, 0.54);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-}
-
-.preload-minimal {
-  width: min(260px, 78vw);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-}
-
-.preload-label {
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  color: var(--text-primary);
-  text-align: center;
-  opacity: 0.9;
-}
-
-.preload-track {
-  width: 100%;
-  height: 3px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.14);
-  overflow: hidden;
-}
-
-.preload-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: #ffffff;
-  transition: width 0.16s ease-out;
-}
-
-.preload-error-text {
-  font-size: 13.5px;
-  font-weight: 500;
-  line-height: 1.5;
-  color: var(--text-primary);
-  text-align: center;
-}
-
-.preload-actions {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  margin-top: 4px;
-}
-
-.preload-btn {
-  min-width: 88px;
-  height: 34px;
-  padding: 0 16px;
-  border-radius: 8px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
-}
-
-.preload-btn:hover {
-  background: var(--bg-hover);
-}
-
-.preload-btn.primary {
-  background: var(--solid-bg);
-  border-color: var(--solid-bg);
-  color: var(--solid-text);
-}
-
-.preload-btn.primary:hover {
-  opacity: 0.9;
-}
-
-.preload-percent {
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-  opacity: 0.88;
-}
-
-.preload-fade-enter-active,
-.preload-fade-leave-active {
-  transition: opacity 0.24s ease;
-}
-
-.preload-fade-enter-from,
-.preload-fade-leave-to {
-  opacity: 0;
 }
 
 /* Centered main play stage */
@@ -6296,149 +5451,6 @@ button:active:not(:disabled) {
   color: var(--text-secondary);
   padding: 0 2px;
   min-height: 18px;
-}
-
-/* Compact transparent borderless top & bottom player bars matching sidebar */
-.player-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 4px;
-  border-radius: 8px;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-}
-
-.player-bar.active .avatar-circle {
-  box-shadow: 0 0 0 2px var(--border-strong), 0 2px 8px rgba(0, 0, 0, 0.32);
-}
-
-.player-bar.active .player-name {
-  font-weight: 600;
-}
-
-.player-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1;
-}
-
-.avatar-circle {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 13px;
-  font-weight: 600;
-  flex-shrink: 0;
-  background: var(--bg-hover);
-  border: 1px solid var(--border-strong);
-  color: var(--text-primary);
-}
-
-.avatar-circle.has-img {
-  padding: 0;
-  background: transparent;
-}
-
-.avatar-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.avatar-circle[data-side='1'] {
-  border-color: rgba(194, 85, 74, 0.72);
-}
-
-.avatar-circle[data-side='2'] {
-  border-color: var(--border-strong);
-}
-
-.player-info {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
-
-.player-name-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.player-name {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.presence-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.presence-dot.online {
-  background: #6c9a76;
-}
-
-.captured-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 3px;
-  min-height: 31px;
-}
-
-.captured-mini {
-  width: 31px;
-  height: 31px;
-  display: block;
-  flex-shrink: 0;
-  object-fit: contain;
-  user-select: none;
-  border-radius: 50%;
-}
-
-/* Captured unrevealed pieces show real face with darkened wood tint (ref/3.jpg) */
-.captured-mini.was-hidden {
-  filter: brightness(0.66) contrast(1.06) saturate(0.86);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
-}
-
-.dev-hint {
-  margin: 2px 0 0;
-  font-size: 11px;
-  color: var(--text-muted);
-  text-align: center;
-}
-
-.clock-area {
-  flex-shrink: 0;
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.clock-text {
-  font-weight: 500;
-  letter-spacing: 0.02em;
 }
 
 .board-frame {
@@ -6477,34 +5489,6 @@ button:active:not(:disabled) {
 
 .app-root.is-fullscreen .status-line {
   font-size: 13px;
-}
-
-.app-root.is-fullscreen .player-bar {
-  padding: 8px 14px;
-}
-
-.app-root.is-fullscreen .avatar-circle {
-  width: 38px;
-  height: 38px;
-  font-size: 15px;
-}
-
-.app-root.is-fullscreen .player-name {
-  font-size: 15px;
-}
-
-.app-root.is-fullscreen .clock-area {
-  font-size: 14px;
-}
-
-.app-root.is-fullscreen .captured-strip {
-  gap: 4px;
-  min-height: clamp(34px, 4.4vh, 44px);
-}
-
-.app-root.is-fullscreen .captured-mini {
-  width: clamp(34px, 4.4vh, 44px);
-  height: clamp(34px, 4.4vh, 44px);
 }
 
 /* Translucent floating drawer beside the right sidebar */
@@ -6724,10 +5708,6 @@ button:active:not(:disabled) {
     padding: 6px 10px;
     text-align: center;
   }
-  .pve-ready-card,
-  .pve-ready-actions {
-    width: min(90%, 360px);
-  }
   .stage-wrap {
     padding: 8px 8px 74px 8px;
     align-items: flex-start;
@@ -6741,18 +5721,6 @@ button:active:not(:disabled) {
     width: min(560px, calc(100vw - 16px));
     gap: 6px;
   }
-  .player-bar {
-    padding: 5px 8px;
-    gap: 8px;
-  }
-  .captured-mini {
-    width: 24px;
-    height: 24px;
-  }
-  .captured-strip {
-    min-height: 24px;
-    gap: 2px;
-  }
   .side-drawer {
     top: 52px;
     left: 50%;
@@ -6761,12 +5729,6 @@ button:active:not(:disabled) {
     transform: translateX(-50%);
     width: min(94vw, 380px);
     z-index: 40;
-  }
-}
-
-@media (max-width: 480px) {
-  .clock-area {
-    font-size: 11px;
   }
 }
 
@@ -6896,14 +5858,8 @@ button:active:not(:disabled) {
   z-index: 1;
 }
 
-.app-root.has-battle-wallpaper .player-name,
-.app-root.has-battle-wallpaper .clock-area,
 .app-root.has-battle-wallpaper .status-line {
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.78), 0 0 8px rgba(0, 0, 0, 0.45);
-}
-
-.app-root.has-battle-wallpaper .avatar-circle {
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
 }
 
 .ctx-fade-enter-active,
@@ -6925,405 +5881,5 @@ button:active:not(:disabled) {
 .modal-fade-enter-from,
 .modal-fade-leave-to {
   opacity: 0;
-}
-
-/* Batch L/N: PVP Pre-Game Ready Overlay additions */
-.pvp-ready-card {
-  width: min(94%, 440px);
-  padding: 16px 14px 14px;
-  gap: 10px;
-}
-
-.pvp-ready-title {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  color: #3a2414;
-  line-height: 1.3;
-  text-align: center;
-}
-
-.pvp-room-code-row {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  margin: 2px 0;
-}
-
-.pvp-room-code-label {
-  font-size: 12px;
-  color: #6b533b;
-}
-
-.pvp-room-code-value {
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: 0.16em;
-  font-variant-numeric: tabular-nums;
-  color: #3a2414;
-}
-
-.pvp-copy-btn {
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(139, 69, 45, 0.36);
-  background: rgba(196, 61, 47, 0.1);
-  color: #9b2c20;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 0.14s ease;
-}
-
-.pvp-copy-btn:hover {
-  background: rgba(196, 61, 47, 0.2);
-}
-
-.pvp-time-summary {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: #4f3824;
-  text-align: center;
-  margin-bottom: 2px;
-}
-
-.pvp-preset-grid {
-  width: 100%;
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
-  margin-bottom: 2px;
-}
-
-.pvp-preset-chip {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 1px;
-  min-width: 0;
-  padding: 5px 2px;
-  border-radius: 7px;
-  border: 1px solid rgba(112, 82, 54, 0.28);
-  background: rgba(255, 252, 245, 0.65);
-  color: #4b3522;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-.pvp-preset-chip small {
-  font-size: 9px;
-  font-weight: 400;
-  opacity: 0.85;
-  white-space: nowrap;
-}
-
-.pvp-preset-chip:hover {
-  background: rgba(255, 252, 245, 0.92);
-  border-color: rgba(155, 44, 32, 0.45);
-}
-
-.pvp-preset-chip.active {
-  background: #b8372a;
-  border-color: #9b2c20;
-  color: #fffaf2;
-}
-
-.pvp-guest-hint,
-.pvp-wait-hint {
-  font-size: 11.5px;
-  color: #7c5e42;
-  text-align: center;
-  margin-top: 2px;
-}
-
-/* Batch L/N: Borderless Non-blocking PVP Post-Game Rematch Bar */
-.pvp-postgame-bar {
-  margin-top: 4px;
-  padding: 6px 2px;
-  border-radius: 0;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.pvp-postgame-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.pvp-postgame-status {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
-}
-
-.pvp-postgame-badge {
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: rgba(201, 88, 79, 0.24);
-  border: 1px solid rgba(201, 88, 79, 0.5);
-  color: #f8fafc;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.pvp-postgame-meta {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.pvp-postgame-opp-ready {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: #4ade80;
-}
-
-.pvp-postgame-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.pvp-postgame-presets {
-  width: 100%;
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
-  padding-top: 4px;
-}
-
-.pvp-preset-chip.compact {
-  background: rgba(24, 26, 32, 0.52);
-  border-color: rgba(255, 255, 255, 0.16);
-  color: var(--text-primary);
-}
-
-.pvp-preset-chip.compact:hover {
-  background: rgba(34, 38, 48, 0.72);
-  border-color: rgba(255, 255, 255, 0.32);
-}
-
-.pvp-preset-chip.compact.active {
-  background: #b8372a;
-  border-color: #9b2c20;
-  color: #ffffff;
-}
-
-@media (max-width: 480px) {
-  .pvp-ready-card {
-    width: min(96%, 440px);
-    padding: 12px 8px 10px;
-  }
-
-  .pvp-preset-grid,
-  .pvp-postgame-presets {
-    gap: 3px;
-  }
-
-  .pvp-preset-chip {
-    padding: 4px 1px;
-    font-size: 10px;
-  }
-
-  .pvp-preset-chip small {
-    font-size: 8px;
-  }
-}
-
-/* Batch L: Tiantian-Xiangqi Low-Time Avatar Countdown Animation */
-.avatar-wrap {
-  position: relative;
-  width: 32px;
-  height: 32px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.avatar-wrap.is-low-time::after {
-  content: '';
-  position: absolute;
-  inset: -4px;
-  border-radius: 50%;
-  border: 2px solid #ef4444;
-  box-shadow: 0 0 12px rgba(239, 68, 68, 0.72);
-  pointer-events: none;
-  animation: avatar-low-time-ring 1s ease-out infinite;
-}
-
-.avatar-wrap.is-urgent-time::after {
-  border-width: 2.5px;
-  border-color: #ff2e2e;
-  box-shadow: 0 0 16px rgba(255, 46, 46, 0.92);
-  animation-duration: 0.65s;
-}
-
-.avatar-countdown-badge {
-  position: absolute;
-  inset: -2px;
-  border-radius: 50%;
-  background: rgba(185, 28, 28, 0.84);
-  color: #ffffff;
-  font-size: 16px;
-  font-weight: 800;
-  font-variant-numeric: tabular-nums;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85), 0 0 14px rgba(239, 68, 68, 0.85);
-  pointer-events: none;
-  animation: avatar-countdown-pop 0.45s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.avatar-countdown-badge.urgent {
-  background: rgba(220, 38, 38, 0.94);
-  font-size: 18px;
-}
-
-.clock-area.is-low-time {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(220, 38, 38, 0.2);
-  border: 1px solid rgba(239, 68, 68, 0.55);
-  color: #fecaca;
-  font-weight: 700;
-  animation: clock-low-pulse 1s ease-in-out infinite;
-}
-
-.clock-area.is-urgent-time {
-  animation-duration: 0.6s;
-}
-
-@keyframes avatar-low-time-ring {
-  0% {
-    transform: scale(0.96);
-    opacity: 0.95;
-  }
-  70% {
-    transform: scale(1.24);
-    opacity: 0.15;
-  }
-  100% {
-    transform: scale(1.28);
-    opacity: 0;
-  }
-}
-
-@keyframes avatar-countdown-pop {
-  0% {
-    transform: scale(1.38);
-    opacity: 0.72;
-  }
-  65% {
-    transform: scale(0.95);
-    opacity: 1;
-  }
-  100% {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
-
-@keyframes clock-low-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45);
-  }
-  50% {
-    box-shadow: 0 0 10px 2px rgba(239, 68, 68, 0.55);
-  }
-}
-
-.pvp-request-stack {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  transform: translateX(-50%);
-  z-index: 30;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  max-width: calc(100% - 24px);
-  pointer-events: none;
-}
-
-.pvp-request-pill {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  padding: 8px 12px 8px 16px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
-  color: #f8fafc;
-  white-space: nowrap;
-}
-
-.pvp-request-text {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
-.pvp-request-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.pvp-req-btn {
-  border: none;
-  border-radius: 999px;
-  padding: 5px 12px;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: transform 0.12s ease, opacity 0.15s ease, background 0.15s ease;
-}
-
-.pvp-req-btn:active {
-  transform: scale(0.95);
-}
-
-.pvp-req-btn.accept {
-  background: #10b981;
-  color: #052e16;
-}
-
-.pvp-req-btn.accept:hover {
-  background: #34d399;
-}
-
-.pvp-req-btn.decline {
-  background: rgba(255, 255, 255, 0.12);
-  color: #e2e8f0;
-}
-
-.pvp-req-btn.decline:hover {
-  background: rgba(255, 255, 255, 0.2);
 }
 </style>
