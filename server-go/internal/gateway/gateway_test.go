@@ -3629,7 +3629,15 @@ func TestGatewayRealTimePeerPresenceOnDisconnectAndReconnect(t *testing.T) {
 	_ = wsReadEnv(t, hostConn)  // Snapshot
 	_ = wsReadEnv(t, hostConn)  // RoomLobbyNotify
 
-	// 1. A 掉线 -> B 无需刷新即可实时收到 PeerPresenceNotify(online=false)。
+	// 双方准备开局，进入 PLAYING 阶段后再测试断线/重连的实时在线态推送。
+	_ = wsSendAndRead(t, hostConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, guestConn)
+	_ = wsSendAndRead(t, guestConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true}) // Snapshot(playing)
+	_ = wsReadEnv(t, guestConn)                                                                    // RoomLobbyNotify(playing)
+	_ = wsReadEnv(t, hostConn)                                                                     // Snapshot(playing)
+	_ = wsReadEnv(t, hostConn)                                                                     // RoomLobbyNotify(playing)
+
+	// 1. 对局进行中 A 掉线 -> B 无需刷新即可实时收到 PeerPresenceNotify(online=false)。
 	_ = hostConn.Close()
 	offEnv := wsReadEnv(t, guestConn)
 	if offEnv.Cmd != CmdPeerPresenceNotify || offEnv.Code != ErrOK {
@@ -3962,4 +3970,170 @@ func TestGatewayPVPDisconnectCancelsPendingDrawAndUndo(t *testing.T) {
 	if b == nil || b.pendingDrawUID != 0 || b.pendingUndoUID != 0 {
 		t.Fatalf("expected pending requests cleared on disconnect, got %+v", b)
 	}
+}
+
+func TestRoomPhaseFSMTransitions(t *testing.T) {
+	b := &roomBinding{
+		requireReady:     true,
+		phase:            RoomPhaseWaiting,
+		redReady:         true,
+		blackReady:       true,
+		pendingDrawUID:   1001,
+		pendingUndoUID:   1002,
+		pendingUndoSteps: 2,
+		postGameSnap:     &rpc.RoomSnapshot{RoomID: "100001"},
+	}
+
+	if b.phase.String() != "waiting" || b.phase.lobbyPhaseString() != "pregame" || !b.isInteractiveLobbyPhase() {
+		t.Fatalf("unexpected initial waiting phase: %v", b.phase)
+	}
+
+	b.transitionToPlaying()
+	if b.phase != RoomPhasePlaying || b.phase.String() != "playing" || b.phase.lobbyPhaseString() != "playing" || b.isInteractiveLobbyPhase() {
+		t.Fatalf("unexpected playing phase: %+v", b)
+	}
+	if b.redReady || b.blackReady || b.pendingDrawUID != 0 || b.pendingUndoUID != 0 || b.pendingUndoSteps != 0 || b.postGameSnap != nil {
+		t.Fatalf("expected transitionToPlaying to clear stale flags, got %+v", b)
+	}
+
+	b.pendingDrawUID = 1001
+	b.postGameSnap = &rpc.RoomSnapshot{RoomID: "100001", State: rpc.RoomStateFinished}
+	b.transitionToPostGame()
+	if b.phase != RoomPhasePostGame || b.phase.String() != "postgame" || b.phase.lobbyPhaseString() != "postgame" || !b.isInteractiveLobbyPhase() {
+		t.Fatalf("unexpected postgame phase: %+v", b)
+	}
+	if b.pendingDrawUID != 0 || b.postGameSnap == nil {
+		t.Fatalf("expected transitionToPostGame to clear pending offers while keeping postGameSnap, got %+v", b)
+	}
+
+	b.redReady = true
+	b.transitionToWaiting()
+	if b.phase != RoomPhaseWaiting || !b.isInteractiveLobbyPhase() || b.redReady || b.postGameSnap != nil {
+		t.Fatalf("expected transitionToWaiting to reset ready and postGameSnap, got %+v", b)
+	}
+
+	b.transitionToClosed()
+	if b.phase != RoomPhaseClosed || b.phase.String() != "closed" || b.phase.lobbyPhaseString() != "closed" || b.isInteractiveLobbyPhase() {
+		t.Fatalf("unexpected closed phase: %+v", b)
+	}
+}
+
+func TestGatewayPVPPostGameDisconnectResetsToWaitingAndAllowsConfig(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial host failed: %v", err)
+	}
+	defer func() { _ = hostConn.Close() }()
+	guestConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial guest failed: %v", err)
+	}
+
+	var hostLogin, guestLogin LoginResp
+	_ = json.Unmarshal(wsSendAndRead(t, hostConn, CmdLoginReq, 1, LoginReq{Nickname: "PostDiscHost"}).Payload, &hostLogin)
+	_ = json.Unmarshal(wsSendAndRead(t, guestConn, CmdLoginReq, 1, LoginReq{Nickname: "PostDiscGuest"}).Payload, &guestLogin)
+
+	// 1. A 建房、B 加入、双方准备开局、B 认输进入 POSTGAME。
+	createEnv := wsSendAndRead(t, hostConn, CmdRoomCreateReq, 2, RoomCreateReq{RequireReady: true})
+	var createSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &createSnap)
+	roomID := createSnap.RoomID
+	_ = wsReadEnv(t, hostConn) // RoomLobbyNotify(pregame)
+
+	_ = wsSendAndRead(t, guestConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: roomID})
+	_ = wsReadEnv(t, guestConn) // RoomLobbyNotify
+	_ = wsReadEnv(t, hostConn)  // Snapshot
+	_ = wsReadEnv(t, hostConn)  // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, hostConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, guestConn)
+	_ = wsSendAndRead(t, guestConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true}) // Snapshot(playing)
+	_ = wsReadEnv(t, guestConn)                                                                    // RoomLobbyNotify(playing)
+	_ = wsReadEnv(t, hostConn)                                                                     // Snapshot(playing)
+	_ = wsReadEnv(t, hostConn)                                                                     // RoomLobbyNotify(playing)
+
+	_ = wsSendAndRead(t, guestConn, CmdResignReq, 4, ResignReq{RoomID: roomID})
+	_ = wsReadEnv(t, guestConn) // RoomLobbyNotify(postgame)
+	_ = wsReadEnv(t, hostConn)  // GameOverNotify
+	_ = wsReadEnv(t, hostConn)  // RoomLobbyNotify(postgame)
+
+	// 模拟重复的 GameOver 事件（幂等路径）：好友 PVP 房间必须保留在 POSTGAME，绝不被误删。
+	postBinding := gw.getRoomBinding(roomID)
+	if postBinding == nil || postBinding.phase != RoomPhasePostGame {
+		t.Fatalf("expected room in RoomPhasePostGame, got %+v", postBinding)
+	}
+	gw.emitGameOver(rpc.GameOverInfo{
+		RoomID:   roomID,
+		MatchID:  postBinding.matchID,
+		Winner:   rpc.SideRed,
+		Reason:   rpc.GameOverResign,
+		RedUID:   hostLogin.UID,
+		BlackUID: guestLogin.UID,
+	})
+	if bAfterDup := gw.getRoomBinding(roomID); bAfterDup == nil || bAfterDup.phase != RoomPhasePostGame {
+		t.Fatalf("duplicate emitGameOver must preserve POSTGAME room, got %+v", bAfterDup)
+	}
+
+	// 2. B 在 POSTGAME 直接关闭浏览器/断线 -> B 被移出房间，A 留在房内切回 WAITING（房主、空黑席）。
+	_ = guestConn.Close()
+	aEv1 := wsReadEnv(t, hostConn)
+	aEv2 := wsReadEnv(t, hostConn)
+	var aSnap rpc.RoomSnapshot
+	var aLobby RoomLobbyNotify
+	for _, ev := range []Envelope{aEv1, aEv2} {
+		switch ev.Cmd {
+		case CmdRoomSnapshotNotify:
+			_ = json.Unmarshal(ev.Payload, &aSnap)
+		case CmdRoomLobbyNotify:
+			_ = json.Unmarshal(ev.Payload, &aLobby)
+		}
+	}
+	if aSnap.State != rpc.RoomStateWaiting || aSnap.RedPlayer.UID != hostLogin.UID || aSnap.BlackPlayer.UID != 0 {
+		t.Fatalf("expected A waiting snapshot with empty Black seat, got %+v", aSnap)
+	}
+	if aLobby.Phase != "pregame" || aLobby.HostUID != hostLogin.UID || aLobby.RedUID != hostLogin.UID || aLobby.BlackUID != 0 || aLobby.Notice != "对手已离开房间" {
+		t.Fatalf("expected A reset to pregame host with empty opponent, got %+v", aLobby)
+	}
+	if got := gw.roomOfUID(guestLogin.UID); got != "" {
+		t.Fatalf("expected disconnected B unbound from room, still bound to %q", got)
+	}
+	if got := gw.roomOfUID(hostLogin.UID); got != roomID {
+		t.Fatalf("expected A to remain bound to room %q, got %q", roomID, got)
+	}
+
+	// 3. A 调整局时/步时 -> 必须成功，绝不返回 room not found！
+	cfgEnv := wsSendAndRead(t, hostConn, CmdRoomConfigReq, 5, RoomConfigReq{
+		RoomID:         roomID,
+		TotalTimeoutMs: 5 * 60 * 1000,
+		StepTimeoutMs:  30 * 1000,
+	})
+	if cfgEnv.Cmd != CmdRoomLobbyNotify || cfgEnv.Code != ErrOK {
+		t.Fatalf("expected CmdRoomConfigReq OK after peer disconnect in postgame, got %+v", cfgEnv)
+	}
+	var cfgLobby RoomLobbyNotify
+	_ = json.Unmarshal(cfgEnv.Payload, &cfgLobby)
+	if !cfgLobby.ConfigChanged || cfgLobby.TotalTimeoutMs != 5*60*1000 || cfgLobby.StepTimeoutMs != 30*1000 || cfgLobby.Phase != "pregame" {
+		t.Fatalf("unexpected room config lobby notify: %+v", cfgLobby)
+	}
+
+	// 4. A 也断线 -> 双方均离开/离线，房间彻底销毁。
+	_ = hostConn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if gw.getRoomBinding(roomID) == nil && gw.roomOfUID(hostLogin.UID) == "" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected room %q destroyed after both players disconnected, binding=%+v", roomID, gw.getRoomBinding(roomID))
 }

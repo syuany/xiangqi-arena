@@ -1599,7 +1599,11 @@ const canOfferDraw = computed(
 );
 
 const isInPlayingMatch = computed(
-  () => snapshot.value?.state === RoomState.PLAYING,
+  () =>
+    snapshot.value !== null &&
+    snapshot.value.state === RoomState.PLAYING &&
+    snapshot.value.winner === Side.NONE &&
+    (!pvpLobbyState.value || pvpLobbyState.value.phase === 'playing'),
 );
 
 const isUnlimitedGame = computed(() => {
@@ -2613,7 +2617,7 @@ function handleEnvelope(env: WsEnvelope): void {
       syncClocksFromSnapshot(snap);
       if (isNewRoom) {
         clearPvPRequestStates();
-        exitReplay();
+        clearReplayState();
         manualFlip.value = false;
         activeGameFrames.value = [
           {
@@ -4278,6 +4282,18 @@ async function enterReplay(replay: SavedReplay): Promise<void> {
     enterReplay(replay),
   );
   if (unmounted || !assetsOk) return;
+  if (isInPlayingMatch.value) {
+    showToast('对局进行中，请先结束当前对局再复盘');
+    return;
+  }
+  const activeRoomId =
+    snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+  if (activeRoomId && wsClient.isOpen()) {
+    wsClient.send(CmdId.LEAVE_ROOM_REQ, { room_id: activeRoomId });
+  }
+  if (activeRoomId || snapshot.value || pvpLobbyState.value) {
+    resetBoardAndMatchState();
+  }
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
   stopBatchAnalysis();
@@ -4292,13 +4308,21 @@ async function enterReplay(replay: SavedReplay): Promise<void> {
   redrawBoard();
 }
 
-function exitReplay(): void {
+function clearReplayState(): void {
   if (!activeReplay.value) return;
   stopBatchAnalysis();
   activeReplay.value = null;
   replayStepIndex.value = 0;
   renderer?.cancelAnimations();
+}
+
+function exitReplay(): void {
+  if (!activeReplay.value) return;
+  clearReplayState();
   redrawBoard();
+  if (!hasActiveRoom.value && !snapshot.value && currentView.value === 'game') {
+    goJieqiLobby();
+  }
 }
 
 function setReplayStep(step: number, animate = true): void {

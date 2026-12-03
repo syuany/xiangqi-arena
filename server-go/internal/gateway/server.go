@@ -216,6 +216,51 @@ func (s *wsSession) writePump() {
 	}
 }
 
+// RoomPhase 明确刻画房间生命周期的互斥有限状态机，避免多布尔标志组合出非法状态。
+type RoomPhase uint8
+
+const (
+	// RoomPhaseWaiting 表示赛前等待/准备阶段（含好友房等待入座与双方点击准备）。
+	RoomPhaseWaiting RoomPhase = iota
+	// RoomPhasePlaying 表示对局进行中（C++ 战斗服正常计时与走子）。
+	RoomPhasePlaying
+	// RoomPhasePostGame 表示好友 PVP 赛后复盘/再来一局阶段。
+	RoomPhasePostGame
+	// RoomPhaseClosed 表示房间已彻底关闭销毁。
+	RoomPhaseClosed
+)
+
+func (p RoomPhase) String() string {
+	switch p {
+	case RoomPhaseWaiting:
+		return "waiting"
+	case RoomPhasePlaying:
+		return "playing"
+	case RoomPhasePostGame:
+		return "postgame"
+	case RoomPhaseClosed:
+		return "closed"
+	default:
+		return "unknown"
+	}
+}
+
+// lobbyPhaseString 返回下发给前端 RoomLobbyNotify.Phase 的协议字符串，保持前后端 wire 兼容。
+func (p RoomPhase) lobbyPhaseString() string {
+	switch p {
+	case RoomPhaseWaiting:
+		return "pregame"
+	case RoomPhasePlaying:
+		return "playing"
+	case RoomPhasePostGame:
+		return "postgame"
+	case RoomPhaseClosed:
+		return "closed"
+	default:
+		return "playing"
+	}
+}
+
 type roomBinding struct {
 	matchID          string
 	mode             rpc.GameMode
@@ -231,8 +276,7 @@ type roomBinding struct {
 	aiDifficulty     rpc.AIDifficulty
 	unlimitedTime    bool
 	requireReady     bool
-	inLobby          bool
-	postGame         bool
+	phase            RoomPhase
 	redReady         bool
 	blackReady       bool
 	totalTimeoutMs   int64
@@ -248,6 +292,65 @@ type roomBinding struct {
 	pendingUndoUID   int64
 	pendingUndoSteps int32
 	postGameSnap     *rpc.RoomSnapshot
+}
+
+func (b *roomBinding) isInteractiveLobbyPhase() bool {
+	return b != nil && (b.phase == RoomPhaseWaiting || b.phase == RoomPhasePostGame)
+}
+
+func (b *roomBinding) transitionToWaiting() {
+	if b == nil {
+		return
+	}
+	b.phase = RoomPhaseWaiting
+	b.redReady = false
+	b.blackReady = false
+	b.replayStarted = false
+	b.postGameSnap = nil
+	b.pendingDrawUID = 0
+	b.pendingUndoUID = 0
+	b.pendingUndoSteps = 0
+}
+
+func (b *roomBinding) transitionToPlaying() {
+	if b == nil {
+		return
+	}
+	b.phase = RoomPhasePlaying
+	b.redReady = false
+	b.blackReady = false
+	b.replayStarted = false
+	b.postGameSnap = nil
+	b.pendingDrawUID = 0
+	b.pendingUndoUID = 0
+	b.pendingUndoSteps = 0
+}
+
+func (b *roomBinding) transitionToPostGame() {
+	if b == nil {
+		return
+	}
+	b.phase = RoomPhasePostGame
+	b.redReady = false
+	b.blackReady = false
+	b.replayStarted = false
+	b.pendingDrawUID = 0
+	b.pendingUndoUID = 0
+	b.pendingUndoSteps = 0
+}
+
+func (b *roomBinding) transitionToClosed() {
+	if b == nil {
+		return
+	}
+	b.phase = RoomPhaseClosed
+	b.redReady = false
+	b.blackReady = false
+	b.replayStarted = false
+	b.postGameSnap = nil
+	b.pendingDrawUID = 0
+	b.pendingUndoUID = 0
+	b.pendingUndoSteps = 0
 }
 
 type analyzeTask struct {
@@ -723,13 +826,9 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 			s.matchPool.Cancel(uid)
 			s.cancelAnalyzeForUID(uid)
 			if roomID := s.roomOfUID(uid); roomID != "" {
-				if s.battle != nil {
-					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-					_ = s.battle.UpdatePresence(ctx, roomID, uid, false)
-					cancel()
-				}
-				s.clearPendingPvPRequestsOnDisconnect(roomID, uid)
-				s.notifyPeerPresence(roomID, uid, false)
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				s.handleDisconnectFromRoom(ctx, roomID, uid)
+				cancel()
 			}
 		}
 	}()
@@ -853,11 +952,7 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		if s.hub.Unregister(sess) {
 			s.matchPool.Cancel(prevUID)
 			if prevRoom := s.roomOfUID(prevUID); prevRoom != "" {
-				if s.battle != nil {
-					_ = s.battle.UpdatePresence(ctx, prevRoom, prevUID, false)
-				}
-				s.clearPendingPvPRequestsOnDisconnect(prevRoom, prevUID)
-				s.notifyPeerPresence(prevRoom, prevUID, false)
+				s.handleDisconnectFromRoom(ctx, prevRoom, prevUID)
 			}
 		}
 	}
@@ -906,14 +1001,14 @@ func (s *Server) handleLogin(ctx context.Context, sess Session, seq uint64, payl
 		s.notifyPeerPresence(activeRoom, user.UID, true)
 		snap, snapErr := s.battle.GetSnapshot(ctx, activeRoom, user.UID)
 		binding := s.getRoomBinding(activeRoom)
-		if (snapErr != nil || snap == nil) && binding != nil && binding.postGame && binding.postGameSnap != nil {
+		if (snapErr != nil || snap == nil) && binding != nil && binding.phase == RoomPhasePostGame && binding.postGameSnap != nil {
 			snap = binding.postGameSnap
 			snapErr = nil
 		}
 		if snapErr == nil && snap != nil {
 			s.ensureRoomRuntime(snap)
 			binding = s.getRoomBinding(activeRoom)
-			if binding != nil && binding.requireReady && binding.inLobby {
+			if binding != nil && binding.requireReady && binding.phase == RoomPhaseWaiting {
 				s.applyLobbyGuestToSnapshot(snap, binding)
 			}
 			s.attachSnapshotSkins(ctx, snap)
@@ -1330,6 +1425,12 @@ func (s *Server) ensureRoomRuntime(snap *rpc.RoomSnapshot) {
 		}
 		unlimited := snap.RedPlayer.StepLeftMs == 0 && snap.RedPlayer.TotalLeftMs == 0 &&
 			snap.BlackPlayer.StepLeftMs == 0 && snap.BlackPlayer.TotalLeftMs == 0
+		inferredPhase := RoomPhasePlaying
+		if snap.State == rpc.RoomStateWaiting {
+			inferredPhase = RoomPhaseWaiting
+		} else if snap.State == rpc.RoomStateFinished {
+			inferredPhase = RoomPhasePostGame
+		}
 		binding = &roomBinding{
 			matchID:       snap.MatchID,
 			mode:          mode,
@@ -1341,6 +1442,7 @@ func (s *Server) ensureRoomRuntime(snap *rpc.RoomSnapshot) {
 			isPvE:         isPvE,
 			aiDifficulty:  inferredDiff,
 			unlimitedTime: unlimited,
+			phase:         inferredPhase,
 		}
 		s.bindRoom(roomID, binding)
 	}
@@ -1388,6 +1490,122 @@ func (s *Server) destroyRoom(roomID string) {
 // abandonPvERoom 直接中止当前人机对局并释放房间与 Bot 协程，不触发认输、不计胜负、不扣棋力也不下发结算。
 func (s *Server) abandonPvERoom(roomID string) {
 	s.destroyRoom(roomID)
+}
+
+// handleDisconnectFromRoom 处理玩家断线/切号离开当前房间：
+// - 若处于好友房 WAITING / POSTGAME 阶段，直接将其移出座位（留房对手接任房主并切回 WAITING；若双方均离线则销毁房间）；
+// - 若处于对局进行中（PLAYING）或其他模式，仅通知 C++ 战斗服触发掉线倒计时并实时推送对手离线状态。
+func (s *Server) handleDisconnectFromRoom(ctx context.Context, roomID string, uid int64) {
+	if roomID == "" || uid == 0 {
+		return
+	}
+	if s.leaveInteractiveRoom(ctx, roomID, uid, true) {
+		return
+	}
+	if s.battle != nil {
+		_ = s.battle.UpdatePresence(ctx, roomID, uid, false)
+	}
+	s.clearPendingPvPRequestsOnDisconnect(roomID, uid)
+	s.notifyPeerPresence(roomID, uid, false)
+}
+
+// leaveInteractiveRoom 在好友房赛前（WAITING）或赛后（POSTGAME）原子校验并移除指定玩家，返回是否已处理：
+//   - 若在持锁校验时房间不存在、非 requireReady 或已切入 PLAYING，则不做任何修改并返回 false（消除 TOCTOU 竞态）；
+//   - 若房内仍有另一位在线玩家（显式退房时只要仍有另一位玩家，断线时要求该对手仍在线），
+//     将其保留在房间内并转移房主至红方空席，重置准备态并重建干净的等待态 C++ 房间；
+//   - 若双方均已离开或均已断线，则彻底销毁房间，避免旧房号被重新拉起僵尸局。
+func (s *Server) leaveInteractiveRoom(ctx context.Context, roomID string, uid int64, isDisconnect bool) bool {
+	var (
+		updated  *roomBinding
+		otherUID int64
+	)
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	if !ok || cur == nil || !cur.requireReady || !cur.isInteractiveLobbyPhase() {
+		s.roomMu.Unlock()
+		return false
+	}
+	if s.uidRoom[uid] == roomID {
+		delete(s.uidRoom, uid)
+	}
+	var otherNick string
+	var otherELO int32
+	if uid == cur.redUID {
+		otherUID = cur.blackUID
+		otherNick = cur.blackNickname
+		otherELO = cur.blackELO
+	} else if uid == cur.blackUID {
+		otherUID = cur.redUID
+		otherNick = cur.redNickname
+		otherELO = cur.redELO
+	}
+	keepPeer := otherUID > 0
+	if keepPeer && isDisconnect {
+		_, keepPeer = s.hub.Get(otherUID)
+	}
+	if keepPeer {
+		cur.hostUID = otherUID
+		cur.redUID = otherUID
+		cur.redNickname = otherNick
+		cur.redELO = otherELO
+		cur.blackUID = 0
+		cur.blackNickname = ""
+		cur.blackELO = 0
+		cur.transitionToWaiting()
+		s.uidRoom[otherUID] = roomID
+		cp := *cur
+		updated = &cp
+	} else {
+		otherUID = 0
+	}
+	s.roomMu.Unlock()
+
+	if otherUID > 0 && updated != nil {
+		// 为留房玩家重建干净的 C++ 等待态房间（执红、空黑席），避免残留终局快照或旧红黑映射。
+		var hostSnap *rpc.RoomSnapshot
+		if s.battle != nil {
+			s.removeBattleRoom(roomID)
+			newMatchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
+			createdSnap, createErr := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
+				RoomID:         roomID,
+				MatchID:        newMatchID,
+				Mode:           updated.mode,
+				RedUID:         updated.redUID,
+				RedNickname:    updated.redNickname,
+				BlackUID:       0,
+				StepTimeoutMs:  updated.stepTimeoutMs,
+				TotalTimeoutMs: updated.totalTimeoutMs,
+			})
+			if createErr == nil && createdSnap != nil {
+				var roomGone bool
+				s.roomMu.Lock()
+				if cur, exists := s.rooms[roomID]; exists && cur != nil {
+					cur.matchID = createdSnap.MatchID
+					cp := *cur
+					updated = &cp
+					hostSnap = createdSnap
+				} else {
+					roomGone = true
+				}
+				s.roomMu.Unlock()
+				if roomGone {
+					s.removeBattleRoom(roomID)
+					return true
+				}
+			}
+		}
+		if hostSnap != nil {
+			s.attachSnapshotSkins(ctx, hostSnap)
+			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitizeSnapshotForViewer(hostSnap, updated.redUID)); mErr == nil {
+				s.hub.SendTo(updated.redUID, snapFrame)
+			}
+		}
+		s.broadcastRoomLobbyNotify(roomID, updated, false, "对手已离开房间")
+		return true
+	}
+	// 双方均已离开或均已断线，彻底销毁房间及 C++ 实例，防止旧房号被重新拉起僵尸局。
+	s.destroyRoom(roomID)
+	return true
 }
 
 func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, payload []byte) error {
@@ -1453,93 +1671,16 @@ func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, 
 		// 人机对局允许随时放弃并退出房间，不结算胜负、不计入战绩、不扣棋力或积分。
 		s.abandonPvERoom(roomID)
 	} else if binding.requireReady {
-		if !binding.inLobby && !binding.postGame && s.isUserInPlayingMatch(ctx, sess.UID()) {
-			s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
-			return nil
-		}
-		// 赛前或赛后退出：仅解绑退出方；若房内仍有另一位玩家，则将其保留在房间内并转移房主至红方空席待新对手加入；
-		// 仅当双方全部离开（房间为空）时才彻底销毁房间。
-		var (
-			updated  *roomBinding
-			otherUID int64
-		)
-		s.roomMu.Lock()
-		if s.uidRoom[sess.UID()] == roomID {
-			delete(s.uidRoom, sess.UID())
-		}
-		if cur, ok := s.rooms[roomID]; ok && cur != nil {
-			var otherNick string
-			var otherELO int32
-			if sess.UID() == cur.redUID {
-				otherUID = cur.blackUID
-				otherNick = cur.blackNickname
-				otherELO = cur.blackELO
-			} else if sess.UID() == cur.blackUID {
-				otherUID = cur.redUID
-				otherNick = cur.redNickname
-				otherELO = cur.redELO
+		if !s.leaveInteractiveRoom(ctx, roomID, sess.UID(), false) {
+			if s.isUserInPlayingMatch(ctx, sess.UID()) {
+				s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
+				return nil
 			}
-			if otherUID > 0 {
-				cur.hostUID = otherUID
-				cur.redUID = otherUID
-				cur.redNickname = otherNick
-				cur.redELO = otherELO
-				cur.blackUID = 0
-				cur.blackNickname = ""
-				cur.blackELO = 0
-				cur.redReady = false
-				cur.blackReady = false
-				cur.inLobby = true
-				cur.postGame = false
-				cur.replayStarted = false
-				cur.postGameSnap = nil
-				cur.pendingDrawUID = 0
-				cur.pendingUndoUID = 0
-				cur.pendingUndoSteps = 0
-				s.uidRoom[otherUID] = roomID
-				cp := *cur
-				updated = &cp
+			s.roomMu.Lock()
+			if s.uidRoom[sess.UID()] == roomID {
+				delete(s.uidRoom, sess.UID())
 			}
-		}
-		s.roomMu.Unlock()
-
-		if otherUID > 0 && updated != nil {
-			// 为留房玩家重建干净的 C++ 等待态房间（执红、空黑席），避免残留终局快照或旧红黑映射。
-			var hostSnap *rpc.RoomSnapshot
-			if s.battle != nil {
-				s.removeBattleRoom(roomID)
-				newMatchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
-				createdSnap, createErr := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
-					RoomID:         roomID,
-					MatchID:        newMatchID,
-					Mode:           updated.mode,
-					RedUID:         updated.redUID,
-					RedNickname:    updated.redNickname,
-					BlackUID:       0,
-					StepTimeoutMs:  updated.stepTimeoutMs,
-					TotalTimeoutMs: updated.totalTimeoutMs,
-				})
-				if createErr == nil && createdSnap != nil {
-					hostSnap = createdSnap
-					s.roomMu.Lock()
-					if cur, ok := s.rooms[roomID]; ok && cur != nil {
-						cur.matchID = createdSnap.MatchID
-						cp := *cur
-						updated = &cp
-					}
-					s.roomMu.Unlock()
-				}
-			}
-			if hostSnap != nil {
-				s.attachSnapshotSkins(ctx, hostSnap)
-				if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitizeSnapshotForViewer(hostSnap, updated.redUID)); mErr == nil {
-					s.hub.SendTo(updated.redUID, snapFrame)
-				}
-			}
-			s.broadcastRoomLobbyNotify(roomID, updated, false, "对手已离开房间")
-		} else {
-			// 双方均已离开，彻底销毁房间及 C++ 实例，防止旧房号被重新拉起僵尸局。
-			s.destroyRoom(roomID)
+			s.roomMu.Unlock()
 		}
 	} else {
 		if s.isUserInPlayingMatch(ctx, sess.UID()) {
@@ -1618,6 +1759,7 @@ func (s *Server) startPvERoom(ctx context.Context, sess Session, seq uint64, use
 		isPvE:         true,
 		aiDifficulty:  diff,
 		unlimitedTime: true,
+		phase:         RoomPhasePlaying,
 	})
 	s.startReplayForRoom(roomID, snap)
 	s.attachSnapshotSkins(ctx, snap)
@@ -1765,6 +1907,7 @@ func (s *Server) onMatchFound(res match.Result) {
 		blackIsBot:   res.BlackIsBot,
 		isPvE:        res.BlackIsBot,
 		aiDifficulty: rpc.AIDifficultyMedium,
+		phase:        RoomPhasePlaying,
 	})
 	s.startReplayForRoom(res.RoomID, snap)
 
@@ -2023,12 +2166,7 @@ func (s *Server) applyLobbyGuestToSnapshot(snap *rpc.RoomSnapshot, b *roomBindin
 }
 
 func (s *Server) buildRoomLobbyNotify(roomID string, b *roomBinding, configChanged bool, notice string) RoomLobbyNotify {
-	phase := "playing"
-	if b.inLobby {
-		phase = "pregame"
-	} else if b.postGame {
-		phase = "postgame"
-	}
+	phase := b.phase.lobbyPhaseString()
 	return RoomLobbyNotify{
 		RoomID:         roomID,
 		HostUID:        b.hostUID,
@@ -2140,6 +2278,10 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 	}
 
 	redUser := s.users.EnsureUser(sess.UID(), sess.Nickname())
+	initialPhase := RoomPhasePlaying
+	if req.RequireReady {
+		initialPhase = RoomPhaseWaiting
+	}
 	binding := &roomBinding{
 		matchID:        snap.MatchID,
 		mode:           mode,
@@ -2149,7 +2291,7 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 		redNickname:    sess.Nickname(),
 		redELO:         redUser.ELO,
 		requireReady:   req.RequireReady,
-		inLobby:        req.RequireReady,
+		phase:          initialPhase,
 		totalTimeoutMs: totalTimeoutMs,
 		stepTimeoutMs:  stepTimeoutMs,
 		roundNum:       1,
@@ -2187,7 +2329,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 	// 若该房间启用了赛前/赛后准备流程（好友建房 PVP），入座逻辑在 Gateway 准备态管理，
 	// 直到双方均点击「准备」后才向 C++ 战斗服开局计时。
 	if existingBinding := s.getRoomBinding(roomID); existingBinding != nil && existingBinding.requireReady {
-		if existingBinding.inLobby {
+		if existingBinding.phase == RoomPhaseWaiting {
 			if sess.UID() == existingBinding.redUID || sess.UID() == existingBinding.blackUID {
 				snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID())
 				if snapErr != nil || snap == nil {
@@ -2213,7 +2355,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 			var updated *roomBinding
 			s.roomMu.Lock()
 			cur, ok := s.rooms[roomID]
-			if !ok || cur == nil || !cur.inLobby {
+			if !ok || cur == nil || cur.phase != RoomPhaseWaiting {
 				s.roomMu.Unlock()
 				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
 				return nil
@@ -2245,7 +2387,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 			s.broadcastRoomLobbyNotify(roomID, updated, false, "")
 			return nil
 		}
-		if existingBinding.postGame {
+		if existingBinding.phase == RoomPhasePostGame {
 			if sess.UID() != existingBinding.redUID && sess.UID() != existingBinding.blackUID {
 				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "房间已满")
 				return nil
@@ -2344,7 +2486,7 @@ func (s *Server) handleRoomConfig(_ context.Context, sess Session, seq uint64, p
 		errCode, errMsg = ErrRoomNotFound, "room not found"
 	case cur.hostUID != sess.UID():
 		errCode, errMsg = ErrUnauthorized, "仅房主可修改局时和步时"
-	case !cur.inLobby && !cur.postGame:
+	case !cur.isInteractiveLobbyPhase():
 		errCode, errMsg = ErrInvalidParam, "对局进行中无法修改时间设置"
 	default:
 		cur.totalTimeoutMs = totalMs
@@ -2401,7 +2543,7 @@ func (s *Server) handleRoomReady(ctx context.Context, sess Session, seq uint64, 
 	switch {
 	case !ok || cur == nil || !cur.requireReady:
 		errCode, errMsg = ErrRoomNotFound, "room not found"
-	case !cur.inLobby && !cur.postGame:
+	case !cur.isInteractiveLobbyPhase():
 		errCode, errMsg = ErrInvalidParam, "对局已开始"
 	case sess.UID() != cur.redUID && sess.UID() != cur.blackUID:
 		errCode, errMsg = ErrUnauthorized, "not a member of the room"
@@ -2413,18 +2555,14 @@ func (s *Server) handleRoomReady(ctx context.Context, sess Session, seq uint64, 
 		}
 		if cur.redUID > 0 && cur.blackUID > 0 && cur.redReady && cur.blackReady {
 			shouldStart = true
-			wasPostGame = cur.postGame
+			wasPostGame = cur.phase == RoomPhasePostGame
 			if wasPostGame {
 				// 再来一局交换先后手，保证双方公平轮流执红。
 				cur.redUID, cur.blackUID = cur.blackUID, cur.redUID
 				cur.redNickname, cur.blackNickname = cur.blackNickname, cur.redNickname
 				cur.redELO, cur.blackELO = cur.blackELO, cur.redELO
 			}
-			cur.inLobby = false
-			cur.postGame = false
-			cur.redReady = false
-			cur.blackReady = false
-			cur.replayStarted = false
+			cur.transitionToPlaying()
 			if wasPostGame {
 				cur.roundNum++
 			}
@@ -2468,9 +2606,9 @@ func (s *Server) handleRoomReady(ctx context.Context, sess Session, seq uint64, 
 				if cur.roundNum > 1 {
 					cur.roundNum--
 				}
-				cur.postGame = true
+				cur.transitionToPostGame()
 			} else {
-				cur.inLobby = true
+				cur.transitionToWaiting()
 			}
 		}
 		s.roomMu.Unlock()
@@ -2524,7 +2662,7 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 
 	snap, err := s.battle.GetSnapshot(ctx, roomID, sess.UID())
 	binding := s.getRoomBinding(roomID)
-	if (err != nil || snap == nil) && binding != nil && binding.postGame && binding.postGameSnap != nil {
+	if (err != nil || snap == nil) && binding != nil && binding.phase == RoomPhasePostGame && binding.postGameSnap != nil {
 		snap = binding.postGameSnap
 		err = nil
 	}
@@ -2534,7 +2672,7 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 	}
 	s.ensureRoomRuntime(snap)
 	binding = s.getRoomBinding(roomID)
-	if binding != nil && binding.requireReady && binding.inLobby {
+	if binding != nil && binding.requireReady && binding.phase == RoomPhaseWaiting {
 		s.applyLobbyGuestToSnapshot(snap, binding)
 	}
 	s.attachSnapshotSkins(ctx, snap)
@@ -2566,7 +2704,7 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		return nil
 	}
 	roomID := strings.TrimSpace(req.RoomID)
-	if binding := s.getRoomBinding(roomID); binding != nil && (binding.inLobby || binding.postGame) {
+	if binding := s.getRoomBinding(roomID); binding != nil && binding.phase != RoomPhasePlaying {
 		s.sendError(sess, CmdMoveBroadcast, seq, ErrGameAlreadyOver, "game is not in playing state")
 		return nil
 	}
@@ -3157,7 +3295,7 @@ func (s *Server) clearPendingPvPRequestsOnDisconnect(roomID string, disconnected
 }
 
 func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uint64, roomID string, binding *roomBinding) error {
-	if binding.inLobby || binding.postGame {
+	if binding.phase != RoomPhasePlaying {
 		s.sendError(sess, CmdUndoResp, seq, ErrGameAlreadyOver, "game is not in playing state")
 		return nil
 	}
@@ -3188,7 +3326,7 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 	)
 	s.roomMu.Lock()
 	cur, ok := s.rooms[roomID]
-	if !ok || cur == nil || cur.inLobby || cur.postGame {
+	if !ok || cur == nil || cur.phase != RoomPhasePlaying {
 		errMsg = "当前对局未在进行中"
 	} else if cur.pendingUndoUID != 0 {
 		if cur.pendingUndoUID == sess.UID() {
@@ -3276,7 +3414,7 @@ func (s *Server) handleUndoReply(ctx context.Context, sess Session, seq uint64, 
 		errCode, errMsg = ErrRoomNotFound, "room not found"
 	case sess.UID() != cur.redUID && sess.UID() != cur.blackUID:
 		errCode, errMsg = ErrUnauthorized, "player not in room"
-	case cur.inLobby || cur.postGame:
+	case cur.phase != RoomPhasePlaying:
 		errCode, errMsg = ErrGameAlreadyOver, "game is not in playing state"
 	case cur.pendingUndoUID == 0:
 		errCode, errMsg = ErrInvalidParam, "当前没有待处理的悔棋请求"
@@ -3392,7 +3530,7 @@ func (s *Server) handlePvPDrawOffer(ctx context.Context, sess Session, seq uint6
 	)
 	s.roomMu.Lock()
 	cur, ok := s.rooms[roomID]
-	if !ok || cur == nil || cur.inLobby || cur.postGame {
+	if !ok || cur == nil || cur.phase != RoomPhasePlaying {
 		errMsg = "当前对局未在进行中"
 	} else if cur.pendingDrawUID != 0 {
 		if cur.pendingDrawUID == sess.UID() {
@@ -3483,7 +3621,7 @@ func (s *Server) handleDrawReply(ctx context.Context, sess Session, seq uint64, 
 		errCode, errMsg = ErrRoomNotFound, "room not found"
 	case sess.UID() != cur.redUID && sess.UID() != cur.blackUID:
 		errCode, errMsg = ErrUnauthorized, "player not in room"
-	case cur.inLobby || cur.postGame:
+	case cur.phase != RoomPhasePlaying:
 		errCode, errMsg = ErrGameAlreadyOver, "game is not in playing state"
 	case cur.pendingDrawUID == 0:
 		errCode, errMsg = ErrInvalidParam, "当前没有待处理的和棋请求"
@@ -3790,9 +3928,12 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 		)
 		if err == nil {
 			if !applied {
-				// 该 match_id 已完成结算并推送终局通知，严格幂等跳过重复广播与加减分。
+				// 该 match_id 已完成结算并推送终局通知，严格幂等跳过重复广播与加减分；
+				// 好友 PVP 房（requireReady && !isPvE）终局后需保留赛后房间，绝不误删。
 				s.stopBotForRoom(info.RoomID)
-				s.unbindRoom(info.RoomID)
+				if meta == nil || !meta.requireReady || meta.isPvE {
+					s.unbindRoom(info.RoomID)
+				}
 				return
 			}
 			redDelta = settlement.RedDelta
@@ -3936,11 +4077,7 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 	var postGameBinding *roomBinding
 	s.roomMu.Lock()
 	if cur, ok := s.rooms[info.RoomID]; ok && cur != nil && cur.requireReady && !cur.isPvE {
-		cur.postGame = true
-		cur.inLobby = false
-		cur.redReady = false
-		cur.blackReady = false
-		cur.replayStarted = false
+		cur.transitionToPostGame()
 		cp := *cur
 		postGameBinding = &cp
 	}
@@ -4006,7 +4143,7 @@ func (s *Server) snapshotForViewer(ctx context.Context, roomID string, viewerUID
 		fetched, err := s.battle.GetSnapshot(fetchCtx, roomID, viewerUID)
 		cancel()
 		if err == nil && fetched != nil {
-			if b := s.getRoomBinding(roomID); b != nil && b.requireReady && b.inLobby {
+			if b := s.getRoomBinding(roomID); b != nil && b.requireReady && b.phase == RoomPhaseWaiting {
 				s.applyLobbyGuestToSnapshot(fetched, b)
 			}
 			s.attachSnapshotSkins(reqCtx, fetched)
@@ -4156,7 +4293,7 @@ func (s *Server) reserveRoom(roomID string, redUID int64) bool {
 		s.roomMu.Unlock()
 		return false
 	}
-	s.rooms[roomID] = &roomBinding{redUID: redUID}
+	s.rooms[roomID] = &roomBinding{redUID: redUID, phase: RoomPhaseWaiting}
 	roomCount := len(s.rooms)
 	s.roomMu.Unlock()
 	s.setActiveRoomsMetric(roomCount)
@@ -4227,7 +4364,9 @@ func (s *Server) updateRoomPlayers(roomID, matchID string, redUID, blackUID int6
 	s.roomMu.RUnlock()
 
 	if existing == nil {
-		existing = &roomBinding{}
+		existing = &roomBinding{phase: RoomPhasePlaying}
+	} else if !existing.requireReady {
+		existing.phase = RoomPhasePlaying
 	}
 	if matchID != "" {
 		existing.matchID = matchID
@@ -4257,6 +4396,7 @@ func (s *Server) unbindRoom(roomID string) {
 	var cancelChat func()
 	s.roomMu.Lock()
 	if b, ok := s.rooms[roomID]; ok {
+		b.transitionToClosed()
 		if b.redUID > 0 && s.uidRoom[b.redUID] == roomID {
 			delete(s.uidRoom, b.redUID)
 		}
