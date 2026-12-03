@@ -45,6 +45,8 @@ export interface SavedReplay {
   analysis: Record<number, StepAnalysis>;
   redPieceSkinId?: number;
   blackPieceSkinId?: number;
+  redAvatar?: string;
+  blackAvatar?: string;
 }
 
 /** Result union returned when parsing an uploaded replay JSON file. */
@@ -495,6 +497,14 @@ function parseServerGameRecord(
     typeof blackPlayer.nickname === 'string' && blackPlayer.nickname.trim()
       ? blackPlayer.nickname.trim()
       : '黑方';
+  const redAvatar =
+    typeof redPlayer.avatar_id === 'string'
+      ? (getCustomAvatarUrl(redPlayer.avatar_id) ?? undefined)
+      : undefined;
+  const blackAvatar =
+    typeof blackPlayer.avatar_id === 'string'
+      ? (getCustomAvatarUrl(blackPlayer.avatar_id) ?? undefined)
+      : undefined;
 
   let mySide: SideValue = Side.RED;
   if (currentUid > 0 && blackUid === currentUid && redUid !== currentUid) {
@@ -541,6 +551,8 @@ function parseServerGameRecord(
       finishedAtMs,
       frames,
       analysis: {},
+      redAvatar,
+      blackAvatar,
     },
   };
 }
@@ -662,6 +674,14 @@ function parseSavedReplayRecord(
     obj.blackPieceSkinId > 0
       ? obj.blackPieceSkinId
       : undefined;
+  const redAvatar =
+    typeof obj.redAvatar === 'string'
+      ? (getCustomAvatarUrl(obj.redAvatar) ?? undefined)
+      : undefined;
+  const blackAvatar =
+    typeof obj.blackAvatar === 'string'
+      ? (getCustomAvatarUrl(obj.blackAvatar) ?? undefined)
+      : undefined;
 
   return {
     ok: true,
@@ -686,6 +706,8 @@ function parseSavedReplayRecord(
       analysis,
       redPieceSkinId,
       blackPieceSkinId,
+      redAvatar,
+      blackAvatar,
     },
   };
 }

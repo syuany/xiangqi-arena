@@ -29,6 +29,7 @@ type PlayerInfo struct {
 	UID      int64  `json:"uid"`
 	Nickname string `json:"nickname"`
 	ELO      int32  `json:"elo,omitempty"`
+	AvatarID string `json:"avatar_id,omitempty"`
 	IsBot    bool   `json:"is_bot,omitempty"`
 }
 

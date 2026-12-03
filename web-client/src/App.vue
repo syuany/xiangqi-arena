@@ -201,6 +201,7 @@ const DEFAULT_ELO = 1200;
 const DEFAULT_MATCH_ESTIMATED_SEC = 8;
 const SECONDS_PER_MINUTE = 60;
 const CLOCK_TICK_MS = 1_000;
+const CLOCK_POLL_MS = 250;
 const MAX_CHAT_HISTORY = 80;
 const LEADERBOARD_TOP_N = 20;
 const TOAST_DURATION_MS = 2_800;
@@ -572,6 +573,7 @@ const roomDialogMode = ref<'create' | 'join' | null>(null);
 const LOW_TIME_WARN_SEC = 10;
 const LOW_TIME_URGENT_SEC = 5;
 let lastCountdownTickKey = '';
+let lastClockTickAtMs = 0;
 let pendingAnalyzeWaiter: {
   requestId: string;
   resolve: (res: StepAnalysis | null) => void;
@@ -1722,11 +1724,15 @@ function buildSeatBar(side: SideValue): SeatBarData {
     const nickname = isMe
       ? myNickname.value.trim() || '我'
       : replay.opponentName.trim() || (isBot ? '揭棋 AI' : '对手');
+    const sideCustomAvatar = getCustomAvatarUrl(
+      isRed ? replay.redAvatar : replay.blackAvatar,
+    );
     const avatarUrl = isBot
       ? AI_AVATAR_URL
-      : isMe
-        ? myAvatarSrc.value
-        : getIdenticonDataUrl(replay.opponentName || nickname);
+      : sideCustomAvatar ||
+        (isMe
+          ? myAvatarSrc.value
+          : getIdenticonDataUrl(replay.opponentName || nickname));
     const capturedSide: SideValue = isRed ? Side.BLACK : Side.RED;
     const capturedSkinId =
       capturedSide === Side.RED ? redPieceSkinId.value : blackPieceSkinId.value;
@@ -2133,11 +2139,55 @@ function stopMatchTimer(): void {
   }
 }
 
+function triggerLowTimeCountdownTick(): void {
+  const snap = snapshot.value;
+  if (
+    !snap ||
+    snap.state !== RoomState.PLAYING ||
+    snap.winner !== Side.NONE ||
+    snap.game_over_reason !== GameOverReason.NONE ||
+    (pvpLobbyState.value && pvpLobbyState.value.phase !== 'playing') ||
+    isUnlimitedGame.value
+  ) {
+    lastCountdownTickKey = '';
+    return;
+  }
+  const activeStepMs =
+    snap.current_turn === Side.RED
+      ? redStepLeftMs.value
+      : snap.current_turn === Side.BLACK
+        ? blackStepLeftMs.value
+        : 0;
+  const activeTotalMs =
+    snap.current_turn === Side.RED
+      ? redTotalLeftMs.value
+      : snap.current_turn === Side.BLACK
+        ? blackTotalLeftMs.value
+        : 0;
+  if (activeStepMs <= 0 || activeTotalMs <= 0) {
+    lastCountdownTickKey = '';
+    return;
+  }
+  const effectiveMs = Math.min(activeStepMs, activeTotalMs);
+  const sec = Math.ceil(effectiveMs / CLOCK_TICK_MS);
+  if (sec >= 1 && sec <= LOW_TIME_WARN_SEC) {
+    const tickKey = `${snap.room_id}:${snap.move_count}:${snap.current_turn}:${sec}`;
+    if (tickKey !== lastCountdownTickKey) {
+      lastCountdownTickKey = tickKey;
+      soundEngine.playCountdownTick(sec <= LOW_TIME_URGENT_SEC);
+    }
+  } else {
+    lastCountdownTickKey = '';
+  }
+}
+
 function syncClocksFromSnapshot(snap: RoomSnapshot): void {
   redStepLeftMs.value = Math.max(0, snap.red_player.step_left_ms || 0);
   redTotalLeftMs.value = Math.max(0, snap.red_player.total_left_ms || 0);
   blackStepLeftMs.value = Math.max(0, snap.black_player.step_left_ms || 0);
   blackTotalLeftMs.value = Math.max(0, snap.black_player.total_left_ms || 0);
+  lastClockTickAtMs = Date.now();
+  triggerLowTimeCountdownTick();
 }
 
 const displayPieces = computed<VisiblePiece[]>(() => {
@@ -3112,6 +3162,12 @@ function handleEnvelope(env: WsEnvelope): void {
           analysis: {},
           redPieceSkinId: redPieceSkinId.value,
           blackPieceSkinId: blackPieceSkinId.value,
+          redAvatar:
+            snap.red_player.avatar_id || pvpLobbyState.value?.red_avatar || undefined,
+          blackAvatar:
+            snap.black_player.avatar_id ||
+            pvpLobbyState.value?.black_avatar ||
+            undefined,
         };
         savedReplays.value = saveUserReplay(saved);
       }
@@ -4939,7 +4995,6 @@ function handleBoardClick(ev: MouseEvent): void {
   if (snapshot.value.state !== RoomState.PLAYING) return;
   if (pendingOptimisticMove.value) return;
   if (!isMyTurn.value) {
-    soundEngine.playInvalid();
     return;
   }
 
@@ -5144,7 +5199,14 @@ onMounted(() => {
     void checkAppVersion();
   }, VERSION_CHECK_INTERVAL_MS);
 
+  lastClockTickAtMs = Date.now();
   clockTimer = window.setInterval(() => {
+    const now = Date.now();
+    const elapsedMs = Math.max(
+      0,
+      Math.min(1_500, lastClockTickAtMs > 0 ? now - lastClockTickAtMs : CLOCK_POLL_MS),
+    );
+    lastClockTickAtMs = now;
     if (
       !snapshot.value ||
       snapshot.value.state !== RoomState.PLAYING ||
@@ -5156,46 +5218,23 @@ onMounted(() => {
       lastCountdownTickKey = '';
       return;
     }
-    let activeStepMs = 0;
-    let activeTotalMs = 0;
     if (snapshot.value.current_turn === Side.RED) {
       if (redStepLeftMs.value <= 0 || redTotalLeftMs.value <= 0) {
         lastCountdownTickKey = '';
         return;
       }
-      redStepLeftMs.value = Math.max(0, redStepLeftMs.value - CLOCK_TICK_MS);
-      redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - CLOCK_TICK_MS);
-      activeStepMs = redStepLeftMs.value;
-      activeTotalMs = redTotalLeftMs.value;
+      redStepLeftMs.value = Math.max(0, redStepLeftMs.value - elapsedMs);
+      redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - elapsedMs);
     } else if (snapshot.value.current_turn === Side.BLACK) {
       if (blackStepLeftMs.value <= 0 || blackTotalLeftMs.value <= 0) {
         lastCountdownTickKey = '';
         return;
       }
-      blackStepLeftMs.value = Math.max(
-        0,
-        blackStepLeftMs.value - CLOCK_TICK_MS,
-      );
-      blackTotalLeftMs.value = Math.max(
-        0,
-        blackTotalLeftMs.value - CLOCK_TICK_MS,
-      );
-      activeStepMs = blackStepLeftMs.value;
-      activeTotalMs = blackTotalLeftMs.value;
+      blackStepLeftMs.value = Math.max(0, blackStepLeftMs.value - elapsedMs);
+      blackTotalLeftMs.value = Math.max(0, blackTotalLeftMs.value - elapsedMs);
     }
-    const positive = [activeStepMs, activeTotalMs].filter((ms) => ms > 0);
-    const effectiveMs = positive.length > 0 ? Math.min(...positive) : 0;
-    const sec = Math.ceil(effectiveMs / CLOCK_TICK_MS);
-    if (sec >= 1 && sec <= LOW_TIME_WARN_SEC) {
-      const tickKey = `${snapshot.value.room_id}:${snapshot.value.move_count}:${snapshot.value.current_turn}:${sec}`;
-      if (tickKey !== lastCountdownTickKey) {
-        lastCountdownTickKey = tickKey;
-        soundEngine.playCountdownTick(sec <= LOW_TIME_URGENT_SEC);
-      }
-    } else {
-      lastCountdownTickKey = '';
-    }
-  }, CLOCK_TICK_MS);
+    triggerLowTimeCountdownTick();
+  }, CLOCK_POLL_MS);
 });
 
 onBeforeUnmount(() => {

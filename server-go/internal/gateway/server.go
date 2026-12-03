@@ -4936,6 +4936,14 @@ func (s *Server) startReplayForRoom(roomID string, snap *rpc.RoomSnapshot) {
 	}
 	nowMs := time.Now().UnixMilli()
 	initialFEN := rpc.RoomSnapshotToPikafishFEN(snap, snap.CurrentTurn)
+	redAvatar := snap.RedPlayer.AvatarID
+	if redAvatar == "" && snap.RedPlayer.UID > 0 {
+		redAvatar = s.userAvatarID(snap.RedPlayer.UID)
+	}
+	blackAvatar := snap.BlackPlayer.AvatarID
+	if blackAvatar == "" && snap.BlackPlayer.UID > 0 {
+		blackAvatar = s.userAvatarID(snap.BlackPlayer.UID)
+	}
 
 	var params replay.StartGameParams
 	s.roomMu.Lock()
@@ -4981,11 +4989,13 @@ func (s *Server) startReplayForRoom(roomID string, snap *rpc.RoomSnapshot) {
 			UID:      snap.RedPlayer.UID,
 			Nickname: snap.RedPlayer.Nickname,
 			ELO:      b.redELO,
+			AvatarID: redAvatar,
 		},
 		BlackPlayer: replay.PlayerInfo{
 			UID:      snap.BlackPlayer.UID,
 			Nickname: snap.BlackPlayer.Nickname,
 			ELO:      b.blackELO,
+			AvatarID: blackAvatar,
 			IsBot:    b.blackIsBot,
 		},
 		InitialFEN:  initialFEN,
