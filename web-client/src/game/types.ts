@@ -463,6 +463,8 @@ export interface UndoOfferNotify {
   from_nickname?: string;
   steps?: number;
   active: boolean;
+  timeout_sec?: number;
+  expires_at_ms?: number;
 }
 
 /** PVP undo request status or opponent reply response. */
@@ -471,6 +473,8 @@ export interface UndoResp {
   accepted: boolean;
   pending?: boolean;
   message?: string;
+  timeout_sec?: number;
+  expires_at_ms?: number;
 }
 
 /** Read-only replay position AI analysis response. */

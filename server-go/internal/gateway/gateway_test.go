@@ -3711,10 +3711,16 @@ func TestGatewayPVPDrawOfferAcceptAndDecline(t *testing.T) {
 		return rc, bc, snap.RoomID
 	}
 
-	// 1. 拒绝和棋流程
+	// 1. 拒绝和棋流程 + 非当前走子方禁止求和 + 同回合仅允许求和一次（落子后刷新）
 	red1, black1, room1 := startPVPMatch(t, "DrawDeclineRed", "DrawDeclineBlack")
 	defer func() { _ = red1.Close() }()
 	defer func() { _ = black1.Close() }()
+
+	// 初始轮到红方，黑方非走子方请求和棋必须被拒绝。
+	blackEarlyDraw := wsSendAndRead(t, black1, CmdDrawOfferReq, 9, DrawOfferReq{RoomID: room1})
+	if blackEarlyDraw.Code != ErrInvalidParam || !strings.Contains(blackEarlyDraw.Message, "仅轮到您行棋") {
+		t.Fatalf("expected non-turn draw offer rejected, got %+v", blackEarlyDraw)
+	}
 
 	offerResp := wsSendAndRead(t, red1, CmdDrawOfferReq, 10, DrawOfferReq{RoomID: room1})
 	var pendingResp DrawOfferResp
@@ -3738,6 +3744,36 @@ func TestGatewayPVPDrawOfferAcceptAndDecline(t *testing.T) {
 	if redDeclinedEnv.Cmd != CmdDrawOfferResp || redDeclined.Accepted || redDeclined.Pending {
 		t.Fatalf("expected declined DrawOfferResp for requester, got %+v (%+v)", redDeclinedEnv, redDeclined)
 	}
+
+	// 同一回合内再次求和必须被拒绝（每回合限一次）
+	secondDrawSameTurn := wsSendAndRead(t, red1, CmdDrawOfferReq, 12, DrawOfferReq{RoomID: room1})
+	if secondDrawSameTurn.Code != ErrInvalidParam || !strings.Contains(secondDrawSameTurn.Message, "本回合已请求过和棋") {
+		t.Fatalf("expected second draw offer in same turn rejected, got %+v", secondDrawSameTurn)
+	}
+
+	// 红黑各走一步后轮回红方，红方可再次求和（先清除冷却以便测试回合刷新）
+	_ = wsSendAndRead(t, red1, CmdMoveReq, 13, MoveReq{
+		RoomID: room1,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	_ = wsReadEnv(t, black1) // MoveBroadcast
+	_ = wsSendAndRead(t, black1, CmdMoveReq, 14, MoveReq{
+		RoomID: room1,
+		From:   rpc.Position{Row: 3, Col: 0},
+		To:     rpc.Position{Row: 4, Col: 0},
+	})
+	_ = wsReadEnv(t, red1) // MoveBroadcast
+	gw.roomMu.Lock()
+	if cur, ok := gw.rooms[room1]; ok && cur != nil {
+		cur.lastDrawOfferAt = time.Time{}
+	}
+	gw.roomMu.Unlock()
+	nextTurnDraw := wsSendAndRead(t, red1, CmdDrawOfferReq, 15, DrawOfferReq{RoomID: room1})
+	if nextTurnDraw.Cmd != CmdDrawOfferResp || nextTurnDraw.Code != ErrOK {
+		t.Fatalf("expected draw offer allowed again on next turn after moving, got %+v", nextTurnDraw)
+	}
+	_ = wsReadEnv(t, black1) // DrawOfferNotify(active=true)
 
 	// 2. 同意和棋流程 -> 结算和棋并进入 postgame
 	red2, black2, room2 := startPVPMatch(t, "DrawAcceptRed", "DrawAcceptBlack")
@@ -3812,7 +3848,7 @@ func TestGatewayPVPUndoRequestAcceptAndDecline(t *testing.T) {
 	_ = wsReadEnv(t, redConn)   // Snapshot
 	_ = wsReadEnv(t, redConn)   // RoomLobbyNotify
 
-	// 1. 红方先走 1 步（move_count=1，此时轮到黑方）
+	// 1. 红方先走 1 步（move_count=1，此时轮到黑方）-> 非走子方红方不可悔棋。
 	_ = wsSendAndRead(t, redConn, CmdMoveReq, 4, MoveReq{
 		RoomID: roomID,
 		From:   rpc.Position{Row: 6, Col: 0},
@@ -3820,21 +3856,33 @@ func TestGatewayPVPUndoRequestAcceptAndDecline(t *testing.T) {
 	})
 	_ = wsReadEnv(t, blackConn) // MoveBroadcast
 
-	// 红方请求悔棋（应回退 1 步）-> 黑方拒绝
-	undoPendingEnv := wsSendAndRead(t, redConn, CmdUndoReq, 5, UndoReq{RoomID: roomID})
+	nonTurnUndo := wsSendAndRead(t, redConn, CmdUndoReq, 5, UndoReq{RoomID: roomID})
+	if nonTurnUndo.Code != ErrInvalidParam || !strings.Contains(nonTurnUndo.Message, "仅轮到您行棋") {
+		t.Fatalf("expected non-turn undo rejected, got %+v", nonTurnUndo)
+	}
+
+	// 2. 黑方走 1 步（move_count=2，轮回红方）-> 红方请求悔棋（回退 2 步）-> 黑方拒绝 -> 红方本回合不可再次悔棋。
+	_ = wsSendAndRead(t, blackConn, CmdMoveReq, 6, MoveReq{
+		RoomID: roomID,
+		From:   rpc.Position{Row: 3, Col: 0},
+		To:     rpc.Position{Row: 4, Col: 0},
+	})
+	_ = wsReadEnv(t, redConn) // MoveBroadcast
+
+	undoPendingEnv := wsSendAndRead(t, redConn, CmdUndoReq, 7, UndoReq{RoomID: roomID})
 	var undoPending UndoResp
 	_ = json.Unmarshal(undoPendingEnv.Payload, &undoPending)
-	if undoPendingEnv.Cmd != CmdUndoResp || undoPendingEnv.Code != ErrOK || !undoPending.Pending {
-		t.Fatalf("expected pending UndoResp, got %+v (%+v)", undoPendingEnv, undoPending)
+	if undoPendingEnv.Cmd != CmdUndoResp || undoPendingEnv.Code != ErrOK || !undoPending.Pending || undoPending.TimeoutSec <= 0 || undoPending.ExpiresAtMs <= 0 {
+		t.Fatalf("expected pending UndoResp with timeout metadata, got %+v (%+v)", undoPendingEnv, undoPending)
 	}
 	undoNotifyEnv := wsReadEnv(t, blackConn)
 	var undoNotify UndoOfferNotify
 	_ = json.Unmarshal(undoNotifyEnv.Payload, &undoNotify)
-	if undoNotifyEnv.Cmd != CmdUndoOfferNotify || !undoNotify.Active || undoNotify.Steps != 1 {
-		t.Fatalf("expected UndoOfferNotify(steps=1), got %+v (%+v)", undoNotifyEnv, undoNotify)
+	if undoNotifyEnv.Cmd != CmdUndoOfferNotify || !undoNotify.Active || undoNotify.Steps != 2 || undoNotify.TimeoutSec <= 0 || undoNotify.ExpiresAtMs <= 0 {
+		t.Fatalf("expected UndoOfferNotify(steps=2, timeout), got %+v (%+v)", undoNotifyEnv, undoNotify)
 	}
 
-	_ = wsSendAndRead(t, blackConn, CmdUndoReplyReq, 6, UndoReplyReq{RoomID: roomID, Accept: false})
+	_ = wsSendAndRead(t, blackConn, CmdUndoReplyReq, 8, UndoReplyReq{RoomID: roomID, Accept: false})
 	_ = wsReadEnv(t, blackConn) // UndoResp(accepted=false)
 	redDeclinedEnv := wsReadEnv(t, redConn)
 	var redDeclined UndoResp
@@ -3843,15 +3891,27 @@ func TestGatewayPVPUndoRequestAcceptAndDecline(t *testing.T) {
 		t.Fatalf("expected declined UndoResp for red, got %+v (%+v)", redDeclinedEnv, redDeclined)
 	}
 
-	// 2. 黑方走 1 步（move_count=2，轮回红方）-> 红方请求悔棋（应回退 2 步）-> 黑方同意
-	_ = wsSendAndRead(t, blackConn, CmdMoveReq, 7, MoveReq{
+	// 同回合内再次悔棋必须被拒绝（无论拒绝还是同意都每回合仅限一次）。
+	secondUndoSameTurn := wsSendAndRead(t, redConn, CmdUndoReq, 9, UndoReq{RoomID: roomID})
+	if secondUndoSameTurn.Code != ErrInvalidParam || !strings.Contains(secondUndoSameTurn.Message, "本回合已请求过悔棋") {
+		t.Fatalf("expected second undo in same turn rejected, got %+v", secondUndoSameTurn)
+	}
+
+	// 3. 红黑各再走 1 步（move_count=4，轮回红方）-> 红方请求悔棋 -> 黑方同意（回退至 move_count=2）-> 同回合不能连悔第二次。
+	_ = wsSendAndRead(t, redConn, CmdMoveReq, 10, MoveReq{
 		RoomID: roomID,
-		From:   rpc.Position{Row: 3, Col: 0},
+		From:   rpc.Position{Row: 5, Col: 0},
 		To:     rpc.Position{Row: 4, Col: 0},
+	})
+	_ = wsReadEnv(t, blackConn) // MoveBroadcast
+	_ = wsSendAndRead(t, blackConn, CmdMoveReq, 11, MoveReq{
+		RoomID: roomID,
+		From:   rpc.Position{Row: 0, Col: 4},
+		To:     rpc.Position{Row: 1, Col: 4},
 	})
 	_ = wsReadEnv(t, redConn) // MoveBroadcast
 
-	_ = wsSendAndRead(t, redConn, CmdUndoReq, 8, UndoReq{RoomID: roomID})
+	_ = wsSendAndRead(t, redConn, CmdUndoReq, 12, UndoReq{RoomID: roomID})
 	undoNotify2Env := wsReadEnv(t, blackConn)
 	var undoNotify2 UndoOfferNotify
 	_ = json.Unmarshal(undoNotify2Env.Payload, &undoNotify2)
@@ -3859,7 +3919,7 @@ func TestGatewayPVPUndoRequestAcceptAndDecline(t *testing.T) {
 		t.Fatalf("expected UndoOfferNotify(steps=2), got %+v (%+v)", undoNotify2Env, undoNotify2)
 	}
 
-	acceptFrame, _ := MarshalEnvelope(CmdUndoReplyReq, 9, ErrOK, "", UndoReplyReq{RoomID: roomID, Accept: true})
+	acceptFrame, _ := MarshalEnvelope(CmdUndoReplyReq, 13, ErrOK, "", UndoReplyReq{RoomID: roomID, Accept: true})
 	_ = blackConn.WriteMessage(websocket.TextMessage, acceptFrame)
 
 	var redAfterSnap rpc.RoomSnapshot
@@ -3873,11 +3933,17 @@ func TestGatewayPVPUndoRequestAcceptAndDecline(t *testing.T) {
 			_ = json.Unmarshal(ev.Payload, &redAccepted)
 		}
 	}
-	if redAfterSnap.MoveCount != 0 || redAfterSnap.CurrentTurn != rpc.SideRed {
-		t.Fatalf("expected red snapshot rolled back to move_count=0 red turn, got %+v", redAfterSnap)
+	if redAfterSnap.MoveCount != 2 || redAfterSnap.CurrentTurn != rpc.SideRed {
+		t.Fatalf("expected red snapshot rolled back to move_count=2 red turn, got %+v", redAfterSnap)
 	}
 	if !redAccepted.Accepted {
 		t.Fatalf("expected red UndoResp accepted=true, got %+v", redAccepted)
+	}
+
+	// 同意悔棋后尚未落子，禁止连续悔棋第二次。
+	chainUndo := wsSendAndRead(t, redConn, CmdUndoReq, 14, UndoReq{RoomID: roomID})
+	if chainUndo.Code != ErrInvalidParam || !strings.Contains(chainUndo.Message, "本回合已请求过悔棋") {
+		t.Fatalf("expected chained undo without moving rejected, got %+v", chainUndo)
 	}
 }
 
@@ -3923,17 +3989,23 @@ func TestGatewayPVPDisconnectCancelsPendingDrawAndUndo(t *testing.T) {
 	_ = wsReadEnv(t, redConn)   // Snapshot
 	_ = wsReadEnv(t, redConn)   // RoomLobbyNotify
 
-	// 红方走一步，发起和棋和悔棋请求
+	// 红黑各走一步（move_count=2，轮回红方），红方发起和棋和悔棋请求
 	_ = wsSendAndRead(t, redConn, CmdMoveReq, 4, MoveReq{
 		RoomID: roomID,
 		From:   rpc.Position{Row: 6, Col: 0},
 		To:     rpc.Position{Row: 5, Col: 0},
 	})
 	_ = wsReadEnv(t, blackConn) // MoveBroadcast
+	_ = wsSendAndRead(t, blackConn, CmdMoveReq, 5, MoveReq{
+		RoomID: roomID,
+		From:   rpc.Position{Row: 3, Col: 0},
+		To:     rpc.Position{Row: 4, Col: 0},
+	})
+	_ = wsReadEnv(t, redConn) // MoveBroadcast
 
-	_ = wsSendAndRead(t, redConn, CmdDrawOfferReq, 5, DrawOfferReq{RoomID: roomID})
+	_ = wsSendAndRead(t, redConn, CmdDrawOfferReq, 6, DrawOfferReq{RoomID: roomID})
 	_ = wsReadEnv(t, blackConn) // DrawOfferNotify(active=true)
-	_ = wsSendAndRead(t, redConn, CmdUndoReq, 6, UndoReq{RoomID: roomID})
+	_ = wsSendAndRead(t, redConn, CmdUndoReq, 7, UndoReq{RoomID: roomID})
 	_ = wsReadEnv(t, blackConn) // UndoOfferNotify(active=true)
 
 	// 黑方掉线 -> 红方应立即收到和棋取消、悔棋取消及对手离线通知
@@ -4136,4 +4208,95 @@ func TestGatewayPVPPostGameDisconnectResetsToWaitingAndAllowsConfig(t *testing.T
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("expected room %q destroyed after both players disconnected, binding=%+v", roomID, gw.getRoomBinding(roomID))
+}
+
+func TestGatewayPVPUndoOfferTimeoutAutoDeclines(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend, WithUndoOfferTimeout(120*time.Millisecond))
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	redConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial red: %v", err)
+	}
+	defer func() { _ = redConn.Close() }()
+	blackConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial black: %v", err)
+	}
+	defer func() { _ = blackConn.Close() }()
+
+	_ = wsSendAndRead(t, redConn, CmdLoginReq, 1, LoginReq{Nickname: "UndoTimeoutRed"})
+	_ = wsSendAndRead(t, blackConn, CmdLoginReq, 1, LoginReq{Nickname: "UndoTimeoutBlack"})
+
+	createEnv := wsSendAndRead(t, redConn, CmdRoomCreateReq, 2, RoomCreateReq{RequireReady: true})
+	var snap rpc.RoomSnapshot
+	_ = json.Unmarshal(createEnv.Payload, &snap)
+	roomID := snap.RoomID
+	_ = wsReadEnv(t, redConn) // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, blackConn, CmdRoomJoinReq, 2, RoomJoinReq{RoomID: roomID})
+	_ = wsReadEnv(t, blackConn) // RoomLobbyNotify
+	_ = wsReadEnv(t, redConn)   // Snapshot
+	_ = wsReadEnv(t, redConn)   // RoomLobbyNotify
+
+	_ = wsSendAndRead(t, redConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, blackConn)
+	_ = wsSendAndRead(t, blackConn, CmdRoomReadyReq, 3, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, blackConn) // RoomLobbyNotify
+	_ = wsReadEnv(t, redConn)   // Snapshot
+	_ = wsReadEnv(t, redConn)   // RoomLobbyNotify
+
+	// 红黑各走一步，轮回红方（move_count=2）
+	_ = wsSendAndRead(t, redConn, CmdMoveReq, 4, MoveReq{
+		RoomID: roomID,
+		From:   rpc.Position{Row: 6, Col: 0},
+		To:     rpc.Position{Row: 5, Col: 0},
+	})
+	_ = wsReadEnv(t, blackConn) // MoveBroadcast
+	_ = wsSendAndRead(t, blackConn, CmdMoveReq, 5, MoveReq{
+		RoomID: roomID,
+		From:   rpc.Position{Row: 3, Col: 0},
+		To:     rpc.Position{Row: 4, Col: 0},
+	})
+	_ = wsReadEnv(t, redConn) // MoveBroadcast
+
+	// 红方发起悔棋请求 -> 黑方收到带超时字段的提示，但不回应。
+	pendingEnv := wsSendAndRead(t, redConn, CmdUndoReq, 6, UndoReq{RoomID: roomID})
+	if pendingEnv.Cmd != CmdUndoResp || pendingEnv.Code != ErrOK {
+		t.Fatalf("expected pending UndoResp, got %+v", pendingEnv)
+	}
+	notifyEnv := wsReadEnv(t, blackConn)
+	var offerNotify UndoOfferNotify
+	_ = json.Unmarshal(notifyEnv.Payload, &offerNotify)
+	if notifyEnv.Cmd != CmdUndoOfferNotify || !offerNotify.Active || offerNotify.TimeoutSec < 1 || offerNotify.ExpiresAtMs <= 0 {
+		t.Fatalf("expected active UndoOfferNotify with timeout metadata, got %+v (%+v)", notifyEnv, offerNotify)
+	}
+
+	// 超时自动拒绝：黑方收到关闭弹窗通知，红方收到超时自动拒绝通知。
+	dismissEnv := wsReadEnv(t, blackConn)
+	var dismissNotify UndoOfferNotify
+	_ = json.Unmarshal(dismissEnv.Payload, &dismissNotify)
+	if dismissEnv.Cmd != CmdUndoOfferNotify || dismissNotify.Active {
+		t.Fatalf("expected UndoOfferNotify(active=false) on timeout, got %+v (%+v)", dismissEnv, dismissNotify)
+	}
+
+	timeoutRespEnv := wsReadEnv(t, redConn)
+	var timeoutResp UndoResp
+	_ = json.Unmarshal(timeoutRespEnv.Payload, &timeoutResp)
+	if timeoutRespEnv.Cmd != CmdUndoResp || timeoutResp.Accepted || timeoutResp.Pending || !strings.Contains(timeoutResp.Message, "超时") {
+		t.Fatalf("expected auto-declined timeout UndoResp, got %+v (%+v)", timeoutRespEnv, timeoutResp)
+	}
+
+	// 超时拒绝后同回合内仍不可再次请求悔棋。
+	retryEnv := wsSendAndRead(t, redConn, CmdUndoReq, 7, UndoReq{RoomID: roomID})
+	if retryEnv.Code != ErrInvalidParam || !strings.Contains(retryEnv.Message, "本回合已请求过悔棋") {
+		t.Fatalf("expected retry undo in same turn rejected after timeout, got %+v", retryEnv)
+	}
 }

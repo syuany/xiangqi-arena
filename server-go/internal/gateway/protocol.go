@@ -456,6 +456,8 @@ type UndoOfferNotify struct {
 	FromNickname string `json:"from_nickname,omitempty"`
 	Steps        int32  `json:"steps,omitempty"`
 	Active       bool   `json:"active"`
+	TimeoutSec   int32  `json:"timeout_sec,omitempty"`
+	ExpiresAtMs  int64  `json:"expires_at_ms,omitempty"`
 }
 
 // UndoReplyReq 表示 PVP 模式下对手回应悔棋请求。
@@ -466,10 +468,12 @@ type UndoReplyReq struct {
 
 // UndoResp 表示 PVP 模式下悔棋请求的状态或对手回应结果。
 type UndoResp struct {
-	RoomID   string `json:"room_id"`
-	Accepted bool   `json:"accepted"`
-	Pending  bool   `json:"pending,omitempty"`
-	Message  string `json:"message,omitempty"`
+	RoomID      string `json:"room_id"`
+	Accepted    bool   `json:"accepted"`
+	Pending     bool   `json:"pending,omitempty"`
+	Message     string `json:"message,omitempty"`
+	TimeoutSec  int32  `json:"timeout_sec,omitempty"`
+	ExpiresAtMs int64  `json:"expires_at_ms,omitempty"`
 }
 
 // AnalyzeReq 表示复盘只读局面 AI 分析请求。

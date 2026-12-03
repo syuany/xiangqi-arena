@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -40,6 +41,7 @@ var (
 const (
 	defaultReadTimeout       = 45 * time.Second
 	defaultWriteTimeout      = 10 * time.Second
+	defaultUndoOfferTimeout  = 10 * time.Second
 	maxMessageBytes          = 128 * 1024
 	defaultJWTSecret         = "dev-change-me-in-prod"
 	defaultTopN              = 20
@@ -262,36 +264,64 @@ func (p RoomPhase) lobbyPhaseString() string {
 }
 
 type roomBinding struct {
-	matchID          string
-	mode             rpc.GameMode
-	hostUID          int64
-	redUID           int64
-	blackUID         int64
-	redNickname      string
-	blackNickname    string
-	redELO           int32
-	blackELO         int32
-	blackIsBot       bool
-	isPvE            bool
-	aiDifficulty     rpc.AIDifficulty
-	unlimitedTime    bool
-	requireReady     bool
-	phase            RoomPhase
-	redReady         bool
-	blackReady       bool
-	totalTimeoutMs   int64
-	stepTimeoutMs    int64
-	roundNum         int32
-	lastFEN          string
-	lastMoveAtMs     int64
-	replayStarted    bool
-	lastDrawOfferAt  time.Time
-	drawOfferPending bool
-	undoUsed         bool
-	pendingDrawUID   int64
-	pendingUndoUID   int64
-	pendingUndoSteps int32
-	postGameSnap     *rpc.RoomSnapshot
+	matchID               string
+	mode                  rpc.GameMode
+	hostUID               int64
+	redUID                int64
+	blackUID              int64
+	redNickname           string
+	blackNickname         string
+	redELO                int32
+	blackELO              int32
+	blackIsBot            bool
+	isPvE                 bool
+	aiDifficulty          rpc.AIDifficulty
+	unlimitedTime         bool
+	requireReady          bool
+	phase                 RoomPhase
+	redReady              bool
+	blackReady            bool
+	totalTimeoutMs        int64
+	stepTimeoutMs         int64
+	roundNum              int32
+	lastFEN               string
+	lastMoveAtMs          int64
+	replayStarted         bool
+	lastDrawOfferAt       time.Time
+	drawOfferPending      bool
+	undoUsed              bool
+	pendingDrawUID        int64
+	pendingUndoUID        int64
+	pendingUndoSteps      int32
+	pendingUndoReqID      uint64
+	pendingUndoTimer      *time.Timer
+	redUndoUsedThisTurn   bool
+	blackUndoUsedThisTurn bool
+	redDrawUsedThisTurn   bool
+	blackDrawUsedThisTurn bool
+	postGameSnap          *rpc.RoomSnapshot
+}
+
+func (b *roomBinding) stopPendingUndoTimerLocked() {
+	if b != nil && b.pendingUndoTimer != nil {
+		b.pendingUndoTimer.Stop()
+		b.pendingUndoTimer = nil
+	}
+}
+
+func (b *roomBinding) resetTurnOfferUsageLocked() {
+	if b == nil {
+		return
+	}
+	b.stopPendingUndoTimerLocked()
+	b.pendingDrawUID = 0
+	b.pendingUndoUID = 0
+	b.pendingUndoSteps = 0
+	b.pendingUndoReqID = 0
+	b.redUndoUsedThisTurn = false
+	b.blackUndoUsedThisTurn = false
+	b.redDrawUsedThisTurn = false
+	b.blackDrawUsedThisTurn = false
 }
 
 func (b *roomBinding) isInteractiveLobbyPhase() bool {
@@ -307,9 +337,7 @@ func (b *roomBinding) transitionToWaiting() {
 	b.blackReady = false
 	b.replayStarted = false
 	b.postGameSnap = nil
-	b.pendingDrawUID = 0
-	b.pendingUndoUID = 0
-	b.pendingUndoSteps = 0
+	b.resetTurnOfferUsageLocked()
 }
 
 func (b *roomBinding) transitionToPlaying() {
@@ -321,9 +349,7 @@ func (b *roomBinding) transitionToPlaying() {
 	b.blackReady = false
 	b.replayStarted = false
 	b.postGameSnap = nil
-	b.pendingDrawUID = 0
-	b.pendingUndoUID = 0
-	b.pendingUndoSteps = 0
+	b.resetTurnOfferUsageLocked()
 }
 
 func (b *roomBinding) transitionToPostGame() {
@@ -334,9 +360,7 @@ func (b *roomBinding) transitionToPostGame() {
 	b.redReady = false
 	b.blackReady = false
 	b.replayStarted = false
-	b.pendingDrawUID = 0
-	b.pendingUndoUID = 0
-	b.pendingUndoSteps = 0
+	b.resetTurnOfferUsageLocked()
 }
 
 func (b *roomBinding) transitionToClosed() {
@@ -348,9 +372,7 @@ func (b *roomBinding) transitionToClosed() {
 	b.blackReady = false
 	b.replayStarted = false
 	b.postGameSnap = nil
-	b.pendingDrawUID = 0
-	b.pendingUndoUID = 0
-	b.pendingUndoSteps = 0
+	b.resetTurnOfferUsageLocked()
 }
 
 type analyzeTask struct {
@@ -432,6 +454,15 @@ func WithEstimatedWaitSec(sec int32) ServerOption {
 	return func(s *Server) {
 		if sec > 0 {
 			s.estimatedWaitSec = sec
+		}
+	}
+}
+
+// WithUndoOfferTimeout 配置 PVP 悔棋请求独立超时时间（生产默认 10s，单测可缩短）。
+func WithUndoOfferTimeout(d time.Duration) ServerOption {
+	return func(s *Server) {
+		if d > 0 {
+			s.undoOfferTimeout = d
 		}
 	}
 }
@@ -565,6 +596,7 @@ type Server struct {
 	giftUseCounts map[int64]int
 
 	readTimeout      time.Duration
+	undoOfferTimeout time.Duration
 	botThinkMin      time.Duration
 	botThinkMax      time.Duration
 	aiTimeBudgetMs   int32
@@ -613,6 +645,7 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		giftCode:         DefaultGiftCode,
 		giftUseCounts:    make(map[int64]int),
 		readTimeout:      defaultReadTimeout,
+		undoOfferTimeout: defaultUndoOfferTimeout,
 		botThinkMin:      defaultBotThinkMin,
 		botThinkMax:      defaultBotThinkMax,
 		estimatedWaitSec: int32(match.DefaultBotFallbackAfter / time.Second),
@@ -704,6 +737,11 @@ func (s *Server) Shutdown() {
 	for id, fn := range s.roomChatCancels {
 		roomCancels = append(roomCancels, fn)
 		delete(s.roomChatCancels, id)
+	}
+	for _, b := range s.rooms {
+		if b != nil {
+			b.stopPendingUndoTimerLocked()
+		}
 	}
 	s.roomMu.Unlock()
 	for _, fn := range roomCancels {
@@ -2722,6 +2760,17 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		return nil
 	}
 
+	s.roomMu.Lock()
+	if cur, ok := s.rooms[roomID]; ok && cur != nil {
+		if sess.UID() == cur.redUID {
+			cur.redUndoUsedThisTurn = false
+			cur.redDrawUsedThisTurn = false
+		} else if sess.UID() == cur.blackUID {
+			cur.blackUndoUsedThisTurn = false
+			cur.blackDrawUsedThisTurn = false
+		}
+	}
+	s.roomMu.Unlock()
 	s.clearPendingPvPRequests(roomID)
 
 	if outcome.Snapshot != nil {
@@ -3200,6 +3249,7 @@ func (s *Server) clearPendingPvPRequests(roomID string) {
 			} else if cur.pendingUndoUID == cur.blackUID {
 				undoPeer = cur.redUID
 			}
+			cur.stopPendingUndoTimerLocked()
 			cur.pendingUndoUID = 0
 			cur.pendingUndoSteps = 0
 		}
@@ -3252,6 +3302,7 @@ func (s *Server) clearPendingPvPRequestsOnDisconnect(roomID string, disconnected
 			} else if cur.pendingUndoUID == cur.blackUID {
 				undoPeer = cur.redUID
 			}
+			cur.stopPendingUndoTimerLocked()
 			cur.pendingUndoUID = 0
 			cur.pendingUndoSteps = 0
 		}
@@ -3310,19 +3361,30 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 	}
 
 	mySide := s.sideOfPlayer(roomID, sess.UID(), beforeSnap)
-	var steps int32 = 2
 	if beforeSnap.CurrentTurn != mySide {
-		steps = 1
+		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, "仅轮到您行棋时可请求悔棋")
+		return nil
 	}
+	const steps int32 = 2
 	if beforeSnap.MoveCount < steps {
 		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, "当前无可悔之棋")
 		return nil
 	}
 
+	timeout := s.undoOfferTimeout
+	if timeout <= 0 {
+		timeout = defaultUndoOfferTimeout
+	}
+	timeoutSec := int32(math.Ceil(timeout.Seconds()))
+	if timeoutSec < 1 {
+		timeoutSec = 1
+	}
+
 	var (
-		peerUID  int64
-		fromNick string
-		errMsg   string
+		peerUID     int64
+		fromNick    string
+		expiresAtMs int64
+		errMsg      string
 	)
 	s.roomMu.Lock()
 	cur, ok := s.rooms[roomID]
@@ -3334,16 +3396,27 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 		} else {
 			errMsg = "对手已发起悔棋请求，请直接回应"
 		}
+	} else if (sess.UID() == cur.redUID && cur.redUndoUsedThisTurn) || (sess.UID() == cur.blackUID && cur.blackUndoUsedThisTurn) {
+		errMsg = "本回合已请求过悔棋，请先落子后再试"
 	} else {
+		cur.stopPendingUndoTimerLocked()
 		cur.pendingUndoUID = sess.UID()
 		cur.pendingUndoSteps = steps
+		cur.pendingUndoReqID++
+		reqID := cur.pendingUndoReqID
 		if sess.UID() == cur.redUID {
+			cur.redUndoUsedThisTurn = true
 			peerUID = cur.blackUID
 			fromNick = cur.redNickname
 		} else {
+			cur.blackUndoUsedThisTurn = true
 			peerUID = cur.redUID
 			fromNick = cur.blackNickname
 		}
+		expiresAtMs = time.Now().Add(timeout).UnixMilli()
+		cur.pendingUndoTimer = time.AfterFunc(timeout, func() {
+			s.onUndoOfferTimeout(roomID, reqID)
+		})
 	}
 	s.roomMu.Unlock()
 
@@ -3356,9 +3429,11 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 	}
 
 	if respFrame, mErr := MarshalEnvelope(CmdUndoResp, seq, ErrOK, "", UndoResp{
-		RoomID:  roomID,
-		Pending: true,
-		Message: "已向对手发送悔棋请求，等待对方回应",
+		RoomID:      roomID,
+		Pending:     true,
+		Message:     "已向对手发送悔棋请求，等待对方回应",
+		TimeoutSec:  timeoutSec,
+		ExpiresAtMs: expiresAtMs,
 	}); mErr == nil {
 		_ = sess.Send(respFrame)
 	}
@@ -3369,11 +3444,57 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 			FromNickname: fromNick,
 			Steps:        steps,
 			Active:       true,
+			TimeoutSec:   timeoutSec,
+			ExpiresAtMs:  expiresAtMs,
 		}); mErr == nil {
 			s.hub.SendTo(peerUID, notifyFrame)
 		}
 	}
 	return nil
+}
+
+func (s *Server) onUndoOfferTimeout(roomID string, reqID uint64) {
+	if s.ctx.Err() != nil || roomID == "" || reqID == 0 {
+		return
+	}
+	var (
+		requesterUID int64
+		peerUID      int64
+	)
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	if !ok || cur == nil || cur.phase != RoomPhasePlaying || cur.pendingUndoUID == 0 || cur.pendingUndoReqID != reqID {
+		s.roomMu.Unlock()
+		return
+	}
+	requesterUID = cur.pendingUndoUID
+	if requesterUID == cur.redUID {
+		peerUID = cur.blackUID
+	} else if requesterUID == cur.blackUID {
+		peerUID = cur.redUID
+	}
+	cur.pendingUndoUID = 0
+	cur.pendingUndoSteps = 0
+	cur.pendingUndoTimer = nil
+	s.roomMu.Unlock()
+
+	if peerUID > 0 {
+		if closeFrame, mErr := MarshalEnvelope(CmdUndoOfferNotify, 0, ErrOK, "", UndoOfferNotify{
+			RoomID: roomID,
+			Active: false,
+		}); mErr == nil {
+			s.hub.SendTo(peerUID, closeFrame)
+		}
+	}
+	if requesterUID > 0 {
+		if reqFrame, mErr := MarshalEnvelope(CmdUndoResp, 0, ErrOK, "", UndoResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  "对手超时未回应，悔棋请求已自动拒绝",
+		}); mErr == nil {
+			s.hub.SendTo(requesterUID, reqFrame)
+		}
+	}
 }
 
 func (s *Server) handleUndoReply(ctx context.Context, sess Session, seq uint64, payload []byte) error {
@@ -3423,6 +3544,7 @@ func (s *Server) handleUndoReply(ctx context.Context, sess Session, seq uint64, 
 	default:
 		requesterUID = cur.pendingUndoUID
 		steps = cur.pendingUndoSteps
+		cur.stopPendingUndoTimerLocked()
 		cur.pendingUndoUID = 0
 		cur.pendingUndoSteps = 0
 	}
@@ -3522,6 +3644,11 @@ func (s *Server) handlePvPDrawOffer(ctx context.Context, sess Session, seq uint6
 		s.sendError(sess, CmdDrawOfferResp, seq, ErrGameAlreadyOver, "game is not in playing state")
 		return nil
 	}
+	mySide := s.sideOfPlayer(roomID, sess.UID(), snap)
+	if snap.CurrentTurn != mySide {
+		s.sendError(sess, CmdDrawOfferResp, seq, ErrInvalidParam, "仅轮到您行棋时可请求和棋")
+		return nil
+	}
 
 	var (
 		peerUID  int64
@@ -3538,15 +3665,19 @@ func (s *Server) handlePvPDrawOffer(ctx context.Context, sess Session, seq uint6
 		} else {
 			errMsg = "对手已发起和棋请求，请直接回应"
 		}
+	} else if (sess.UID() == cur.redUID && cur.redDrawUsedThisTurn) || (sess.UID() == cur.blackUID && cur.blackDrawUsedThisTurn) {
+		errMsg = "本回合已请求过和棋，请先落子后再试"
 	} else if !cur.lastDrawOfferAt.IsZero() && time.Since(cur.lastDrawOfferAt) < drawOfferCooldown {
 		errMsg = "求和过于频繁，请稍后再试"
 	} else {
 		cur.pendingDrawUID = sess.UID()
 		cur.lastDrawOfferAt = time.Now()
 		if sess.UID() == cur.redUID {
+			cur.redDrawUsedThisTurn = true
 			peerUID = cur.blackUID
 			fromNick = cur.redNickname
 		} else {
+			cur.blackDrawUsedThisTurn = true
 			peerUID = cur.redUID
 			fromNick = cur.blackNickname
 		}
