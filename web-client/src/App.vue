@@ -134,7 +134,7 @@ type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename';
 type AppView = 'home' | 'xiangqi' | 'jieqi' | 'banqi' | 'game' | 'auth';
 type AuthViewMode = 'login' | 'register' | 'upgrade';
 type PveReadyStage = 'none' | 'waiting' | 'stamped';
-type LobbyFriendMode = null | 'create' | 'join';
+type LobbyFriendMode = 'create' | 'join';
 
 const GUEST_NICKNAME_PREFIX = '游客';
 const MIN_RENAME_RUNES = 2;
@@ -247,7 +247,7 @@ let unmounted = false;
 
 const currentView = ref<AppView>('home');
 const pveReadyStage = ref<PveReadyStage>('none');
-const lobbyFriendMode = ref<LobbyFriendMode>(null);
+const lobbyFriendMode = ref<LobbyFriendMode>('create');
 const tabTakenOver = ref(false);
 let pveReadyStartTimer: number | null = null;
 let sessionChannel: BroadcastChannel | null = null;
@@ -2683,7 +2683,8 @@ function handleEnvelope(env: WsEnvelope): void {
       clearPveReadyTimer();
       pveReadyStage.value = 'none';
       const isRestoringThisRoom =
-        pendingRoomRestoreId !== null && pendingRoomRestoreId === snap.room_id;
+        pendingRoomRestoreId !== null &&
+        (pendingRoomRestoreId === '*' || pendingRoomRestoreId === snap.room_id);
       const deferGameView = isRestoringThisRoom || isPreloadingAssets.value;
       if (!deferGameView) {
         currentView.value = 'game';
@@ -4014,6 +4015,7 @@ let activePreloadOps = 0;
 async function ensureAssetsPreloaded(
   extraWait?: Promise<void>,
   onRetry?: () => Promise<void>,
+  immediateOverlay = false,
 ): Promise<boolean> {
   if (isAssetsPreloaded() && !extraWait) {
     return true;
@@ -4022,7 +4024,10 @@ async function ensureAssetsPreloaded(
   pendingPreloadRetryAction = onRetry ?? null;
   activePreloadOps += 1;
   isPreloadingAssets.value = true;
-  if (!showPreloadOverlay.value && preloadOverlayTimer === null) {
+  if (immediateOverlay) {
+    clearPreloadOverlayTimer();
+    showPreloadOverlay.value = true;
+  } else if (!showPreloadOverlay.value && preloadOverlayTimer === null) {
     preloadOverlayTimer = window.setTimeout(() => {
       preloadOverlayTimer = null;
       if (activePreloadOps > 0 && !unmounted) {
@@ -4337,19 +4342,24 @@ function handleCancelMatch(): void {
 }
 
 async function handleCreateRoom(): Promise<void> {
-  const [authed, assetsOk] = await Promise.all([
-    ensureAuthenticatedSession(),
-    ensureAssetsPreloaded(undefined, handleCreateRoom),
-  ]);
-  if (unmounted || !authed || !assetsOk) return;
+  const authed = await ensureAuthenticatedSession();
+  if (unmounted || !authed) return;
   roomDialogMode.value = null;
-  enterGameLobby();
   lastMove.value = null;
   hintMove.value = null;
   isRequestingHint.value = false;
   pendingHintContext.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
+
+  settlePendingRoomRestore();
+  pendingRoomRestoreId = '*';
+  const snapshotReady = new Promise<void>((resolve) => {
+    resolvePendingRoomRestore = resolve;
+    pendingRoomRestoreTimer = window.setTimeout(() => {
+      settlePendingRoomRestore();
+    }, ROOM_RESTORE_TIMEOUT_MS);
+  });
   const preset = getSelectedPvpPreset();
   wsClient.send(CmdId.ROOM_CREATE_REQ, {
     mode: GameMode.JIEQI,
@@ -4357,6 +4367,15 @@ async function handleCreateRoom(): Promise<void> {
     step_timeout_ms: preset.stepMs,
     require_ready: true,
   });
+  const assetsOk = await ensureAssetsPreloaded(
+    snapshotReady,
+    handleCreateRoom,
+    true,
+  );
+  if (unmounted || !assetsOk) return;
+  if (snapshot.value || pvpLobbyState.value) {
+    enterGameLobby();
+  }
 }
 
 async function handleJoinRoom(): Promise<void> {
@@ -4366,20 +4385,34 @@ async function handleJoinRoom(): Promise<void> {
     showToast('请输入 6 位数字房间号');
     return;
   }
-  const [authed, assetsOk] = await Promise.all([
-    ensureAuthenticatedSession(),
-    ensureAssetsPreloaded(undefined, handleJoinRoom),
-  ]);
-  if (unmounted || !authed || !assetsOk) return;
+  const authed = await ensureAuthenticatedSession();
+  if (unmounted || !authed) return;
   roomDialogMode.value = null;
-  enterGameLobby();
   lastMove.value = null;
   hintMove.value = null;
   isRequestingHint.value = false;
   pendingHintContext.value = null;
   isCheck.value = false;
   lastSettlement.value = null;
+
+  settlePendingRoomRestore();
+  pendingRoomRestoreId = rid;
+  const snapshotReady = new Promise<void>((resolve) => {
+    resolvePendingRoomRestore = resolve;
+    pendingRoomRestoreTimer = window.setTimeout(() => {
+      settlePendingRoomRestore();
+    }, ROOM_RESTORE_TIMEOUT_MS);
+  });
   wsClient.send(CmdId.ROOM_JOIN_REQ, { room_id: rid });
+  const assetsOk = await ensureAssetsPreloaded(
+    snapshotReady,
+    handleJoinRoom,
+    true,
+  );
+  if (unmounted || !assetsOk) return;
+  if (snapshot.value?.room_id === rid || pvpLobbyState.value?.room_id === rid) {
+    enterGameLobby();
+  }
 }
 
 function handleTogglePvpReady(): void {
@@ -4447,11 +4480,10 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 }
 
 function toggleLobbyFriendMode(mode: 'create' | 'join'): void {
-  const nextMode = lobbyFriendMode.value === mode ? null : mode;
-  if (nextMode === 'join') {
+  if (mode === 'join' && lobbyFriendMode.value !== 'join') {
     joinRoomIdInput.value = '';
   }
-  lobbyFriendMode.value = nextMode;
+  lobbyFriendMode.value = mode;
 }
 
 async function handleCopyRoomId(roomId: string): Promise<void> {
@@ -6337,61 +6369,99 @@ onBeforeUnmount(() => {
               <span>敬请期待</span>
             </button>
           </article>
-        </div>
 
-        <!-- Subtle Friend Room Bar -->
-        <div class="jieqi-friend-bar">
-          <div class="jieqi-friend-head">
-            <span class="jieqi-friend-title">好友房约战</span>
-            <div class="jieqi-friend-tabs">
-              <button
-                type="button"
-                class="jieqi-friend-tab"
-                :class="{ active: lobbyFriendMode === 'create' }"
-                @click="toggleLobbyFriendMode('create')"
-              >
-                创建房间
-              </button>
-              <button
-                type="button"
-                class="jieqi-friend-tab"
-                :class="{ active: lobbyFriendMode === 'join' }"
-                @click="toggleLobbyFriendMode('join')"
-              >
-                加入房间
-              </button>
+          <!-- Mode Card 3: Friend Room -->
+          <article class="jieqi-mode-card">
+            <div class="jieqi-card-top">
+              <div class="jieqi-card-icon">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M3 9.5 12 4l9 5.5" />
+                  <path d="M5 10.5V19a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-8.5" />
+                  <path d="M9.5 20v-5.5h5V20" />
+                </svg>
+              </div>
+              <div>
+                <h2 class="jieqi-card-title">好友房约战</h2>
+                <p class="jieqi-card-desc">一键开房或凭房号入座切磋</p>
+              </div>
             </div>
-          </div>
 
-          <div v-if="lobbyFriendMode === 'create'" class="jieqi-friend-form">
-            <span class="friend-auto-id-hint">系统自动生成 6 位房间号</span>
+            <div class="jieqi-option-group">
+              <div class="jieqi-option-label">约战方式</div>
+              <div class="jieqi-pill-row two-col">
+                <button
+                  type="button"
+                  class="jieqi-pill-btn"
+                  :class="{ active: lobbyFriendMode === 'create' }"
+                  @click="toggleLobbyFriendMode('create')"
+                >
+                  创建房间
+                </button>
+                <button
+                  type="button"
+                  class="jieqi-pill-btn"
+                  :class="{ active: lobbyFriendMode === 'join' }"
+                  @click="toggleLobbyFriendMode('join')"
+                >
+                  加入房间
+                </button>
+              </div>
+            </div>
+
+            <div v-if="lobbyFriendMode === 'create'" class="jieqi-option-group">
+              <div class="jieqi-option-label">局时预设</div>
+              <div class="jieqi-pill-row">
+                <button
+                  v-for="preset in PVP_TIME_PRESETS"
+                  :key="`lobby-${preset.id}`"
+                  type="button"
+                  class="jieqi-pill-btn"
+                  :class="{ active: selectedPvpPresetId === preset.id }"
+                  @click="selectedPvpPresetId = preset.id"
+                >
+                  {{ preset.label }}
+                </button>
+              </div>
+            </div>
+
+            <div v-else class="jieqi-option-group">
+              <div class="jieqi-option-label">房间号</div>
+              <input
+                v-model="joinRoomIdInput"
+                class="field-input jieqi-room-input"
+                inputmode="numeric"
+                maxlength="6"
+                placeholder="输入 6 位数字房间号"
+                @keyup.enter="handleJoinRoom"
+              />
+            </div>
+
             <button
-              class="solid-btn compact"
+              v-if="lobbyFriendMode === 'create'"
+              class="jieqi-card-cta primary"
               type="button"
               :disabled="isMatching || isPreloadingAssets"
               @click="handleCreateRoom"
             >
-              创建房间
+              <span>创建房间</span>
             </button>
-          </div>
-          <div v-else-if="lobbyFriendMode === 'join'" class="jieqi-friend-form">
-            <input
-              v-model="joinRoomIdInput"
-              class="field-input"
-              inputmode="numeric"
-              maxlength="6"
-              placeholder="输入 6 位数字房间号"
-              @keyup.enter="handleJoinRoom"
-            />
             <button
-              class="solid-btn compact"
+              v-else
+              class="jieqi-card-cta primary"
               type="button"
               :disabled="isMatching || isPreloadingAssets"
               @click="handleJoinRoom"
             >
-              加入
+              <span>加入房间</span>
             </button>
-          </div>
+          </article>
         </div>
       </div>
     </section>
@@ -6460,12 +6530,6 @@ onBeforeUnmount(() => {
                     class="presence-dot"
                     :class="{ online: topSeat.online }"
                   />
-                  <span
-                    v-if="topSeat.isReady && pvpLobbyState?.phase === 'postgame'"
-                    class="seat-ready-pill"
-                  >
-                    已准备
-                  </span>
                 </div>
                 <div class="captured-strip">
                   <img
@@ -6690,6 +6754,41 @@ onBeforeUnmount(() => {
               </div>
             </Transition>
 
+            <!-- Non-blocking in-board cinnabar "已准备" stamps for PVP post-game rematch -->
+            <div
+              v-if="
+                pvpLobbyState &&
+                pvpLobbyState.phase === 'postgame' &&
+                !activeReplay &&
+                (topSeat.isReady || bottomSeat.isReady)
+              "
+              class="pvp-postgame-stamp-layer"
+              aria-live="polite"
+            >
+              <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
+                <Transition name="stamp-slam">
+                  <div
+                    v-if="topSeat.isReady"
+                    class="pve-ready-stamp"
+                    aria-label="上方已准备"
+                  >
+                    <span>已准备</span>
+                  </div>
+                </Transition>
+              </div>
+              <div class="pve-ready-stamp-slot">
+                <Transition name="stamp-slam">
+                  <div
+                    v-if="bottomSeat.isReady"
+                    class="pve-ready-stamp"
+                    aria-label="下方已准备"
+                  >
+                    <span>已准备</span>
+                  </div>
+                </Transition>
+              </div>
+            </div>
+
             <!-- Non-blocking PVP draw/undo interactive prompt pill -->
             <Transition name="overlay-fade">
               <div
@@ -6792,12 +6891,6 @@ onBeforeUnmount(() => {
                     class="presence-dot"
                     :class="{ online: bottomSeat.online }"
                   />
-                  <span
-                    v-if="bottomSeat.isReady && pvpLobbyState?.phase === 'postgame'"
-                    class="seat-ready-pill"
-                  >
-                    已准备
-                  </span>
                 </div>
                 <div class="captured-strip">
                   <img
@@ -6859,9 +6952,6 @@ onBeforeUnmount(() => {
                     )
                   }}
                 </span>
-                <span v-if="opponentPvpReady" class="pvp-postgame-opp-ready">
-                  对手已准备，等你再来一局
-                </span>
               </div>
               <div class="pvp-postgame-actions">
                 <button
@@ -6869,7 +6959,7 @@ onBeforeUnmount(() => {
                   type="button"
                   @click="handleTogglePvpReady"
                 >
-                  {{ myPvpReady ? '已准备（取消）' : '再来一局' }}
+                  {{ myPvpReady ? '取消准备' : '再来一局' }}
                 </button>
                 <button
                   v-if="isPvpHost"
@@ -7736,9 +7826,6 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="roomDialogMode === 'create'" class="room-dialog-body">
-            <p class="room-dialog-desc">
-              系统将自动生成 6 位数字房间号，建房后可在房间内随时调整局时与步时。
-            </p>
             <div class="room-dialog-presets" role="group" aria-label="局时步时预设">
               <button
                 v-for="preset in PVP_TIME_PRESETS"
@@ -9575,7 +9662,7 @@ onBeforeUnmount(() => {
 }
 
 .jieqi-lobby-inner {
-  width: min(820px, 100%);
+  width: min(1080px, 100%);
   display: flex;
   flex-direction: column;
   gap: 24px;
@@ -9606,8 +9693,52 @@ onBeforeUnmount(() => {
 
 .jieqi-mode-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 18px;
+}
+
+.jieqi-room-input {
+  height: 36px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.14em;
+  text-align: center;
+}
+
+@media (max-width: 980px) {
+  .jieqi-mode-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.pvp-postgame-stamp-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12% 0;
+  pointer-events: none;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:not(:disabled) {
+  transition:
+    scale 0.12s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.12s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    box-shadow 0.16s ease,
+    opacity 0.16s ease;
+}
+
+button:active:not(:disabled) {
+  scale: 0.96;
 }
 
 .jieqi-mode-card {
