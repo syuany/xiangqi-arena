@@ -5,6 +5,7 @@ import ComingSoonView from './components/ComingSoonView.vue';
 import HomeView from './components/HomeView.vue';
 import JieqiLobbyView from './components/JieqiLobbyView.vue';
 import LeaderboardDrawer from './components/LeaderboardDrawer.vue';
+import NavBar from './components/NavBar.vue';
 import ReplayDrawer from './components/ReplayDrawer.vue';
 import RoomDialogs from './components/RoomDialogs.vue';
 import ShopBackpackDrawer from './components/ShopBackpackDrawer.vue';
@@ -132,7 +133,6 @@ type DrawerTab =
   | 'shop'
   | 'backpack'
   | 'replay';
-type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename';
 type AppView = 'home' | 'xiangqi' | 'jieqi' | 'banqi' | 'game' | 'auth';
 type PveReadyStage = 'none' | 'waiting' | 'stamped';
 type LobbyFriendMode = 'create' | 'join';
@@ -279,15 +279,7 @@ const authResetNonce = ref(0);
 const remainingRenames = ref<number>(WEEKLY_FREE_RENAMES);
 const isUpdatingProfile = ref(false);
 const isUsingItem = ref(false);
-const accountWrapRef = ref<HTMLElement | null>(null);
-const avatarFileInputRef = ref<HTMLInputElement | null>(null);
-const accountPopoverOpen = ref(false);
-const accountSubPanel = ref<AccountSubPanel>(null);
-const isPickingAvatarFile = ref(false);
-let accountHoverCloseTimer: number | null = null;
-const MAX_AVATAR_UPLOAD_BYTES = 2 * 1024 * 1024;
-const MAX_AVATAR_DATA_URL_BYTES = 80 * 1024;
-const AVATAR_CROP_SIZE = 200;
+const navBarRef = ref<InstanceType<typeof NavBar> | null>(null);
 
 const myCustomAvatarUrl = computed<string | null>(() =>
   getCustomAvatarUrl(myAvatarId.value),
@@ -297,72 +289,8 @@ const myAvatarSrc = computed<string>(() => {
   return getIdenticonDataUrl(myUid.value || myNickname.value || 'guest');
 });
 
-function clearAccountHoverTimer(): void {
-  if (accountHoverCloseTimer !== null) {
-    window.clearTimeout(accountHoverCloseTimer);
-    accountHoverCloseTimer = null;
-  }
-}
-
-function handleAccountMouseEnter(): void {
-  if (
-    typeof window !== 'undefined' &&
-    window.matchMedia('(hover: none)').matches
-  ) {
-    return;
-  }
-  clearAccountHoverTimer();
-  accountPopoverOpen.value = true;
-}
-
-function handleAccountMouseLeave(): void {
-  if (
-    typeof window !== 'undefined' &&
-    window.matchMedia('(hover: none)').matches
-  ) {
-    return;
-  }
-  if (isPickingAvatarFile.value || accountSubPanel.value !== null) {
-    return;
-  }
-  const activeEl = document.activeElement;
-  if (
-    activeEl &&
-    accountWrapRef.value?.contains(activeEl) &&
-    (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
-  ) {
-    return;
-  }
-  clearAccountHoverTimer();
-  accountHoverCloseTimer = window.setTimeout(() => {
-    accountPopoverOpen.value = false;
-    accountSubPanel.value = null;
-    accountHoverCloseTimer = null;
-  }, 160);
-}
-
-function handleAccountAvatarClick(): void {
-  clearAccountHoverTimer();
-  accountPopoverOpen.value = !accountPopoverOpen.value;
-  if (!accountPopoverOpen.value) {
-    accountSubPanel.value = null;
-  }
-}
-
-function openAccountPopover(panel: AccountSubPanel = null): void {
-  clearAccountHoverTimer();
-  accountPopoverOpen.value = true;
-  accountSubPanel.value = panel;
-}
-
 function closeAccountPopover(): void {
-  clearAccountHoverTimer();
-  accountPopoverOpen.value = false;
-  accountSubPanel.value = null;
-}
-
-function toggleAccountSubPanel(panel: Exclude<AccountSubPanel, null>): void {
-  accountSubPanel.value = accountSubPanel.value === panel ? null : panel;
+  navBarRef.value?.closeAccountPopover();
 }
 const myToken = ref<string>('');
 const myElo = ref<number>(DEFAULT_ELO);
@@ -371,26 +299,6 @@ const myLosses = ref<number>(0);
 const myDraws = ref<number>(0);
 const myPvEStats = ref<PvEStats>(emptyPvEStats());
 const myPvPStats = ref<DifficultyRecord>({ wins: 0, losses: 0, draws: 0 });
-const aiTotalStats = computed<DifficultyRecord>(() => ({
-  wins:
-    myPvEStats.value.easy.wins +
-    myPvEStats.value.medium.wins +
-    myPvEStats.value.master.wins,
-  losses:
-    myPvEStats.value.easy.losses +
-    myPvEStats.value.medium.losses +
-    myPvEStats.value.master.losses,
-  draws:
-    myPvEStats.value.easy.draws +
-    myPvEStats.value.medium.draws +
-    myPvEStats.value.master.draws,
-}));
-const pvpWinRate = computed<string>(() => {
-  const total =
-    myPvPStats.value.wins + myPvPStats.value.losses + myPvPStats.value.draws;
-  if (total <= 0) return '--';
-  return `${Math.round((myPvPStats.value.wins / total) * 100)}%`;
-});
 const myPoints = ref<number>(DEFAULT_INITIAL_POINTS);
 const mySkins = ref<SkinLoadout>({
   board_skin_id: DEFAULT_BOARD_SKIN_ID,
@@ -1365,7 +1273,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (emojiPickerOpen.value) {
       emojiPickerOpen.value = false;
     }
-    if (accountPopoverOpen.value) {
+    if (navBarRef.value?.isAccountPopoverOpen()) {
       closeAccountPopover();
     }
     if (showAiSkinPicker.value) {
@@ -1398,12 +1306,8 @@ function handleDocumentPointerDown(ev: PointerEvent): void {
       emojiPickerOpen.value = false;
     }
   }
-  if (accountPopoverOpen.value) {
-    if (
-      !accountWrapRef.value ||
-      !target ||
-      !accountWrapRef.value.contains(target)
-    ) {
+  if (navBarRef.value?.isAccountPopoverOpen()) {
+    if (!navBarRef.value.containsAccountTarget(target)) {
       closeAccountPopover();
     }
   }
@@ -4316,111 +4220,10 @@ function isBotChatSender(msg: ChatBroadcast): boolean {
   );
 }
 
-function triggerAvatarUpload(): void {
+function handleUploadAvatar(dataUrl: string): void {
   if (!loggedIn.value || isUpdatingProfile.value) return;
-  if (isGuest.value) {
-    showToast('游客账号不支持修改昵称和头像，请先注册正式账号');
-    return;
-  }
-  isPickingAvatarFile.value = true;
-  clearAccountHoverTimer();
-  window.addEventListener(
-    'focus',
-    () => {
-      window.setTimeout(() => {
-        isPickingAvatarFile.value = false;
-      }, 300);
-    },
-    { once: true },
-  );
-  avatarFileInputRef.value?.click();
-}
-
-function encodeCroppedAvatar(canvas: HTMLCanvasElement): string | null {
-  const qualities = [0.82, 0.68, 0.55];
-  for (const q of qualities) {
-    let url = canvas.toDataURL('image/webp', q);
-    if (!url.startsWith('data:image/webp;base64,')) {
-      url = canvas.toDataURL('image/jpeg', q);
-    }
-    if (url.length <= MAX_AVATAR_DATA_URL_BYTES) {
-      return url;
-    }
-  }
-  const fallbackJpeg = canvas.toDataURL('image/jpeg', 0.45);
-  return fallbackJpeg.length <= MAX_AVATAR_DATA_URL_BYTES ? fallbackJpeg : null;
-}
-
-function handleAvatarFileChange(ev: Event): void {
-  isPickingAvatarFile.value = false;
-  const input = ev.target as HTMLInputElement | null;
-  const file = input?.files?.[0];
-  if (input) {
-    input.value = '';
-  }
-  if (!file || !loggedIn.value || isUpdatingProfile.value) return;
-
-  const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
-  if (!allowedTypes.has(file.type)) {
-    showToast('仅支持 PNG、JPG、WebP 格式图片');
-    return;
-  }
-  if (file.size > MAX_AVATAR_UPLOAD_BYTES) {
-    showToast('头像图片大小不能超过 2MB');
-    return;
-  }
-
-  const objectUrl = URL.createObjectURL(file);
-  const img = new Image();
-  img.onload = () => {
-    URL.revokeObjectURL(objectUrl);
-    try {
-      const w = img.naturalWidth || img.width;
-      const h = img.naturalHeight || img.height;
-      if (w <= 0 || h <= 0) {
-        showToast('图片尺寸无效，请重新选择');
-        return;
-      }
-      const side = Math.min(w, h);
-      const sx = Math.floor((w - side) / 2);
-      const sy = Math.floor((h - side) / 2);
-      const canvas = document.createElement('canvas');
-      canvas.width = AVATAR_CROP_SIZE;
-      canvas.height = AVATAR_CROP_SIZE;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        showToast('浏览器不支持图片裁剪');
-        return;
-      }
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(
-        img,
-        sx,
-        sy,
-        side,
-        side,
-        0,
-        0,
-        AVATAR_CROP_SIZE,
-        AVATAR_CROP_SIZE,
-      );
-      const dataUrl = encodeCroppedAvatar(canvas);
-      if (!dataUrl) {
-        showToast('压缩后图片仍然过大，请换一张图片');
-        return;
-      }
-      isUpdatingProfile.value = true;
-      wsClient.send(CmdId.UPDATE_PROFILE_REQ, { avatar_id: dataUrl });
-    } catch {
-      showToast('处理头像图片失败，请重试');
-    }
-  };
-  img.onerror = () => {
-    URL.revokeObjectURL(objectUrl);
-    showToast('无法读取所选图片，请重新选择');
-  };
-  img.src = objectUrl;
+  isUpdatingProfile.value = true;
+  wsClient.send(CmdId.UPDATE_PROFILE_REQ, { avatar_id: dataUrl });
 }
 
 function handleRename(): void {
@@ -5048,7 +4851,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   unmounted = true;
-  clearAccountHoverTimer();
   clearPreloadOverlayTimer();
   clearPveReadyTimer();
   clearWallpaperFadeTimer();
@@ -5138,451 +4940,41 @@ onBeforeUnmount(() => {
     </Transition>
 
     <!-- Top navigation bar with 3 direct game mode links -->
-    <header
+    <NavBar
       v-if="!isFullscreen"
-      class="nav-bar"
-      :class="{ 'is-battle-nav': currentView === 'game' }"
-    >
-      <div class="nav-left">
-        <button
-          class="brand brand-btn"
-          type="button"
-          title="返回首页"
-          @click="goHome"
-        >
-          Xiangqi Arena
-        </button>
-
-        <nav class="mode-nav" aria-label="玩法导航">
-          <button
-            class="nav-btn"
-            :class="{ active: currentView === 'xiangqi' }"
-            type="button"
-            @click="goXiangqiLobby"
-          >
-            象棋
-          </button>
-          <button
-            class="nav-btn"
-            :class="{ active: currentView === 'jieqi' || currentView === 'game' }"
-            type="button"
-            @click="goJieqiLobby"
-          >
-            揭棋
-          </button>
-          <button
-            class="nav-btn"
-            :class="{ active: currentView === 'banqi' }"
-            type="button"
-            @click="goBanqiLobby"
-          >
-            翻翻棋
-          </button>
-        </nav>
-      </div>
-
-      <div class="nav-right">
-        <button
-          v-if="isMatching"
-          class="nav-btn active"
-          type="button"
-          @click="handleCancelMatch"
-        >
-          取消匹配 {{ matchElapsedSec }}s
-        </button>
-        <span v-if="isMatching" class="nav-hint">
-          预计 {{ matchEstimatedSec }}s
-        </span>
-
-        <!-- Circular user avatar + hover-zoom popover card (to the left of theme toggle) -->
-        <div
-          ref="accountWrapRef"
-          class="nav-account-wrap"
-          :class="{ open: accountPopoverOpen }"
-          @mouseenter="handleAccountMouseEnter"
-          @mouseleave="handleAccountMouseLeave"
-        >
-          <button
-            class="nav-avatar-btn"
-            type="button"
-            :class="{
-              open: accountPopoverOpen,
-              'is-guest': !loggedIn,
-              'has-img': loggedIn,
-            }"
-            :title="loggedIn ? myNickname : '登录账号'"
-            :aria-label="loggedIn ? `个人账号：${myNickname}` : '登录账号'"
-            :aria-expanded="accountPopoverOpen"
-            @click="handleAccountAvatarClick"
-          >
-            <img
-              v-if="loggedIn"
-              :src="myAvatarSrc"
-              :alt="myNickname"
-              class="nav-avatar-img"
-            />
-            <span v-else class="nav-avatar-guest">登录</span>
-          </button>
-
-          <input
-            ref="avatarFileInputRef"
-            type="file"
-            accept="image/png,image/jpeg,image/webp"
-            class="sr-only-input"
-            @change="handleAvatarFileChange"
-          />
-
-          <Transition name="account-pop">
-            <div
-              v-if="accountPopoverOpen"
-              class="account-popover"
-              role="dialog"
-              aria-label="个人账号卡片"
-            >
-              <template v-if="loggedIn">
-                <div class="account-header">
-                  <div class="account-nickname">
-                    <span>{{ myNickname }}</span>
-                    <span v-if="isGuest" class="account-guest-badge">游客</span>
-                  </div>
-                  <div v-if="!isGuest && myUsername" class="account-username">
-                    @{{ myUsername }}
-                  </div>
-                  <div class="account-meta-line">
-                    <span>棋力：<strong>{{ myElo }}</strong></span>
-                    <span class="meta-sep">·</span>
-                    <span>积分：<strong>{{ myPoints }}</strong></span>
-                  </div>
-                </div>
-
-                <div class="account-menu">
-                  <button
-                    class="account-menu-row"
-                    type="button"
-                    :class="{ expanded: accountSubPanel === 'ai-stats' }"
-                    @click="toggleAccountSubPanel('ai-stats')"
-                  >
-                    <span class="account-menu-left">
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <rect x="4" y="6" width="16" height="12" rx="3" />
-                        <line x1="12" y1="2" x2="12" y2="6" />
-                        <circle cx="9.5" cy="12" r="1.2" />
-                        <circle cx="14.5" cy="12" r="1.2" />
-                      </svg>
-                      <span>AI 战绩</span>
-                    </span>
-                    <span class="account-menu-chevron" aria-hidden="true">›</span>
-                  </button>
-
-                  <div
-                    v-if="accountSubPanel === 'ai-stats'"
-                    class="account-sub-panel"
-                  >
-                    <div class="account-stats-grid">
-                      <div class="account-stats-cell">
-                        <strong>{{ aiTotalStats.wins }}</strong>
-                        <span>总胜</span>
-                      </div>
-                      <div class="account-stats-cell">
-                        <strong>{{ aiTotalStats.losses }}</strong>
-                        <span>总负</span>
-                      </div>
-                      <div class="account-stats-cell">
-                        <strong>{{ aiTotalStats.draws }}</strong>
-                        <span>总和</span>
-                      </div>
-                    </div>
-                    <div class="account-stats-tiers">
-                      <div class="account-tier-row">
-                        <span class="account-tier-name">入门</span>
-                        <span class="account-tier-val">
-                          {{ myPvEStats.easy.wins }} 胜 · {{ myPvEStats.easy.losses }} 负 · {{ myPvEStats.easy.draws }} 和
-                        </span>
-                      </div>
-                      <div class="account-tier-row">
-                        <span class="account-tier-name">进阶</span>
-                        <span class="account-tier-val">
-                          {{ myPvEStats.medium.wins }} 胜 · {{ myPvEStats.medium.losses }} 负 · {{ myPvEStats.medium.draws }} 和
-                        </span>
-                      </div>
-                      <div class="account-tier-row">
-                        <span class="account-tier-name">大师</span>
-                        <span class="account-tier-val">
-                          {{ myPvEStats.master.wins }} 胜 · {{ myPvEStats.master.losses }} 负 · {{ myPvEStats.master.draws }} 和
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <button
-                    class="account-menu-row"
-                    type="button"
-                    :class="{ expanded: accountSubPanel === 'pvp-stats' }"
-                    @click="toggleAccountSubPanel('pvp-stats')"
-                  >
-                    <span class="account-menu-left">
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                        <circle cx="9" cy="7" r="4" />
-                        <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-                        <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                      </svg>
-                      <span>对战战绩</span>
-                    </span>
-                    <span class="account-menu-chevron" aria-hidden="true">›</span>
-                  </button>
-
-                  <div
-                    v-if="accountSubPanel === 'pvp-stats'"
-                    class="account-sub-panel"
-                  >
-                    <div class="account-stats-grid four-col">
-                      <div class="account-stats-cell">
-                        <strong>{{ myPvPStats.wins }}</strong>
-                        <span>胜</span>
-                      </div>
-                      <div class="account-stats-cell">
-                        <strong>{{ myPvPStats.losses }}</strong>
-                        <span>负</span>
-                      </div>
-                      <div class="account-stats-cell">
-                        <strong>{{ myPvPStats.draws }}</strong>
-                        <span>和</span>
-                      </div>
-                      <div class="account-stats-cell">
-                        <strong>{{ pvpWinRate }}</strong>
-                        <span>胜率</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <template v-if="isGuest">
-                    <button
-                      class="account-menu-row account-upgrade-cta"
-                      type="button"
-                      @click="openAuthView('upgrade')"
-                    >
-                      <span class="account-menu-left">
-                        <svg
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="1.7"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        >
-                          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                          <circle cx="9" cy="7" r="4" />
-                          <line x1="19" y1="8" x2="19" y2="14" />
-                          <line x1="22" y1="11" x2="16" y2="11" />
-                        </svg>
-                        <span>注册正式账号（保留战绩与积分）</span>
-                      </span>
-                      <span class="account-menu-chevron" aria-hidden="true">›</span>
-                    </button>
-                  </template>
-
-                  <template v-else>
-                    <button
-                      class="account-menu-row"
-                      type="button"
-                      :disabled="isUpdatingProfile"
-                      @click="triggerAvatarUpload"
-                    >
-                      <span class="account-menu-left">
-                        <svg
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="1.7"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        >
-                          <rect x="3" y="3" width="18" height="18" rx="3" />
-                          <circle cx="8.5" cy="8.5" r="1.5" />
-                          <path d="M21 15l-5-5L5 21" />
-                        </svg>
-                        <span>修改头像</span>
-                      </span>
-                      <span class="account-menu-chevron" aria-hidden="true">›</span>
-                    </button>
-
-                    <button
-                      class="account-menu-row"
-                      type="button"
-                      :class="{ expanded: accountSubPanel === 'rename' }"
-                      @click="toggleAccountSubPanel('rename')"
-                    >
-                      <span class="account-menu-left">
-                        <svg
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="1.7"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        >
-                          <path d="M12 20h9" />
-                          <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-                        </svg>
-                        <span>修改昵称</span>
-                      </span>
-                      <span class="account-menu-right">
-                        <span class="account-menu-hint">
-                          {{
-                            isInPlayingMatch
-                              ? '对局中不可改'
-                              : `剩余 ${remainingRenames} 次`
-                          }}
-                        </span>
-                        <span class="account-menu-chevron" aria-hidden="true">›</span>
-                      </span>
-                    </button>
-
-                    <div
-                      v-if="accountSubPanel === 'rename'"
-                      class="account-sub-panel"
-                    >
-                      <div class="rename-row">
-                        <input
-                          v-model="renameInput"
-                          class="field-input"
-                          maxlength="32"
-                          placeholder="2~16 个字符"
-                          :disabled="isUpdatingProfile"
-                          @keyup.enter="handleRename"
-                        />
-                        <button
-                          class="ghost-btn"
-                          type="button"
-                          :disabled="isUpdatingProfile"
-                          @click="handleRename"
-                        >
-                          保存
-                        </button>
-                      </div>
-                      <p class="account-rename-info">
-                        剩余改名次数：{{ remainingRenames }} 次
-                      </p>
-                      <p v-if="isInPlayingMatch" class="account-rename-lock">
-                        对局进行中暂不可改名
-                      </p>
-                    </div>
-                  </template>
-
-                  <div class="account-menu-divider" />
-
-                  <button
-                    class="account-menu-row"
-                    type="button"
-                    @click="openAuthView('login')"
-                  >
-                    <span class="account-menu-left">
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <path d="M16 3h5v5" />
-                        <path d="M4 20 21 3" />
-                        <path d="M21 16v5h-5" />
-                        <path d="M15 15l6 6" />
-                        <path d="M4 4l5 5" />
-                      </svg>
-                      <span>切换账号</span>
-                    </span>
-                    <span class="account-menu-chevron" aria-hidden="true">›</span>
-                  </button>
-
-                  <button
-                    class="account-menu-row"
-                    type="button"
-                    @click="handleLogout"
-                  >
-                    <span class="account-menu-left">
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.7"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                        <polyline points="16 17 21 12 16 7" />
-                        <line x1="21" y1="12" x2="9" y2="12" />
-                      </svg>
-                      <span>退出登录</span>
-                    </span>
-                    <span class="account-menu-chevron" aria-hidden="true">›</span>
-                  </button>
-                </div>
-              </template>
-
-              <template v-else>
-                <div class="account-header">
-                  <div class="account-nickname">棋友未登录</div>
-                  <div class="account-guest-sub">登录后同步棋力、战绩与自定义头像</div>
-                </div>
-                <div class="account-guest-form">
-                  <button
-                    class="solid-btn"
-                    type="button"
-                    @click="openAuthView('login')"
-                  >
-                    登录 / 注册
-                  </button>
-                  <button
-                    class="ghost-btn"
-                    type="button"
-                    @click="handleQuickGuestExperience"
-                  >
-                    以游客身份快速体验
-                  </button>
-                </div>
-              </template>
-            </div>
-          </Transition>
-        </div>
-
-        <button
-          class="icon-btn"
-          :class="{ active: sidebarVisible }"
-          :title="sidebarVisible ? '隐藏侧栏' : '显示侧栏'"
-          :aria-label="sidebarVisible ? '隐藏侧栏' : '显示侧栏'"
-          @click="toggleSidebar"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <rect x="3" y="4" width="18" height="16" rx="2" />
-            <line x1="15" y1="4" x2="15" y2="20" />
-          </svg>
-        </button>
-      </div>
-    </header>
+      ref="navBarRef"
+      :current-view="currentView"
+      :is-matching="isMatching"
+      :match-elapsed-sec="matchElapsedSec"
+      :match-estimated-sec="matchEstimatedSec"
+      :sidebar-visible="sidebarVisible"
+      :logged-in="loggedIn"
+      :is-guest="isGuest"
+      :nickname="myNickname"
+      :username="myUsername"
+      :avatar-src="myAvatarSrc"
+      :elo="myElo"
+      :points="myPoints"
+      :pve-stats="myPvEStats"
+      :pvp-stats="myPvPStats"
+      :is-in-playing-match="isInPlayingMatch"
+      :remaining-renames="remainingRenames"
+      :is-updating-profile="isUpdatingProfile"
+      :rename-input="renameInput"
+      @go-home="goHome"
+      @go-xiangqi="goXiangqiLobby"
+      @go-jieqi="goJieqiLobby"
+      @go-banqi="goBanqiLobby"
+      @cancel-match="handleCancelMatch"
+      @toggle-sidebar="toggleSidebar"
+      @update:rename-input="renameInput = $event"
+      @rename="handleRename"
+      @upload-avatar="handleUploadAvatar"
+      @toast="showToast"
+      @open-auth="openAuthView"
+      @logout="handleLogout"
+      @quick-guest="handleQuickGuestExperience"
+    />
 
     <!-- Smooth non-intrusive version update banner -->
     <div
@@ -7275,510 +6667,6 @@ onBeforeUnmount(() => {
   touch-action: manipulation;
 }
 
-/* Minimalist top bar (48px) */
-.nav-bar {
-  height: 48px;
-  padding: 0 20px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-nav);
-  backdrop-filter: blur(10px);
-  position: sticky;
-  top: 0;
-  z-index: 48;
-}
-
-.nav-left {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  min-width: 0;
-}
-
-.brand {
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text-primary);
-  white-space: nowrap;
-}
-
-.brand-btn {
-  border: none;
-  background: transparent;
-  padding: 4px 6px;
-  margin-left: -6px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: background-color 0.15s ease, opacity 0.15s ease;
-}
-
-.brand-btn:hover {
-  background: var(--bg-hover);
-}
-
-.mode-nav {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.nav-btn {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: transparent;
-  color: var(--text-primary);
-  font-size: 13px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-
-.nav-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.nav-btn.active {
-  background: var(--bg-active);
-  border-color: var(--border-strong);
-}
-
-.nav-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.nav-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.nav-hint {
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-right: 4px;
-}
-
-.icon-btn {
-  width: 32px;
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--icon-color);
-  cursor: pointer;
-  transition: color 0.15s ease, background-color 0.15s ease;
-}
-
-.icon-btn svg {
-  width: 18px;
-  height: 18px;
-}
-
-.icon-btn:hover {
-  color: var(--icon-hover);
-  background: var(--bg-hover);
-}
-
-.icon-btn.active {
-  color: var(--icon-hover);
-}
-
-/* Circular user avatar + hover-zoom popover (left of theme toggle) */
-.nav-account-wrap {
-  --popover-w: 296px;
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  margin-right: 4px;
-  z-index: 60;
-}
-
-/* Invisible hover bridge on unclipped parent between navbar avatar and popover card */
-.nav-account-wrap.open::after {
-  content: '';
-  position: absolute;
-  top: 32px;
-  right: 0;
-  width: var(--popover-w);
-  height: 22px;
-  z-index: 59;
-}
-
-.nav-avatar-btn {
-  position: relative;
-  z-index: 62;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border-radius: 50%;
-  border: 1.5px solid var(--border-strong);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  cursor: pointer;
-  transform-origin: center center;
-  transition:
-    transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.28s ease,
-    border-color 0.2s ease;
-}
-
-.nav-avatar-btn.has-img {
-  border-color: var(--border-strong);
-}
-
-.nav-avatar-btn.is-guest {
-  background: var(--bg-hover);
-  border-style: dashed;
-}
-
-.nav-avatar-btn:hover:not(.open) {
-  border-color: var(--text-secondary);
-}
-
-/* Smoothly zooms ~1.85x and glides down to sit half-overlapping the top center of the card */
-.nav-avatar-btn.open {
-  transform: translate(calc((var(--popover-w) - 34px) / -2), 34px) scale(1.85);
-  border-color: var(--text-primary);
-  box-shadow:
-    0 0 0 2.5px var(--bg-surface),
-    0 8px 22px rgba(0, 0, 0, 0.38);
-}
-
-.nav-avatar-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.nav-avatar-glyph {
-  font-size: 14px;
-  font-weight: 700;
-  line-height: 1;
-  user-select: none;
-}
-
-.nav-avatar-guest {
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--text-secondary);
-  user-select: none;
-}
-
-.account-popover {
-  position: absolute;
-  top: 50px;
-  right: 0;
-  width: var(--popover-w);
-  max-height: calc(100vh - 76px);
-  overflow-y: auto;
-  padding: 44px 16px 14px 16px;
-  box-sizing: border-box;
-  border-radius: 12px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  box-shadow:
-    0 18px 46px rgba(0, 0, 0, 0.42),
-    0 2px 10px rgba(0, 0, 0, 0.22);
-  z-index: 60;
-}
-
-.account-pop-enter-active,
-.account-pop-leave-active {
-  transition:
-    opacity 0.2s ease,
-    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.account-pop-enter-from,
-.account-pop-leave-to {
-  opacity: 0;
-  transform: translateY(-6px) scale(0.97);
-}
-
-.sr-only-input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
-.account-header {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 6px;
-}
-
-.account-nickname {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--text-primary);
-  line-height: 1.25;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.account-username {
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--text-muted);
-  line-height: 1.2;
-  margin-top: -2px;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.account-guest-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
-  flex-shrink: 0;
-}
-
-.account-upgrade-cta {
-  color: var(--accent);
-  font-weight: 500;
-}
-
-.account-meta-line {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.account-meta-line strong {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.account-meta-line .meta-sep {
-  opacity: 0.45;
-}
-
-.account-stats-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
-  text-align: center;
-}
-
-.account-stats-grid.four-col {
-  grid-template-columns: repeat(4, 1fr);
-}
-
-.account-stats-cell {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 4px 2px;
-}
-
-.account-stats-cell strong {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-}
-
-.account-stats-cell span {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.account-stats-tiers {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.account-tier-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11.5px;
-}
-
-.account-tier-name {
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.account-tier-val {
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-}
-
-.account-rename-lock {
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.account-menu {
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.account-menu-row {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 9px 10px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-primary);
-  font-size: 13px;
-  cursor: pointer;
-  transition: background-color 0.14s ease;
-}
-
-.account-menu-row:hover,
-.account-menu-row.expanded {
-  background: var(--bg-hover);
-}
-
-.account-menu-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.account-menu-left svg {
-  width: 16px;
-  height: 16px;
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-
-.account-menu-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.account-menu-hint {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.account-menu-chevron {
-  font-size: 16px;
-  line-height: 1;
-  color: var(--text-muted);
-  transition: transform 0.16s ease;
-}
-
-.account-menu-row.expanded .account-menu-chevron {
-  transform: rotate(90deg);
-}
-
-.account-menu-divider {
-  height: 1px;
-  margin: 6px 4px;
-  background: var(--border-subtle);
-}
-
-.account-sub-panel {
-  margin: 2px 0 6px 0;
-  padding: 10px;
-  border-radius: 8px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.account-switch-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.account-logout-link {
-  border: none;
-  background: transparent;
-  color: #d96b63;
-  font-size: 12px;
-  font-weight: 500;
-  padding: 2px 4px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.account-logout-link:hover {
-  text-decoration: underline;
-}
-
-.account-guest-sub {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.account-guest-form {
-  margin-top: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 /* Smooth version update banner */
 .update-bar {
   display: flex;
@@ -8904,86 +7792,6 @@ button:active:not(:disabled) {
   color: var(--text-secondary);
 }
 
-.profile-summary {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  font-size: 13px;
-}
-
-.profile-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.profile-row .label {
-  color: var(--text-muted);
-  font-size: 12px;
-}
-
-.pve-stats-card {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  font-size: 12px;
-}
-
-.pve-stats-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-muted);
-  letter-spacing: 0.04em;
-  margin-bottom: 1px;
-}
-
-.pve-stats-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.pve-tier-label {
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.pve-tier-nums {
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-}
-
-.profile-edit-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-}
-
-.rename-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.rename-row .field-input {
-  flex: 1;
-  height: 30px;
-  font-size: 12px;
-}
-
 /* Replay playback control bar below board (borderless & transparent) */
 .replay-bar {
   margin-top: 2px;
@@ -9408,39 +8216,7 @@ button:active:not(:disabled) {
   flex-shrink: 0;
 }
 
-.account-rename-info {
-  margin: 6px 0 0;
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--text-muted);
-}
-
 @media (max-width: 780px) {
-  .nav-bar {
-    height: 46px;
-    padding: 0 10px;
-    gap: 6px;
-  }
-  .nav-left {
-    gap: 8px;
-  }
-  .brand {
-    font-size: 13px;
-  }
-  .mode-nav {
-    gap: 3px;
-  }
-  .nav-btn {
-    height: 28px;
-    padding: 0 8px;
-    font-size: 12px;
-  }
-  .nav-account-wrap {
-    --popover-w: min(296px, calc(100vw - 20px));
-  }
-  .account-popover {
-    top: 48px;
-  }
   .update-bar {
     flex-wrap: wrap;
     gap: 6px 10px;
@@ -9568,17 +8344,6 @@ button:active:not(:disabled) {
 }
 
 @media (max-width: 480px) {
-  .brand {
-    font-size: 12px;
-    letter-spacing: 0.01em;
-  }
-  .nav-btn {
-    padding: 0 6px;
-    font-size: 11.5px;
-  }
-  .nav-hint {
-    display: none;
-  }
   .clock-area {
     font-size: 11px;
   }
@@ -9738,13 +8503,6 @@ button:active:not(:disabled) {
     left: auto;
     right: calc(100% + 10px);
   }
-}
-
-.nav-bar.is-battle-nav {
-  background: rgba(15, 18, 26, 0.14);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border-bottom-color: rgba(255, 255, 255, 0.06);
 }
 
 .ctx-fade-enter-active,
