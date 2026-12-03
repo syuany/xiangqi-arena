@@ -3567,6 +3567,229 @@ function ensureLoggedIn(): boolean {
   return false;
 }
 
+interface HistoryRouteState {
+  view: AppView;
+  roomId?: string;
+  replay?: boolean;
+  authMode?: AuthViewMode;
+}
+
+let isHandlingPopState = false;
+let lastSyncedHash = '';
+
+function computeCurrentRouteHash(): { hash: string; state: HistoryRouteState } {
+  const view = currentView.value;
+  if (view === 'game') {
+    if (activeReplay.value) {
+      return {
+        hash: '#/replay',
+        state: { view: 'game', replay: true },
+      };
+    }
+    const roomId = snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+    if (roomId) {
+      return {
+        hash: `#/room/${encodeURIComponent(roomId)}`,
+        state: { view: 'game', roomId },
+      };
+    }
+    return {
+      hash: '#/room/pve',
+      state: { view: 'game' },
+    };
+  }
+  if (view === 'auth') {
+    const isRegister =
+      authMode.value === 'register' || authMode.value === 'upgrade';
+    return {
+      hash: isRegister ? '#/auth/register' : '#/auth/login',
+      state: { view: 'auth', authMode: authMode.value },
+    };
+  }
+  if (view === 'jieqi') {
+    return { hash: '#/jieqi', state: { view: 'jieqi' } };
+  }
+  if (view === 'xiangqi') {
+    return { hash: '#/xiangqi', state: { view: 'xiangqi' } };
+  }
+  if (view === 'banqi') {
+    return { hash: '#/banqi', state: { view: 'banqi' } };
+  }
+  return { hash: '#/', state: { view: 'home' } };
+}
+
+function parseHashToRoute(rawHash: string): HistoryRouteState {
+  const path = (rawHash || '').replace(/^#/, '') || '/';
+  if (path === '/jieqi') return { view: 'jieqi' };
+  if (path === '/xiangqi') return { view: 'xiangqi' };
+  if (path === '/banqi') return { view: 'banqi' };
+  if (path === '/auth/login') return { view: 'auth', authMode: 'login' };
+  if (path === '/auth/register') return { view: 'auth', authMode: 'register' };
+  if (path === '/replay') return { view: 'game', replay: true };
+  if (path.startsWith('/room/')) {
+    const rawId = path.slice('/room/'.length);
+    try {
+      return { view: 'game', roomId: decodeURIComponent(rawId) };
+    } catch {
+      return { view: 'game', roomId: rawId };
+    }
+  }
+  return { view: 'home' };
+}
+
+function syncHistoryRoute(replace = false): void {
+  if (isHandlingPopState) return;
+  const { hash, state } = computeCurrentRouteHash();
+  if (!replace && hash === lastSyncedHash && window.location.hash === hash) {
+    return;
+  }
+  lastSyncedHash = hash;
+  try {
+    if (replace) {
+      window.history.replaceState(state, '', hash);
+    } else {
+      window.history.pushState(state, '', hash);
+    }
+  } catch {
+    // Ignore History API restrictions in sandboxed environments.
+  }
+}
+
+function initHistoryRouteFromLocation(): void {
+  const parsed = parseHashToRoute(window.location.hash);
+  isHandlingPopState = true;
+  try {
+    if (
+      parsed.view === 'jieqi' ||
+      parsed.view === 'xiangqi' ||
+      parsed.view === 'banqi' ||
+      parsed.view === 'home'
+    ) {
+      currentView.value = parsed.view;
+    } else if (parsed.view === 'auth') {
+      openAuthView(parsed.authMode === 'register' ? 'register' : 'login');
+    } else {
+      // Cold load on #/room/... or #/replay before WS reconnect: land on home cleanly;
+      // if the user has an active room, WS LOGIN_RESP will restore it automatically.
+      currentView.value = 'home';
+    }
+  } finally {
+    isHandlingPopState = false;
+  }
+  syncHistoryRoute(true);
+}
+
+function handlePopState(ev: PopStateEvent): void {
+  const state = (ev.state as HistoryRouteState | null) ?? null;
+  const target = state?.view ? state : parseHashToRoute(window.location.hash);
+
+  // 1. Pressing Back from Replay: exit replay cleanly to target lobby (default Jieqi Lobby).
+  if (activeReplay.value && !target.replay) {
+    isHandlingPopState = true;
+    try {
+      clearReplayState();
+      const destView: Exclude<AppView, 'game'> =
+        target.view === 'home' ||
+        target.view === 'xiangqi' ||
+        target.view === 'banqi' ||
+        target.view === 'jieqi'
+          ? target.view
+          : 'jieqi';
+      navigateToView(destView);
+      redrawBoard();
+      lastSyncedHash = window.location.hash || computeCurrentRouteHash().hash;
+    } finally {
+      isHandlingPopState = false;
+    }
+    const expected = computeCurrentRouteHash();
+    if (window.location.hash !== expected.hash) {
+      syncHistoryRoute(true);
+    }
+    return;
+  }
+
+  // 2. Pressing Back from Room view:
+  if (currentView.value === 'game' && target.view !== 'game') {
+    if (isInPlayingMatch.value && isPvPRoom.value) {
+      syncHistoryRoute(false);
+      showToast('在线对战进行中，请先认输或完成对局后再退出');
+      return;
+    }
+    isHandlingPopState = true;
+    try {
+      leaveRoomConfirmOpen.value = false;
+      const activeRoomId =
+        snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+      if (activeRoomId && wsClient.isOpen()) {
+        wsClient.send(CmdId.LEAVE_ROOM_REQ, { room_id: activeRoomId });
+      }
+      if (activeRoomId || snapshot.value || pvpLobbyState.value) {
+        resetBoardAndMatchState();
+        redrawBoard();
+      }
+      const destView: Exclude<AppView, 'game'> =
+        target.view === 'home' ||
+        target.view === 'xiangqi' ||
+        target.view === 'banqi' ||
+        target.view === 'jieqi'
+          ? target.view
+          : 'jieqi';
+      navigateToView(destView);
+      lastSyncedHash = window.location.hash || computeCurrentRouteHash().hash;
+    } finally {
+      isHandlingPopState = false;
+    }
+    const expected = computeCurrentRouteHash();
+    if (window.location.hash !== expected.hash) {
+      syncHistoryRoute(true);
+    }
+    return;
+  }
+
+  // 3. Navigating between non-game views (home / jieqi / xiangqi / banqi / auth):
+  isHandlingPopState = true;
+  try {
+    if (target.view === 'auth') {
+      const mode: AuthViewMode =
+        target.authMode === 'register' || target.authMode === 'upgrade'
+          ? target.authMode
+          : 'login';
+      openAuthView(mode);
+    } else if (target.view === 'game') {
+      if (hasActiveRoom.value || snapshot.value || activeReplay.value) {
+        enterGameLobby();
+      } else {
+        navigateToView('jieqi');
+      }
+    } else {
+      navigateToView(target.view);
+    }
+    lastSyncedHash = window.location.hash || computeCurrentRouteHash().hash;
+  } finally {
+    isHandlingPopState = false;
+  }
+  const expected = computeCurrentRouteHash();
+  if (window.location.hash !== expected.hash) {
+    syncHistoryRoute(true);
+  }
+}
+
+watch(
+  [
+    currentView,
+    () => Boolean(activeReplay.value),
+    () => snapshot.value?.room_id || pvpLobbyState.value?.room_id || '',
+    authMode,
+  ],
+  ([nextView, nextReplay], [prevView, prevReplay]) => {
+    if (isHandlingPopState) return;
+    const isSameLogicalScreen =
+      nextView === prevView && nextReplay === prevReplay;
+    syncHistoryRoute(isSameLogicalScreen);
+  },
+  { flush: 'sync' },
+);
+
 function navigateToView(view: Exclude<AppView, 'game'>): void {
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
@@ -4819,10 +5042,12 @@ onMounted(() => {
     renderer.drawEmptyBoard(Side.RED, activeBoardSkinId.value);
   }
 
+  initHistoryRouteFromLocation();
   document.addEventListener('fullscreenchange', handleFullscreenChange);
   document.addEventListener('pointerdown', handleDocumentPointerDown);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('keydown', handleWindowKeyDown);
+  window.addEventListener('popstate', handlePopState);
 
   if (typeof BroadcastChannel !== 'undefined') {
     try {
@@ -4954,6 +5179,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', handleDocumentPointerDown);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   window.removeEventListener('keydown', handleWindowKeyDown);
+  window.removeEventListener('popstate', handlePopState);
   renderer?.destroy();
   renderer = null;
   wsClient.disconnect();
