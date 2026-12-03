@@ -4,6 +4,9 @@ import AuthView, { type AuthViewMode } from './components/AuthView.vue';
 import ComingSoonView from './components/ComingSoonView.vue';
 import HomeView from './components/HomeView.vue';
 import JieqiLobbyView from './components/JieqiLobbyView.vue';
+import LeaderboardDrawer from './components/LeaderboardDrawer.vue';
+import ReplayDrawer from './components/ReplayDrawer.vue';
+import RoomDialogs from './components/RoomDialogs.vue';
 import ShopBackpackDrawer from './components/ShopBackpackDrawer.vue';
 import WallpaperContextMenu from './components/WallpaperContextMenu.vue';
 import WallpaperGalleryModal, {
@@ -399,7 +402,6 @@ const preferredPvESide = ref<SideValue>(Side.RED);
 const pendingUndoRequest = ref(false);
 const showAiSkinPicker = ref(false);
 const aiSkinPickerRef = ref<HTMLElement | null>(null);
-const replayFileInputRef = ref<HTMLInputElement | null>(null);
 const aiPieceSkinId = ref<number>(0);
 const shopCategory = ref<SkinCategoryValue>(SkinCategory.UNSPECIFIED);
 const backpackCategory = ref<SkinCategoryValue>(SkinCategory.PIECE);
@@ -4593,10 +4595,6 @@ function setReplayStep(step: number, animate = true): void {
   redrawBoard();
 }
 
-function triggerReplayImport(): void {
-  replayFileInputRef.value?.click();
-}
-
 async function handleReplayFileChange(ev: Event): Promise<void> {
   const input = ev.target as HTMLInputElement | null;
   const file = input?.files?.[0];
@@ -4798,22 +4796,6 @@ function stopBatchAnalysis(): void {
 function replayResultLabel(r: SavedReplay): string {
   if (r.winner === Side.NONE) return '和棋';
   return r.winner === r.mySide ? '胜' : '负';
-}
-
-function replayDifficultyLabel(diff?: AiDifficultyValue): string {
-  if (diff === AiDifficulty.EASY) return '入门';
-  if (diff === AiDifficulty.MASTER) return '大师';
-  if (diff === AiDifficulty.MEDIUM) return '进阶';
-  return '排位';
-}
-
-function formatReplayDate(tsMs: number): string {
-  const d = new Date(tsMs);
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 function handleBoardClick(ev: MouseEvent): void {
@@ -7051,96 +7033,17 @@ onBeforeUnmount(() => {
     </nav>
 
     <!-- Compact centered floating dialogs ("小方框") for Create / Join Room -->
-    <Transition name="modal-fade">
-      <div
-        v-if="roomDialogMode && !isFullscreen"
-        class="room-dialog-backdrop"
-        role="dialog"
-        aria-modal="true"
-        :aria-label="roomDialogMode === 'create' ? '创建好友房间' : '加入好友房间'"
-        @click.self="roomDialogMode = null"
-      >
-        <div class="room-dialog-card">
-          <div class="room-dialog-header">
-            <span class="room-dialog-title">
-              {{ roomDialogMode === 'create' ? '创建好友房间' : '加入好友房间' }}
-            </span>
-            <button
-              class="drawer-close"
-              type="button"
-              aria-label="关闭弹窗"
-              @click="roomDialogMode = null"
-            >
-              ×
-            </button>
-          </div>
-
-          <div v-if="roomDialogMode === 'create'" class="room-dialog-body">
-            <div class="room-dialog-presets" role="group" aria-label="局时步时预设">
-              <button
-                v-for="preset in PVP_TIME_PRESETS"
-                :key="`dlg-${preset.id}`"
-                type="button"
-                class="room-dialog-preset-btn"
-                :class="{ active: selectedPvpPresetId === preset.id }"
-                @click="selectedPvpPresetId = preset.id"
-              >
-                <span>{{ preset.label }}</span>
-                <small>{{ preset.desc }}</small>
-              </button>
-            </div>
-            <div class="room-dialog-actions">
-              <button
-                class="ghost-btn"
-                type="button"
-                @click="roomDialogMode = null"
-              >
-                取消
-              </button>
-              <button
-                class="solid-btn"
-                type="button"
-                :disabled="isMatching || isPreloadingAssets"
-                @click="handleCreateRoom"
-              >
-                创建房间
-              </button>
-            </div>
-          </div>
-
-          <div v-else class="room-dialog-body">
-            <p class="room-dialog-desc">
-              输入好友分享的 6 位数字房间号即可进入对局房间。
-            </p>
-            <input
-              v-model="joinRoomIdInput"
-              class="field-input room-code-input"
-              inputmode="numeric"
-              maxlength="6"
-              placeholder="输入 6 位房间号"
-              @keyup.enter="handleJoinRoom"
-            />
-            <div class="room-dialog-actions">
-              <button
-                class="ghost-btn"
-                type="button"
-                @click="roomDialogMode = null"
-              >
-                取消
-              </button>
-              <button
-                class="solid-btn"
-                type="button"
-                :disabled="isMatching || isPreloadingAssets"
-                @click="handleJoinRoom"
-              >
-                加入房间
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </Transition>
+    <RoomDialogs
+      v-model:join-room-id="joinRoomIdInput"
+      :mode="!isFullscreen ? roomDialogMode : null"
+      :presets="PVP_TIME_PRESETS"
+      :selected-preset-id="selectedPvpPresetId"
+      :disabled="isMatching || isPreloadingAssets"
+      @close="roomDialogMode = null"
+      @update:selected-preset-id="selectedPvpPresetId = $event"
+      @create-room="handleCreateRoom"
+      @join-room="handleJoinRoom"
+    />
 
     <!-- Restrained translucent side drawer -->
     <aside v-if="activeDrawer && !isFullscreen" class="side-drawer">
@@ -7166,109 +7069,25 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Leaderboard drawer -->
-      <div v-if="activeDrawer === 'rank'" class="drawer-body">
-        <div class="drawer-toolbar">
-          <span class="muted-text">
-            {{ selfRank > 0 ? `我的排名：第 ${selfRank} 名` : '实时榜单' }}
-          </span>
-          <button
-            class="ghost-btn"
-            :disabled="!loggedIn"
-            @click="requestLeaderboard"
-          >
-            刷新
-          </button>
-        </div>
-        <table class="rank-table">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>棋手</th>
-              <th>棋力</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="!leaderboardEntries.length">
-              <td colspan="3" class="empty-cell">暂无数据</td>
-            </tr>
-            <tr
-              v-for="entry in leaderboardEntries"
-              :key="entry.uid"
-              :class="{ self: entry.uid === myUid }"
-            >
-              <td>{{ entry.rank }}</td>
-              <td>{{ entry.nickname }}</td>
-              <td><strong>{{ entry.elo }}</strong></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <LeaderboardDrawer
+        v-if="activeDrawer === 'rank'"
+        :entries="leaderboardEntries"
+        :self-rank="selfRank"
+        :my-uid="myUid"
+        :logged-in="loggedIn"
+        @refresh="requestLeaderboard"
+      />
 
       <!-- Replay analysis drawer -->
-      <div v-else-if="activeDrawer === 'replay'" class="drawer-body">
-        <div class="drawer-toolbar">
-          <span class="muted-text">支持回放与导入本地棋谱</span>
-          <button
-            class="ghost-btn"
-            type="button"
-            :disabled="isInPlayingMatch"
-            @click="triggerReplayImport"
-          >
-            导入棋谱
-          </button>
-          <input
-            ref="replayFileInputRef"
-            type="file"
-            accept=".json,application/json"
-            class="sr-only-input"
-            @change="handleReplayFileChange"
-          />
-        </div>
-        <p class="drawer-desc">
-          系统自动保存您最近 10 局对局记录，点击任意对局或导入本地棋谱即可在棋盘回放并调用 AI 分析全局。
-        </p>
-        <div v-if="!savedReplays.length" class="empty-cell">
-          暂无已保存的对局，完成一局后将自动归档
-        </div>
-        <div v-else class="replay-list">
-          <div
-            v-for="item in savedReplays"
-            :key="item.id"
-            class="replay-card"
-            :class="{ active: activeReplay?.id === item.id }"
-          >
-            <div class="replay-card-main" @click="enterReplay(item)">
-              <div class="replay-card-top">
-                <span
-                  class="replay-result-tag"
-                  :class="{
-                    win: item.winner === item.mySide,
-                    loss: item.winner !== Side.NONE && item.winner !== item.mySide,
-                  }"
-                >
-                  {{ replayResultLabel(item) }}
-                </span>
-                <strong class="replay-opp">vs {{ item.opponentName }}</strong>
-                <span class="replay-tier">
-                  {{ item.isPvE ? replayDifficultyLabel(item.aiDifficulty) : '排位' }}
-                </span>
-              </div>
-              <div class="replay-card-meta">
-                <span>共 {{ item.totalMoves }} 步</span>
-                <span>{{ formatReplayDate(item.finishedAtMs) }}</span>
-              </div>
-            </div>
-            <button
-              class="replay-del-btn"
-              type="button"
-              title="删除该条记录"
-              @click.stop="handleDeleteReplay(item.id)"
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      </div>
+      <ReplayDrawer
+        v-else-if="activeDrawer === 'replay'"
+        :replays="savedReplays"
+        :active-replay-id="activeReplay?.id ?? null"
+        :is-in-playing-match="isInPlayingMatch"
+        @import-file="handleReplayFileChange"
+        @open-replay="enterReplay"
+        @delete-replay="handleDeleteReplay"
+      />
 
       <!-- Shop & Backpack drawer -->
       <ShopBackpackDrawer
@@ -9344,107 +9163,6 @@ button:active:not(:disabled) {
   transition: width 0.25s ease;
 }
 
-/* Saved replays list inside drawer */
-.replay-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.replay-card {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 9px 10px;
-  border-radius: 8px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-  transition: border-color 0.14s ease, background-color 0.14s ease;
-}
-
-.replay-card:hover,
-.replay-card.active {
-  border-color: var(--border-strong);
-  background: var(--bg-hover);
-}
-
-.replay-card-main {
-  flex: 1;
-  min-width: 0;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.replay-card-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.replay-result-tag {
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--bg-active);
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-
-.replay-result-tag.win {
-  background: rgba(108, 154, 118, 0.22);
-  color: #7ec48c;
-}
-
-.replay-result-tag.loss {
-  background: rgba(201, 88, 79, 0.2);
-  color: #e07a72;
-}
-
-.replay-opp {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-primary);
-}
-
-.replay-tier {
-  font-size: 10px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.replay-card-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.replay-del-btn {
-  width: 24px;
-  height: 24px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 16px;
-  line-height: 1;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.replay-del-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
 .form-stack {
   display: flex;
   flex-direction: column;
@@ -9545,28 +9263,6 @@ button:active:not(:disabled) {
 .seg-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
-}
-
-.rank-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-
-.rank-table th,
-.rank-table td {
-  padding: 7px 6px;
-  text-align: left;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.rank-table th {
-  color: var(--text-muted);
-  font-weight: 500;
-}
-
-.rank-table tr.self {
-  background: var(--bg-hover);
 }
 
 .empty-cell {
@@ -10208,119 +9904,6 @@ button:active:not(:disabled) {
 .emoji-pop-leave-to {
   opacity: 0;
   transform: translateY(6px);
-}
-
-/* Batch L: Compact Create/Join Room Modal Dialogs ("小方框") */
-.friend-auto-id-hint {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.room-dialog-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 125;
-  background: rgba(8, 10, 14, 0.52);
-  backdrop-filter: blur(5px);
-  -webkit-backdrop-filter: blur(5px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-}
-
-.room-dialog-card {
-  width: min(356px, 92vw);
-  border-radius: 14px;
-  background: var(--bg-drawer);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 20px 54px rgba(0, 0, 0, 0.42);
-  color: var(--text-primary);
-  overflow: hidden;
-}
-
-.room-dialog-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 16px 10px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.room-dialog-title {
-  font-size: 14.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
-.room-dialog-body {
-  padding: 14px 16px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.room-dialog-desc {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-
-.room-dialog-presets {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.room-dialog-preset-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  padding: 7px 6px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
-}
-
-.room-dialog-preset-btn small {
-  font-size: 10.5px;
-  font-weight: 400;
-  color: var(--text-secondary);
-}
-
-.room-dialog-preset-btn:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-hover);
-}
-
-.room-dialog-preset-btn.active {
-  border-color: var(--check-accent);
-  background: rgba(201, 88, 79, 0.14);
-}
-
-.room-code-input {
-  text-align: center;
-  font-size: 20px;
-  font-weight: 600;
-  letter-spacing: 0.24em;
-  font-variant-numeric: tabular-nums;
-  height: 44px;
-}
-
-.room-dialog-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 2px;
 }
 
 /* Batch L/N: PVP Pre-Game Ready Overlay additions */
