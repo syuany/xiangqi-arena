@@ -849,7 +849,7 @@ func (r *MySQLRepository) ListSkins(ctx context.Context, uid int64, category Ski
 
 	query := `
 		SELECT s.skin_id, s.name, s.category, s.price_points, s.asset_key,
-		       COALESCE(ui.skin_id IS NOT NULL, 0) AS owned
+		       COALESCE(ui.quantity, 0) AS qty
 		FROM skins s
 		LEFT JOIN user_inventory ui ON ui.skin_id = s.skin_id AND ui.uid = ?
 		WHERE s.is_active = 1`
@@ -869,15 +869,17 @@ func (r *MySQLRepository) ListSkins(ctx context.Context, uid int64, category Ski
 	var items []SkinItem
 	for rows.Next() {
 		var (
-			it    SkinItem
-			cat   int32
-			owned int
+			it  SkinItem
+			cat int32
+			qty int
 		)
-		if scanErr := rows.Scan(&it.SkinID, &it.Name, &cat, &it.PricePoints, &it.AssetKey, &owned); scanErr != nil {
+		if scanErr := rows.Scan(&it.SkinID, &it.Name, &cat, &it.PricePoints, &it.AssetKey, &qty); scanErr != nil {
 			return 0, nil, scanErr
 		}
 		it.Category = SkinCategory(cat)
-		it.Owned = owned != 0
+		it.Consumable = it.Category == CategoryItem
+		it.OwnedCount = qty
+		it.Owned = qty > 0
 		switch it.Category {
 		case CategoryBoard:
 			it.Equipped = loadout.BoardSkinID == it.SkinID
@@ -936,9 +938,15 @@ func (r *MySQLRepository) BuySkinTx(ctx context.Context, req BuyRequest) (Order,
 		return Order{}, err
 	}
 
-	var price int64
-	var active int
-	err = tx.QueryRowContext(ctx, `SELECT price_points, is_active FROM skins WHERE skin_id = ?`, req.SkinID).Scan(&price, &active)
+	var (
+		price  int64
+		cat    int32
+		active int
+	)
+	err = tx.QueryRowContext(ctx,
+		`SELECT price_points, category, is_active FROM skins WHERE skin_id = ?`,
+		req.SkinID,
+	).Scan(&price, &cat, &active)
 	if errors.Is(err, sql.ErrNoRows) || active == 0 {
 		return Order{}, ErrSkinNotFound
 	}
@@ -946,15 +954,18 @@ func (r *MySQLRepository) BuySkinTx(ctx context.Context, req BuyRequest) (Order,
 		return Order{}, err
 	}
 
-	var ownedCount int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(1) FROM user_inventory WHERE uid = ? AND skin_id = ?`,
-		req.UID, req.SkinID,
-	).Scan(&ownedCount); err != nil {
-		return Order{}, err
-	}
-	if ownedCount > 0 {
-		return Order{}, ErrSkinAlreadyOwned
+	isConsumable := SkinCategory(cat) == CategoryItem
+	if !isConsumable {
+		var ownedCount int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM user_inventory WHERE uid = ? AND skin_id = ? AND quantity > 0`,
+			req.UID, req.SkinID,
+		).Scan(&ownedCount); err != nil {
+			return Order{}, err
+		}
+		if ownedCount > 0 {
+			return Order{}, ErrSkinAlreadyOwned
+		}
 	}
 
 	// Optimistic conditional deduction guarantees balance never goes negative.
@@ -979,11 +990,21 @@ func (r *MySQLRepository) BuySkinTx(ctx context.Context, req BuyRequest) (Order,
 	); err != nil {
 		return Order{}, err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO user_inventory (uid, skin_id, equipped) VALUES (?, ?, 0)`,
-		req.UID, req.SkinID,
-	); err != nil {
-		return Order{}, err
+	if isConsumable {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO user_inventory (uid, skin_id, equipped, quantity) VALUES (?, ?, 0, 1)
+			 ON DUPLICATE KEY UPDATE quantity = quantity + 1`,
+			req.UID, req.SkinID,
+		); err != nil {
+			return Order{}, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO user_inventory (uid, skin_id, equipped, quantity) VALUES (?, ?, 0, 1)`,
+			req.UID, req.SkinID,
+		); err != nil {
+			return Order{}, err
+		}
 	}
 
 	var remaining int64
@@ -1026,10 +1047,13 @@ func (r *MySQLRepository) EquipSkinTx(ctx context.Context, uid, skinID int64) (S
 	if err != nil {
 		return CategoryUnspecified, Loadout{}, err
 	}
+	if SkinCategory(cat) == CategoryItem {
+		return CategoryUnspecified, Loadout{}, ErrInvalidParam
+	}
 
 	var owned int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(1) FROM user_inventory WHERE uid = ? AND skin_id = ?`,
+		`SELECT COUNT(1) FROM user_inventory WHERE uid = ? AND skin_id = ? AND quantity > 0`,
 		uid, skinID,
 	).Scan(&owned); err != nil {
 		return CategoryUnspecified, Loadout{}, err
@@ -1058,20 +1082,112 @@ func (r *MySQLRepository) EquipSkinTx(ctx context.Context, uid, skinID int64) (S
 	return SkinCategory(cat), loadout, nil
 }
 
-// ConsumeItemTx decrements a consumable item in MySQL inventory (placeholder for SQL schema).
-func (r *MySQLRepository) ConsumeItemTx(_ context.Context, uid, itemID int64) (int, error) {
+// ConsumeItemTx atomically decrements a consumable item in MySQL and returns remaining count.
+func (r *MySQLRepository) ConsumeItemTx(ctx context.Context, uid, itemID int64) (int, error) {
 	if r.db == nil || uid <= 0 || itemID <= 0 {
 		return 0, ErrInvalidParam
 	}
-	return 0, ErrSkinNotOwned
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		cat    int32
+		active int
+	)
+	err = tx.QueryRowContext(ctx,
+		`SELECT category, is_active FROM skins WHERE skin_id = ?`,
+		itemID,
+	).Scan(&cat, &active)
+	if errors.Is(err, sql.ErrNoRows) || active == 0 {
+		return 0, ErrSkinNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if SkinCategory(cat) != CategoryItem {
+		return 0, ErrInvalidParam
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE user_inventory SET quantity = quantity - 1
+		 WHERE uid = ? AND skin_id = ? AND quantity >= 1`,
+		uid, itemID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, ErrSkinNotOwned
+	}
+
+	var remaining int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT quantity FROM user_inventory WHERE uid = ? AND skin_id = ?`,
+		uid, itemID,
+	).Scan(&remaining); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return remaining, nil
 }
 
-// RestoreItemTx increments a consumable item in MySQL inventory (placeholder for SQL schema).
-func (r *MySQLRepository) RestoreItemTx(_ context.Context, uid, itemID int64) (int, error) {
+// RestoreItemTx atomically increments a consumable item back by 1 in MySQL (compensation path).
+func (r *MySQLRepository) RestoreItemTx(ctx context.Context, uid, itemID int64) (int, error) {
 	if r.db == nil || uid <= 0 || itemID <= 0 {
 		return 0, ErrInvalidParam
 	}
-	return 0, ErrInvalidParam
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		cat    int32
+		active int
+	)
+	err = tx.QueryRowContext(ctx,
+		`SELECT category, is_active FROM skins WHERE skin_id = ?`,
+		itemID,
+	).Scan(&cat, &active)
+	if errors.Is(err, sql.ErrNoRows) || active == 0 {
+		return 0, ErrSkinNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if SkinCategory(cat) != CategoryItem {
+		return 0, ErrInvalidParam
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO user_inventory (uid, skin_id, equipped, quantity) VALUES (?, ?, 0, 1)
+		 ON DUPLICATE KEY UPDATE quantity = quantity + 1`,
+		uid, itemID,
+	); err != nil {
+		return 0, err
+	}
+
+	var remaining int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT quantity FROM user_inventory WHERE uid = ? AND skin_id = ?`,
+		uid, itemID,
+	).Scan(&remaining); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return remaining, nil
 }
 
 // GetLoadout queries the user's equipped board and piece skin IDs from MySQL.
@@ -1104,7 +1220,7 @@ func (r *MySQLRepository) queryLoadoutTx(ctx context.Context, tx *sql.Tx, uid in
 		SELECT s.category, ui.skin_id
 		FROM user_inventory ui
 		INNER JOIN skins s ON ui.skin_id = s.skin_id
-		WHERE ui.uid = ? AND ui.equipped = 1 AND s.is_active = 1`, uid)
+		WHERE ui.uid = ? AND ui.equipped = 1 AND ui.quantity > 0 AND s.is_active = 1`, uid)
 	if err != nil {
 		return loadout, err
 	}

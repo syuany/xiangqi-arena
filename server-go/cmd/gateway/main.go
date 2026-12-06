@@ -4,10 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"os"
 	"os/signal"
 	"path"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -17,13 +15,11 @@ import (
 
 	"xiangqi-arena/internal/config"
 	"xiangqi-arena/internal/gateway"
-	"xiangqi-arena/internal/lobby"
 	"xiangqi-arena/internal/logging"
 	"xiangqi-arena/internal/match"
 	"xiangqi-arena/internal/metrics"
 	"xiangqi-arena/internal/replay"
 	"xiangqi-arena/internal/rpc"
-	"xiangqi-arena/internal/shop"
 )
 
 func main() {
@@ -100,46 +96,18 @@ func main() {
 	}
 	pool := match.NewPool(match.WithBotFallbackAfter(fallback))
 
-	var (
-		userStore *lobby.UserStore
-		shopSvc   *shop.Service
-	)
-	if cfg.DataDir != "" {
-		if mkErr := os.MkdirAll(cfg.DataDir, 0o755); mkErr != nil {
-			logger.Fatal("failed to create DATA_DIR",
-				zap.String("data_dir", cfg.DataDir),
-				zap.Error(mkErr),
-			)
-		}
-		usersFile := filepath.Join(cfg.DataDir, "users.json")
-		userStore = lobby.NewUserStore(lobby.WithStateFile(usersFile))
-		if loadErr := userStore.LoadErr(); loadErr != nil {
-			logger.Fatal("failed to load persisted user store",
-				zap.String("users_file", usersFile),
-				zap.Error(loadErr),
-			)
-		}
-		shopFile := filepath.Join(cfg.DataDir, "shop.json")
-		shopRepo, repoErr := shop.NewFileBackedRepository(shopFile)
-		if repoErr != nil {
-			logger.Fatal("failed to load persisted shop repository",
-				zap.String("shop_file", shopFile),
-				zap.Error(repoErr),
-			)
-		}
-		shopSvc = shop.NewService(shop.WithRepository(shopRepo))
-	} else {
-		userStore = lobby.NewUserStore()
-		shopSvc = shop.NewService()
-	}
+	infra := wireInfra(cfg, logger)
+	defer infra.Close()
 
 	gwServer := gateway.NewServer(
 		hub,
 		router,
 		battleBackend,
 		gateway.WithAIBackend(aiBackend),
-		gateway.WithUserStore(userStore),
-		gateway.WithShopService(shopSvc),
+		gateway.WithUserStore(infra.userStore),
+		gateway.WithShopService(infra.shopSvc),
+		gateway.WithLeaderboard(infra.leaderboard),
+		gateway.WithChatService(infra.chatSvc),
 		gateway.WithDevAccounts(cfg.DevAccounts...),
 		gateway.WithDataDir(cfg.DataDir),
 		gateway.WithGiftCode(cfg.GiftCode),

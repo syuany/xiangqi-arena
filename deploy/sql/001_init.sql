@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS user_wallets (
 CREATE TABLE IF NOT EXISTS skins (
   skin_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   name VARCHAR(64) NOT NULL,
-  category TINYINT NOT NULL COMMENT '1=棋盘, 2=棋子, 3=头像框',
+  category TINYINT NOT NULL COMMENT '1=棋盘, 2=棋子, 3=头像框, 4=消耗品道具',
   price_points BIGINT NOT NULL,
   asset_key VARCHAR(128) NOT NULL,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS user_inventory (
   uid BIGINT UNSIGNED NOT NULL,
   skin_id BIGINT UNSIGNED NOT NULL,
   equipped TINYINT(1) NOT NULL DEFAULT 0,
+  quantity INT NOT NULL DEFAULT 1 COMMENT '拥有数量（皮肤固定1，消耗品可叠加）',
   acquired_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
   UNIQUE KEY uk_uid_skin (uid, skin_id)
@@ -102,4 +103,5 @@ INSERT IGNORE INTO skins (skin_id, name, category, price_points, asset_key) VALU
   (104, '宋韵通宝棋子', 2, 13500, 'piece_song_coin'),
   (105, '林间石径棋子', 2, 12000, 'piece_forest_stone'),
   (106, '烽火棋驹棋子', 2, 16500, 'piece_beacon_gold'),
-  (107, '墨染武当棋子', 2, 20000, 'piece_wudang_ink');
+  (107, '墨染武当棋子', 2, 20000, 'piece_wudang_ink'),
+  (3001, '改名卡', 4, 500, 'item_rename_card');

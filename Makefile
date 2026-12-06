@@ -33,9 +33,6 @@ lint:
 
 build-go:
 	cd server-go && go build -o bin/gateway ./cmd/gateway
-	cd server-go && go build -o bin/match ./cmd/match
-	cd server-go && go build -o bin/lobby ./cmd/lobby
-	cd server-go && go build -o bin/shop ./cmd/shop
 	cd server-go && go build -o bin/loadtest ./tools/loadtest
 
 test-go:

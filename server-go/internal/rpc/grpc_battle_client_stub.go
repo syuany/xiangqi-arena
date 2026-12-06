@@ -10,7 +10,7 @@ import (
 var errGRPCProtoDisabled = errors.New("gRPC proto stubs not enabled; run `make proto` on Linux and build with `-tags grpcproto`")
 
 // GRPCBattleClient 在未执行 `make proto` 的默认构建下提供安全占位实现，
-// 保持跨平台编译与 `cmd/match` 兼容；Linux 生产环境加上 `-tags grpcproto` 自动启用真实 gRPC 客户端。
+// 保持跨平台编译兼容；Linux 生产环境加上 `-tags grpcproto` 自动启用真实 gRPC 客户端。
 type GRPCBattleClient struct {
 	target   string
 	eventsCh chan RoomEvent
