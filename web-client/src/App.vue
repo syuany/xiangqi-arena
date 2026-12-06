@@ -2921,7 +2921,6 @@ async function handleEnterPvEReadyRoom(): Promise<void> {
 
 function handleConfirmPvEReady(): void {
   if (pveReadyStage.value !== 'waiting') return;
-  soundEngine.playMove();
   pveReadyStage.value = 'stamped';
   clearPveReadyTimer();
   pveReadyStartTimer = window.setTimeout(() => {
@@ -4522,89 +4521,6 @@ button:active:not(:disabled) {
   background: var(--bg-hover);
 }
 
-.drawer-body {
-  flex: 1;
-  padding: 14px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
-}
-
-.drawer-body::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
-}
-
-.drawer-body::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.drawer-body::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 999px;
-}
-
-.drawer-body::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.26);
-}
-
-.drawer-desc {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--text-secondary);
-}
-
-.drawer-empty-state {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 180px;
-  font-size: 14px;
-  color: var(--text-muted);
-  letter-spacing: 0.08em;
-  user-select: none;
-}
-
-.drawer-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-}
-
-.muted-text {
-  color: var(--text-secondary);
-}
-
-.form-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.field-input {
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
-  color: var(--text-primary);
-  font-size: 13px;
-  outline: none;
-}
-
-.field-input:focus {
-  border-color: var(--border-strong);
-}
-
 .solid-btn {
   height: 34px;
   padding: 0 14px;
@@ -4648,37 +4564,6 @@ button:active:not(:disabled) {
 }
 
 .ghost-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.segmented {
-  display: flex;
-  gap: 4px;
-  padding: 3px;
-  border-radius: 7px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-}
-
-.seg-btn {
-  flex: 1;
-  height: 26px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.seg-btn.active {
-  background: var(--bg-active);
-  color: var(--text-primary);
-  font-weight: 500;
-}
-
-.seg-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
 }
@@ -4793,7 +4678,7 @@ button:active:not(:disabled) {
 }
 
 .leave-confirm-dialog {
-  width: min(380px, 92vw);
+  width: min(440px, 92vw);
   padding: 20px 22px;
   border-radius: 14px;
   background: var(--bg-drawer);

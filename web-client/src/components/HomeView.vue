@@ -44,7 +44,6 @@ const emit = defineEmits<{
             <div class="home-mode-head">
               <span class="home-mode-name">揭棋</span>
             </div>
-            <p class="home-mode-desc">暗子藏锋，落子见真章</p>
             <span class="home-mode-action primary">进入揭棋 ›</span>
           </button>
 
@@ -268,7 +267,8 @@ button:active:not(:disabled) {
 }
 
 .home-mode-action {
-  margin-top: 4px;
+  margin-top: auto;
+  padding-top: 4px;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-muted);

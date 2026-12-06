@@ -22,7 +22,7 @@ function triggerImport(): void {
 }
 
 function replayResultLabel(r: SavedReplay): string {
-  if (r.winner === Side.NONE) return '和棋';
+  if (r.winner === Side.NONE) return '和';
   return r.winner === r.mySide ? '胜' : '负';
 }
 

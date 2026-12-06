@@ -6,6 +6,7 @@ import {
   type SideValue,
 } from '../game/types';
 
+/** Preset time-control option displayed in the Jieqi lobby friend-room card. */
 export interface LobbyTimePreset {
   readonly id: string;
   readonly label: string;
@@ -44,7 +45,6 @@ const emit = defineEmits<{
     <div class="jieqi-lobby-inner">
       <header class="jieqi-lobby-header">
         <h1 class="jieqi-lobby-title">揭棋大厅</h1>
-        <p class="jieqi-lobby-sub">暗子藏锋，落子见真章</p>
       </header>
 
       <div class="jieqi-mode-grid">
@@ -203,7 +203,6 @@ const emit = defineEmits<{
           </div>
 
           <div class="jieqi-option-group">
-            <div class="jieqi-option-label">约战方式</div>
             <div class="jieqi-pill-row two-col">
               <button
                 type="button"
@@ -224,7 +223,10 @@ const emit = defineEmits<{
             </div>
           </div>
 
-          <div v-if="lobbyFriendMode === 'create'" class="jieqi-option-group">
+          <div
+            v-if="lobbyFriendMode === 'create'"
+            class="jieqi-option-group jieqi-friend-slot"
+          >
             <div class="jieqi-option-label">局时预设</div>
             <div class="jieqi-pill-row">
               <button
@@ -240,7 +242,7 @@ const emit = defineEmits<{
             </div>
           </div>
 
-          <div v-else class="jieqi-option-group">
+          <div v-else class="jieqi-option-group jieqi-friend-slot">
             <div class="jieqi-option-label">房间号</div>
             <input
               v-model="joinRoomId"
@@ -360,21 +362,18 @@ button:active:not(:disabled) {
   color: var(--text-primary);
 }
 
-.jieqi-lobby-sub {
-  margin: 0;
-  font-size: 13px;
-  letter-spacing: 0.08em;
-  color: var(--text-muted);
-}
-
 .jieqi-mode-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 18px;
 }
 
+.jieqi-friend-slot {
+  min-height: 58px;
+}
+
 .jieqi-room-input {
-  height: 36px;
+  height: 34px;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.14em;
   text-align: center;
