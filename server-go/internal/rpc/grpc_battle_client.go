@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	clientpb "xiangqi-arena/gen/client"
 	commonpb "xiangqi-arena/gen/common"
@@ -68,6 +69,11 @@ func (c *GRPCBattleClient) Events() <-chan RoomEvent {
 	return c.eventsCh
 }
 
+const (
+	grpcStreamReconnectInitBackoff = 200 * time.Millisecond
+	grpcStreamReconnectMaxBackoff  = 5 * time.Second
+)
+
 func (c *GRPCBattleClient) streamEventsLoop() {
 	defer c.wg.Done()
 	defer close(c.eventsCh)
@@ -75,42 +81,79 @@ func (c *GRPCBattleClient) streamEventsLoop() {
 	if c.client == nil {
 		return
 	}
-	stream, err := c.client.StreamRoomEvents(c.streamCtx, &internalpb.StreamRoomEventsReq{
-		GatewayId: "gateway-1",
-	})
-	if err != nil {
-		return
-	}
+
+	backoff := grpcStreamReconnectInitBackoff
 	for {
-		ev, recvErr := stream.Recv()
-		if recvErr != nil {
+		if c.streamCtx.Err() != nil {
 			return
 		}
-		if goNotify := ev.GetGameOver(); goNotify != nil {
-			var redUID, blackUID int64
-			targets := ev.GetTargetUids()
-			if len(targets) > 0 {
-				redUID = targets[0]
-			}
-			if len(targets) > 1 {
-				blackUID = targets[1]
-			}
-			out := RoomEvent{
-				Event:    "game_over",
-				RoomID:   goNotify.GetRoomId(),
-				MatchID:  goNotify.GetMatchId(),
-				RedUID:   redUID,
-				BlackUID: blackUID,
-				Winner:   Side(goNotify.GetWinner()),
-				Reason:   GameOverReason(goNotify.GetReason()),
-			}
-			select {
-			case c.eventsCh <- out:
-			case <-c.streamCtx.Done():
+		stream, err := c.client.StreamRoomEvents(c.streamCtx, &internalpb.StreamRoomEventsReq{
+			GatewayId: "gateway-1",
+		})
+		if err != nil {
+			if !c.waitStreamBackoff(backoff) {
 				return
 			}
+			backoff = nextStreamBackoff(backoff)
+			continue
 		}
+
+		for {
+			ev, recvErr := stream.Recv()
+			if recvErr != nil {
+				break
+			}
+			backoff = grpcStreamReconnectInitBackoff
+			if goNotify := ev.GetGameOver(); goNotify != nil {
+				var redUID, blackUID int64
+				targets := ev.GetTargetUids()
+				if len(targets) > 0 {
+					redUID = targets[0]
+				}
+				if len(targets) > 1 {
+					blackUID = targets[1]
+				}
+				out := RoomEvent{
+					Event:    "game_over",
+					RoomID:   goNotify.GetRoomId(),
+					MatchID:  goNotify.GetMatchId(),
+					RedUID:   redUID,
+					BlackUID: blackUID,
+					Winner:   Side(goNotify.GetWinner()),
+					Reason:   GameOverReason(goNotify.GetReason()),
+				}
+				select {
+				case c.eventsCh <- out:
+				case <-c.streamCtx.Done():
+					return
+				}
+			}
+		}
+
+		if !c.waitStreamBackoff(backoff) {
+			return
+		}
+		backoff = nextStreamBackoff(backoff)
 	}
+}
+
+func (c *GRPCBattleClient) waitStreamBackoff(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-c.streamCtx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func nextStreamBackoff(cur time.Duration) time.Duration {
+	next := cur * 2
+	if next > grpcStreamReconnectMaxBackoff {
+		return grpcStreamReconnectMaxBackoff
+	}
+	return next
 }
 
 func (c *GRPCBattleClient) HealthCheck(ctx context.Context) error {
@@ -207,6 +250,19 @@ func (c *GRPCBattleClient) SubmitMove(ctx context.Context, roomID string, uid in
 		return nil, err
 	}
 	if resp.GetCode() != commonpb.ErrorCode_ERR_OK {
+		if resp.GetCode() == commonpb.ErrorCode_ERR_GAME_ALREADY_OVER {
+			if goNotify := resp.GetGameOver(); goNotify != nil {
+				return nil, &GameAlreadyOverError{
+					Info: GameOverInfo{
+						RoomID:  goNotify.GetRoomId(),
+						MatchID: goNotify.GetMatchId(),
+						Winner:  Side(goNotify.GetWinner()),
+						Reason:  GameOverReason(goNotify.GetReason()),
+					},
+				}
+			}
+			return nil, ErrGameAlreadyOver
+		}
 		return nil, errors.New(resp.GetMessage())
 	}
 	snap, err := c.GetSnapshot(ctx, roomID, uid)
@@ -267,6 +323,19 @@ func (c *GRPCBattleClient) Resign(ctx context.Context, roomID string, uid int64)
 		return nil, err
 	}
 	if resp.GetCode() != commonpb.ErrorCode_ERR_OK {
+		if resp.GetCode() == commonpb.ErrorCode_ERR_GAME_ALREADY_OVER {
+			if goNotify := resp.GetGameOver(); goNotify != nil {
+				return nil, &GameAlreadyOverError{
+					Info: GameOverInfo{
+						RoomID:  goNotify.GetRoomId(),
+						MatchID: goNotify.GetMatchId(),
+						Winner:  Side(goNotify.GetWinner()),
+						Reason:  GameOverReason(goNotify.GetReason()),
+					},
+				}
+			}
+			return nil, ErrGameAlreadyOver
+		}
 		return nil, fmt.Errorf("resign failed: code=%v", resp.GetCode())
 	}
 	goNotify := resp.GetGameOver()

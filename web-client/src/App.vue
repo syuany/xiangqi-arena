@@ -380,8 +380,11 @@ const hudTimePickerOpen = ref(false);
 const roomDialogMode = ref<'create' | 'join' | null>(null);
 const LOW_TIME_WARN_SEC = 10;
 const LOW_TIME_URGENT_SEC = 5;
+const CLOCK_ZERO_WATCHDOG_MS = 2_500;
 let lastCountdownTickKey = '';
 let lastClockTickAtMs = 0;
+let clockZeroSinceMs = 0;
+let lastClockWatchdogKey = '';
 const isCheck = ref(false);
 const manualFlip = ref(false);
 const lastSettlement = ref<GameOverNotify | null>(null);
@@ -1573,10 +1576,7 @@ function handleEnvelope(env: WsEnvelope): void {
       handleAnalyzeError();
     }
     const isMoveRejection =
-      env.cmd === CmdId.MOVE_BROADCAST ||
-      env.cmd === CmdId.MOVE_REQ ||
-      env.code === ErrorCode.ILLEGAL_MOVE ||
-      env.code === ErrorCode.NOT_YOUR_TURN;
+      env.cmd === CmdId.MOVE_BROADCAST || env.cmd === CmdId.MOVE_REQ;
     if (isMoveRejection) {
       if (pendingOptimisticMove.value) {
         const rejected = pendingOptimisticMove.value;
@@ -1593,7 +1593,27 @@ function handleEnvelope(env: WsEnvelope): void {
         renderer?.animateInvalidMove(selectedPos.value);
       }
       soundEngine.playInvalid();
+      if (
+        env.code === ErrorCode.GAME_ALREADY_OVER &&
+        snapshot.value &&
+        snapshot.value.state === RoomState.PLAYING &&
+        snapshot.value.room_id
+      ) {
+        wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, {
+          room_id: snapshot.value.room_id,
+        });
+      }
       return;
+    }
+    if (
+      env.code === ErrorCode.GAME_ALREADY_OVER &&
+      snapshot.value &&
+      snapshot.value.state === RoomState.PLAYING &&
+      snapshot.value.room_id
+    ) {
+      wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, {
+        room_id: snapshot.value.room_id,
+      });
     }
     showToast(env.message || '操作失败');
     return;
@@ -2064,6 +2084,19 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.MOVE_BROADCAST: {
       const bc = env.payload as MoveBroadcast;
+      const currentSnap = snapshot.value;
+      if (
+        currentSnap &&
+        currentSnap.room_id === bc.snapshot.room_id &&
+        (!currentSnap.match_id ||
+          !bc.snapshot.match_id ||
+          currentSnap.match_id === bc.snapshot.match_id) &&
+        currentSnap.state === RoomState.FINISHED &&
+        bc.snapshot.state !== RoomState.FINISHED
+      ) {
+        pendingOptimisticMove.value = null;
+        break;
+      }
       clearPvPRequestStates(bc.actor_uid === myUid.value);
       const movedPiece = bc.snapshot.pieces.find(
         (p) => p.row === bc.move.to.row && p.col === bc.move.to.col,
@@ -3693,23 +3726,45 @@ onMounted(() => {
       isUnlimitedGame.value
     ) {
       lastCountdownTickKey = '';
+      clockZeroSinceMs = 0;
+      lastClockWatchdogKey = '';
       return;
     }
+    let activeClockZero = false;
     if (snapshot.value.current_turn === Side.RED) {
       if (redStepLeftMs.value <= 0 || redTotalLeftMs.value <= 0) {
         lastCountdownTickKey = '';
-        return;
+        activeClockZero = true;
+      } else {
+        redStepLeftMs.value = Math.max(0, redStepLeftMs.value - elapsedMs);
+        redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - elapsedMs);
+        activeClockZero = redStepLeftMs.value <= 0 || redTotalLeftMs.value <= 0;
       }
-      redStepLeftMs.value = Math.max(0, redStepLeftMs.value - elapsedMs);
-      redTotalLeftMs.value = Math.max(0, redTotalLeftMs.value - elapsedMs);
     } else if (snapshot.value.current_turn === Side.BLACK) {
       if (blackStepLeftMs.value <= 0 || blackTotalLeftMs.value <= 0) {
         lastCountdownTickKey = '';
-        return;
+        activeClockZero = true;
+      } else {
+        blackStepLeftMs.value = Math.max(0, blackStepLeftMs.value - elapsedMs);
+        blackTotalLeftMs.value = Math.max(0, blackTotalLeftMs.value - elapsedMs);
+        activeClockZero = blackStepLeftMs.value <= 0 || blackTotalLeftMs.value <= 0;
       }
-      blackStepLeftMs.value = Math.max(0, blackStepLeftMs.value - elapsedMs);
-      blackTotalLeftMs.value = Math.max(0, blackTotalLeftMs.value - elapsedMs);
     }
+    if (activeClockZero) {
+      if (clockZeroSinceMs === 0) {
+        clockZeroSinceMs = now;
+      } else if (now - clockZeroSinceMs >= CLOCK_ZERO_WATCHDOG_MS) {
+        const stallKey = `${snapshot.value.room_id}:${snapshot.value.match_id}:${snapshot.value.move_count}:${snapshot.value.current_turn}`;
+        if (lastClockWatchdogKey !== stallKey && loggedIn.value && snapshot.value.room_id) {
+          lastClockWatchdogKey = stallKey;
+          wsClient.send(CmdId.ROOM_SNAPSHOT_REQ, {
+            room_id: snapshot.value.room_id,
+          });
+        }
+      }
+      return;
+    }
+    clockZeroSinceMs = 0;
     triggerLowTimeCountdownTick();
   }, CLOCK_POLL_MS);
 });

@@ -301,6 +301,23 @@ int main() {
 
       const xiangqi::MoveResult res = room->SubmitMove(uid, move);
       if (!res.ok) {
+        if (room->State() == xiangqi::RoomState::kFinished) {
+          const auto info = room->GetGameOverInfo();
+          write_json(Json{
+              {"type", "resp"},
+              {"req_id", req_id},
+              {"ok", false},
+              {"error", "game_already_over"},
+              {"game_over", true},
+              {"room_id", info.room_id},
+              {"match_id", info.match_id},
+              {"red_uid", info.red_uid},
+              {"black_uid", info.black_uid},
+              {"winner", static_cast<int>(info.winner)},
+              {"reason", static_cast<int>(info.reason)},
+          });
+          continue;
+        }
         send_err(res.error_message);
         continue;
       }
@@ -369,6 +386,23 @@ int main() {
       xiangqi::GameOverInfo info{};
       std::string reason;
       if (!room->Resign(uid, &info, &reason)) {
+        if (room->State() == xiangqi::RoomState::kFinished) {
+          const auto over = room->GetGameOverInfo();
+          write_json(Json{
+              {"type", "resp"},
+              {"req_id", req_id},
+              {"ok", false},
+              {"error", "game_already_over"},
+              {"game_over", true},
+              {"room_id", over.room_id},
+              {"match_id", over.match_id},
+              {"red_uid", over.red_uid},
+              {"black_uid", over.black_uid},
+              {"winner", static_cast<int>(over.winner)},
+              {"reason", static_cast<int>(over.reason)},
+          });
+          continue;
+        }
         send_err(reason);
         continue;
       }

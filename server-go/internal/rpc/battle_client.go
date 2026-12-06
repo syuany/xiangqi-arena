@@ -217,7 +217,29 @@ func DefaultBridgeBinary() string {
 // SubprocessBattleClient: 拉起 C++ battle_bridge 子进程并通过 JSON-Line 通信
 // ---------------------------------------------------------------------------
 
+// ErrBridgeClosed is returned when the battle_bridge subprocess exits unexpectedly.
 var ErrBridgeClosed = errors.New("battle bridge subprocess closed")
+
+// ErrGameAlreadyOver indicates the battle room has already reached a terminal state.
+var ErrGameAlreadyOver = errors.New("game already over")
+
+// GameAlreadyOverError wraps ErrGameAlreadyOver with the room's terminal
+// GameOverInfo so callers can reconcile settlement idempotently.
+type GameAlreadyOverError struct {
+	Info GameOverInfo
+}
+
+// Error implements the error interface.
+func (e *GameAlreadyOverError) Error() string {
+	return ErrGameAlreadyOver.Error()
+}
+
+// Unwrap allows errors.Is(err, ErrGameAlreadyOver) checks.
+func (e *GameAlreadyOverError) Unwrap() error {
+	return ErrGameAlreadyOver
+}
+
+const bridgeEventSendTimeout = 2 * time.Second
 
 type bridgeRawLine struct {
 	Type              string         `json:"type"`
@@ -351,6 +373,14 @@ func (c *SubprocessBattleClient) readLoop() {
 			select {
 			case c.eventsCh <- ev:
 			default:
+				timer := time.NewTimer(bridgeEventSendTimeout)
+				select {
+				case c.eventsCh <- ev:
+					if !timer.Stop() {
+						<-timer.C
+					}
+				case <-timer.C:
+				}
 			}
 		}
 	}
@@ -481,7 +511,7 @@ func (c *SubprocessBattleClient) SubmitMove(ctx context.Context, roomID string, 
 		"to_col":   move.To.Col,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapBridgeGameOverErr(resp, err)
 	}
 	return &MoveOutcome{
 		Revealed:          resp.Revealed,
@@ -518,7 +548,7 @@ func (c *SubprocessBattleClient) Resign(ctx context.Context, roomID string, uid 
 		"uid":     uid,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapBridgeGameOverErr(resp, err)
 	}
 	return &GameOverInfo{
 		RoomID:   resp.RoomID,
@@ -528,6 +558,25 @@ func (c *SubprocessBattleClient) Resign(ctx context.Context, roomID string, uid 
 		Winner:   resp.Winner,
 		Reason:   resp.Reason,
 	}, nil
+}
+
+func wrapBridgeGameOverErr(resp bridgeRawLine, err error) error {
+	if resp.GameOver || resp.Error == "game_already_over" || resp.Error == "game already over" {
+		if resp.RoomID != "" || resp.Winner != SideNone || resp.Reason != GameOverNone {
+			return &GameAlreadyOverError{
+				Info: GameOverInfo{
+					RoomID:   resp.RoomID,
+					MatchID:  resp.MatchID,
+					RedUID:   resp.RedUID,
+					BlackUID: resp.BlackUID,
+					Winner:   resp.Winner,
+					Reason:   resp.Reason,
+				},
+			}
+		}
+		return ErrGameAlreadyOver
+	}
+	return err
 }
 
 func (c *SubprocessBattleClient) UpdatePresence(ctx context.Context, roomID string, uid int64, online bool) error {

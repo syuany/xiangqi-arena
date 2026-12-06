@@ -3,12 +3,48 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"strings"
 	"time"
 
 	"xiangqi-arena/internal/rpc"
 )
+
+// reconcileFinishedRoom triggers idempotent GameOver settlement when a battle
+// RPC reports that roomID is already in a terminal state (e.g. a last-second
+// move or resign racing against a step/total timeout).
+func (s *Server) reconcileFinishedRoom(ctx context.Context, roomID string, viewerUID int64, info *rpc.GameOverInfo) bool {
+	var resolved rpc.GameOverInfo
+	hasInfo := false
+	if info != nil && (info.Winner != rpc.SideNone || info.Reason != rpc.GameOverNone) {
+		resolved = *info
+		hasInfo = true
+	} else if s.battle != nil {
+		if snap, err := s.battle.GetSnapshot(ctx, roomID, viewerUID); err == nil && snap != nil && snap.State == rpc.RoomStateFinished {
+			resolved = rpc.GameOverInfo{
+				RoomID:   roomID,
+				MatchID:  snap.MatchID,
+				RedUID:   snap.RedPlayer.UID,
+				BlackUID: snap.BlackPlayer.UID,
+				Winner:   snap.Winner,
+				Reason:   snap.GameOverReason,
+			}
+			hasInfo = true
+		}
+	}
+	if !hasInfo {
+		return false
+	}
+	if resolved.RoomID == "" {
+		resolved.RoomID = roomID
+	}
+	if resolved.RedUID == 0 && resolved.BlackUID == 0 {
+		resolved.RedUID, resolved.BlackUID = s.playersOfRoom(roomID)
+	}
+	s.emitGameOver(resolved)
+	return true
+}
 
 func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, payload []byte) error {
 	if sess.UID() == 0 {
@@ -26,10 +62,12 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		return nil
 	}
 	roomID := strings.TrimSpace(req.RoomID)
-	if binding := s.getRoomBinding(roomID); binding != nil && binding.phase != RoomPhasePlaying {
+	preBinding := s.getRoomBinding(roomID)
+	if preBinding != nil && preBinding.phase != RoomPhasePlaying {
 		s.sendError(sess, CmdMoveBroadcast, seq, ErrGameAlreadyOver, "game is not in playing state")
 		return nil
 	}
+	hadBinding := preBinding != nil
 	move := rpc.Move{From: req.From, To: req.To}
 
 	moveStart := time.Now()
@@ -40,8 +78,31 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 	}
 	s.observeMoveMetric(roomID, moveMode, time.Since(moveStart), err == nil)
 	if err != nil {
+		var overErr *rpc.GameAlreadyOverError
+		if errors.As(err, &overErr) {
+			s.reconcileFinishedRoom(ctx, roomID, sess.UID(), &overErr.Info)
+			s.sendError(sess, CmdMoveBroadcast, seq, ErrGameAlreadyOver, "game already over")
+			return nil
+		}
+		if errors.Is(err, rpc.ErrGameAlreadyOver) {
+			s.reconcileFinishedRoom(ctx, roomID, sess.UID(), nil)
+			s.sendError(sess, CmdMoveBroadcast, seq, ErrGameAlreadyOver, "game already over")
+			return nil
+		}
 		s.sendError(sess, CmdMoveBroadcast, seq, ErrIllegalMove, err.Error())
 		return nil
+	}
+
+	// Guard against a race where an async timeout finished/unbound the room
+	// while SubmitMove was in flight: never resurrect or broadcast PLAYING state.
+	if !outcome.GameOver {
+		curBinding := s.getRoomBinding(roomID)
+		if (hadBinding && curBinding == nil) || (curBinding != nil && curBinding.phase != RoomPhasePlaying) {
+			return nil
+		}
+		if preBinding != nil && curBinding != nil && preBinding.matchID != "" && curBinding.matchID != "" && preBinding.matchID != curBinding.matchID {
+			return nil
+		}
 	}
 
 	s.roomMu.Lock()
@@ -118,7 +179,18 @@ func (s *Server) handleResign(ctx context.Context, sess Session, seq uint64, pay
 
 	info, err := s.battle.Resign(ctx, roomID, sess.UID())
 	if err != nil {
-		s.sendError(sess, CmdGameOverNotify, seq, ErrIllegalMove, err.Error())
+		var overErr *rpc.GameAlreadyOverError
+		if errors.As(err, &overErr) {
+			s.reconcileFinishedRoom(ctx, roomID, sess.UID(), &overErr.Info)
+			return nil
+		}
+		if errors.Is(err, rpc.ErrGameAlreadyOver) {
+			if !s.reconcileFinishedRoom(ctx, roomID, sess.UID(), nil) {
+				s.sendError(sess, CmdGameOverNotify, seq, ErrGameAlreadyOver, "game already over")
+			}
+			return nil
+		}
+		s.sendError(sess, CmdGameOverNotify, seq, ErrInvalidParam, err.Error())
 		return nil
 	}
 	if info.RedUID == 0 && info.BlackUID == 0 {

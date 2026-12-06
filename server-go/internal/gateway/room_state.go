@@ -248,6 +248,9 @@ func (s *Server) updateRoomPlayers(roomID, matchID string, redUID, blackUID int6
 
 	if existing == nil {
 		existing = &roomBinding{phase: RoomPhasePlaying}
+	} else if existing.phase == RoomPhasePostGame || existing.phase == RoomPhaseClosed {
+		// Never resurrect a finished/postgame/closed room back into playing phase.
+		return
 	} else if !existing.requireReady {
 		existing.phase = RoomPhasePlaying
 	}

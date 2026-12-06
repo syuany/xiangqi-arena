@@ -9,6 +9,14 @@ namespace xiangqi {
 
 namespace {
 
+constexpr size_t kMaxPendingEvents = 4096;
+
+bool IsTimeoutGameOver(GameOverReason reason) {
+  return reason == GameOverReason::kStepTimeout ||
+         reason == GameOverReason::kTotalTimeout ||
+         reason == GameOverReason::kDisconnectTimeout;
+}
+
 xiangqi::common::Side ToProtoSide(Side s) {
   switch (s) {
     case Side::kRed:
@@ -102,13 +110,20 @@ BattleServiceImpl::BattleServiceImpl(RoomManager* room_manager)
 
 void BattleServiceImpl::EnqueueRoomEvent(const RoomEvent& event) {
   if (event.type != RoomEvent::Type::kGameOver) return;
-  if (event.reason != GameOverReason::kStepTimeout &&
-      event.reason != GameOverReason::kTotalTimeout &&
-      event.reason != GameOverReason::kDisconnectTimeout) {
+  if (!IsTimeoutGameOver(event.reason)) {
     return;
   }
   {
     std::lock_guard<std::mutex> lock(event_mu_);
+    for (const auto& existing : pending_events_) {
+      if (existing.room_id == event.room_id &&
+          existing.match_id == event.match_id) {
+        return;
+      }
+    }
+    if (pending_events_.size() >= kMaxPendingEvents) {
+      pending_events_.pop_front();
+    }
     pending_events_.push_back(event);
   }
   event_cv_.notify_one();
@@ -197,6 +212,18 @@ grpc::Status BattleServiceImpl::GetSnapshot(
   }
 
   const auto view = room->FullSnapshotFor(request->viewer_uid());
+  if (view.state == RoomState::kFinished &&
+      IsTimeoutGameOver(view.game_over_reason)) {
+    EnqueueRoomEvent(RoomEvent{
+        .type = RoomEvent::Type::kGameOver,
+        .room_id = view.room_id,
+        .match_id = view.match_id,
+        .red_uid = view.red_player.uid,
+        .black_uid = view.black_player.uid,
+        .winner = view.winner,
+        .reason = view.game_over_reason,
+    });
+  }
   response->set_code(xiangqi::common::ERR_OK);
   FillSnapshot(view, response->mutable_snapshot());
   return grpc::Status::OK;
@@ -220,6 +247,17 @@ grpc::Status BattleServiceImpl::SubmitMove(
   };
   const MoveResult res = room->SubmitMove(request->uid(), move);
   if (!res.ok) {
+    if (room->State() == RoomState::kFinished) {
+      const GameOverInfo info = room->GetGameOverInfo();
+      response->set_code(xiangqi::common::ERR_GAME_ALREADY_OVER);
+      response->set_message(res.error_message);
+      auto* go = response->mutable_game_over();
+      go->set_room_id(info.room_id);
+      go->set_match_id(info.match_id);
+      go->set_winner(ToProtoSide(info.winner));
+      go->set_reason(ToProtoGameOverReason(info.reason));
+      return grpc::Status::OK;
+    }
     response->set_code(xiangqi::common::ERR_ILLEGAL_MOVE);
     response->set_message(res.error_message);
     return grpc::Status::OK;
@@ -306,7 +344,17 @@ grpc::Status BattleServiceImpl::Resign(
   GameOverInfo info{};
   std::string reason;
   if (!room->Resign(request->uid(), &info, &reason)) {
-    response->set_code(xiangqi::common::ERR_GAME_ALREADY_OVER);
+    if (room->State() == RoomState::kFinished) {
+      const GameOverInfo over = room->GetGameOverInfo();
+      response->set_code(xiangqi::common::ERR_GAME_ALREADY_OVER);
+      auto* go = response->mutable_game_over();
+      go->set_room_id(over.room_id);
+      go->set_match_id(over.match_id);
+      go->set_winner(ToProtoSide(over.winner));
+      go->set_reason(ToProtoGameOverReason(over.reason));
+      return grpc::Status::OK;
+    }
+    response->set_code(xiangqi::common::ERR_INVALID_PARAM);
     return grpc::Status::OK;
   }
 
@@ -362,6 +410,10 @@ grpc::Status BattleServiceImpl::StreamRoomEvents(
     go->set_reason(ToProtoGameOverReason(ev.reason));
 
     if (!writer->Write(proto_ev)) {
+      std::lock_guard<std::mutex> lock(event_mu_);
+      if (pending_events_.size() < kMaxPendingEvents) {
+        pending_events_.push_front(ev);
+      }
       break;
     }
   }

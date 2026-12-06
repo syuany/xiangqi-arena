@@ -586,6 +586,16 @@ func (s *Server) handleRoomSnapshot(ctx context.Context, sess Session, seq uint6
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, err.Error())
 		return nil
 	}
+	if snap != nil && snap.State == rpc.RoomStateFinished && (binding == nil || binding.phase == RoomPhasePlaying) {
+		s.emitGameOver(rpc.GameOverInfo{
+			RoomID:   roomID,
+			MatchID:  snap.MatchID,
+			RedUID:   snap.RedPlayer.UID,
+			BlackUID: snap.BlackPlayer.UID,
+			Winner:   snap.Winner,
+			Reason:   snap.GameOverReason,
+		})
+	}
 	s.ensureRoomRuntime(snap)
 	binding = s.getRoomBinding(roomID)
 	if binding != nil && binding.requireReady && binding.phase == RoomPhaseWaiting {
