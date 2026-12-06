@@ -421,7 +421,8 @@ const {
   favoriteWallpapers,
   wallpaperLoading,
   wallpaperLoadingMore,
-  wallhavenHasMore,
+  bingTotal,
+  galleryHasMore,
   wallpaperError,
   wallpaperGalleryRef,
   isSwitchingRandomWallpaper,
@@ -4225,7 +4226,8 @@ onBeforeUnmount(() => {
       :wallhaven-sort="wallhavenSort"
       :loading="wallpaperLoading"
       :loading-more="wallpaperLoadingMore"
-      :has-more="wallhavenHasMore"
+      :has-more="galleryHasMore"
+      :bing-total="bingTotal"
       :error="wallpaperError"
       :items="galleryItems"
       :active-wallpaper="activeWallpaper"

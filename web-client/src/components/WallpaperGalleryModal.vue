@@ -22,6 +22,7 @@ defineProps<{
   loading: boolean;
   loadingMore: boolean;
   hasMore: boolean;
+  bingTotal?: number | null;
   error: string;
   items: readonly WallpaperItem[];
   activeWallpaper: WallpaperItem | null;
@@ -195,7 +196,9 @@ defineExpose({ resetScrollTop });
             <div v-else class="wp-topbar-hint">
               {{
                 tab === 'bing'
-                  ? '必应每日高清精选壁纸'
+                  ? bingTotal
+                    ? `必应每日高清精选壁纸（服务端每日自动归档，已收录 ${bingTotal} 张）`
+                    : '必应每日高清精选壁纸（服务端每日自动归档）'
                   : tab === 'favorites'
                     ? '我的收藏壁纸'
                     : '低饱和度宣纸与墨韵纯色渐变，专注对弈体验'
@@ -352,7 +355,7 @@ defineExpose({ resetScrollTop });
               </div>
 
               <div
-                v-if="tab === 'wallhaven' && loadingMore"
+                v-if="(tab === 'wallhaven' || tab === 'bing') && loadingMore"
                 class="wp-grid-footer"
               >
                 <span class="wp-loading-more-text">加载中…</span>
@@ -360,7 +363,7 @@ defineExpose({ resetScrollTop });
               <div
                 v-else-if="
                   items.length > 0 &&
-                  (tab !== 'wallhaven' || !hasMore)
+                  ((tab !== 'wallhaven' && tab !== 'bing') || !hasMore)
                 "
                 class="wp-grid-footer wp-end-divider"
               >

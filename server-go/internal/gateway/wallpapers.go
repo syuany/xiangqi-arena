@@ -11,6 +11,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,13 +23,21 @@ import (
 )
 
 const (
+	// BingArchiveFileName is the metadata-only JSON file stored under DATA_DIR
+	// that accumulates daily Bing wallpapers beyond Bing's ~16-day API window.
+	BingArchiveFileName = "bing_wallpapers.json"
+
 	defaultBingBaseURL          = "https://cn.bing.com"
 	defaultWallhavenBaseURL     = "https://wallhaven.cc"
 	defaultWallpaperTTL         = 15 * time.Minute
+	defaultBingRefreshInterval  = 6 * time.Hour
 	defaultUpstreamTimeout      = 8 * time.Second
 	maxUpstreamJSONBytes        = 2 << 20  // 2 MiB
 	maxDownloadImageBytes       = 15 << 20 // 15 MiB
 	maxWallhavenPage            = 20
+	bingPageSize                = 24
+	maxBingArchiveItems         = 3650 // ~10 years of daily Bing metadata
+	maxBingPage                 = (maxBingArchiveItems + bingPageSize - 1) / bingPageSize
 	maxDownloadRedirects        = 3
 	defaultImageCacheMaxEntries = 12
 	defaultImageCacheMaxBytes   = 32 << 20 // 32 MiB
@@ -122,6 +133,26 @@ func WithWallpaperImageCacheLimits(maxEntries int, maxBytes int64) WallpaperOpti
 	return func(h *WallpaperHandler) {
 		if maxEntries > 0 && maxBytes > 0 {
 			h.imageCache = newWallpaperImageLRU(maxEntries, maxBytes)
+		}
+	}
+}
+
+// WithWallpaperDataDir configures the server data directory used to persist the
+// metadata-only daily Bing wallpaper archive (DATA_DIR/bing_wallpapers.json).
+func WithWallpaperDataDir(dir string) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if trimmed := strings.TrimSpace(dir); trimmed != "" {
+			h.bingArchiveFile = filepath.Join(trimmed, BingArchiveFileName)
+		}
+	}
+}
+
+// WithBingArchiveFile sets an explicit path for the Bing wallpaper archive JSON
+// file (primarily for unit tests).
+func WithBingArchiveFile(path string) WallpaperOption {
+	return func(h *WallpaperHandler) {
+		if trimmed := strings.TrimSpace(path); trimmed != "" {
+			h.bingArchiveFile = trimmed
 		}
 	}
 }
@@ -222,6 +253,11 @@ type WallpaperHandler struct {
 	logger           *zap.Logger
 	nowFn            func() time.Time
 
+	bingArchiveFile string
+	bingArchiveMu   sync.RWMutex
+	bingPersistMu   sync.Mutex
+	bingArchive     []WallpaperItem
+
 	mu         sync.RWMutex
 	cache      map[string]wallpaperCacheEntry
 	imageCache *wallpaperImageLRU
@@ -247,7 +283,53 @@ func NewWallpaperHandler(opts ...WallpaperOption) *WallpaperHandler {
 			opt(h)
 		}
 	}
+	h.loadBingArchive()
 	return h
+}
+
+// StartBingArchiveRefresher starts a background goroutine that immediately
+// fetches Bing wallpapers once and then refreshes periodically until ctx is
+// cancelled, keeping the server-side daily archive up to date even on quiet days.
+// The returned stop function waits for the background goroutine to exit.
+func (h *WallpaperHandler) StartBingArchiveRefresher(ctx context.Context) func() {
+	refreshCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		h.refreshBingArchiveOnce(refreshCtx)
+		ticker := time.NewTicker(defaultBingRefreshInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-refreshCtx.Done():
+				return
+			case <-ticker.C:
+				h.refreshBingArchiveOnce(refreshCtx)
+			}
+		}
+	}()
+
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (h *WallpaperHandler) refreshBingArchiveOnce(ctx context.Context) {
+	reqCtx, cancel := context.WithTimeout(ctx, defaultUpstreamTimeout)
+	defer cancel()
+	items, err := h.fetchBingWallpapers(reqCtx)
+	if err != nil {
+		if ctx.Err() == nil {
+			h.logger.Warn("background bing archive refresh failed", zap.Error(err))
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	h.setCached("bing", items)
 }
 
 func newSafeDownloadClient() *http.Client {
@@ -381,10 +463,17 @@ func (h *WallpaperHandler) ServeWallpapers(w http.ResponseWriter, r *http.Reques
 	var (
 		cacheKey string
 		fetcher  func(context.Context) ([]WallpaperItem, error)
+		bingPage int
 	)
 
 	switch source {
 	case "bing":
+		var err error
+		bingPage, err = parseOptionalBingPage(r.URL.Query().Get("page"))
+		if err != nil {
+			writeWallpaperError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		cacheKey = "bing"
 		fetcher = h.fetchBingWallpapers
 	case "wallhaven":
@@ -412,23 +501,27 @@ func (h *WallpaperHandler) ServeWallpapers(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if cached, ok := h.getCached(cacheKey); ok {
-		writeWallpaperJSON(w, cached)
-		return
+	items, ok := h.getCached(cacheKey)
+	if !ok {
+		var err error
+		items, err = fetcher(r.Context())
+		if err != nil {
+			h.logger.Warn("wallpaper upstream fetch failed",
+				zap.String("source", source),
+				zap.String("cache_key", cacheKey),
+				zap.Error(err),
+			)
+			writeWallpaperError(w, http.StatusBadGateway, "upstream wallpaper service unavailable")
+			return
+		}
+		h.setCached(cacheKey, items)
 	}
 
-	items, err := fetcher(r.Context())
-	if err != nil {
-		h.logger.Warn("wallpaper upstream fetch failed",
-			zap.String("source", source),
-			zap.String("cache_key", cacheKey),
-			zap.Error(err),
-		)
-		writeWallpaperError(w, http.StatusBadGateway, "upstream wallpaper service unavailable")
+	if source == "bing" {
+		pageItems, hasMore := paginateWallpapers(items, bingPage, bingPageSize)
+		writeBingWallpaperJSON(w, pageItems, hasMore, len(items))
 		return
 	}
-
-	h.setCached(cacheKey, items)
 	writeWallpaperJSON(w, items)
 }
 
@@ -624,6 +717,159 @@ type bingImageEntry struct {
 	StartDate string `json:"startdate"`
 }
 
+type bingArchiveFilePayload struct {
+	Wallpapers []WallpaperItem `json:"wallpapers"`
+}
+
+func (h *WallpaperHandler) loadBingArchive() {
+	if h.bingArchiveFile == "" {
+		return
+	}
+	data, err := os.ReadFile(h.bingArchiveFile)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			h.logger.Warn("failed to read bing wallpaper archive",
+				zap.String("path", h.bingArchiveFile),
+				zap.Error(err),
+			)
+		}
+		return
+	}
+	var payload bingArchiveFilePayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		h.logger.Warn("failed to decode bing wallpaper archive",
+			zap.String("path", h.bingArchiveFile),
+			zap.Error(err),
+		)
+		return
+	}
+	merged := normalizeAndSortBingItems(payload.Wallpapers)
+	h.bingArchiveMu.Lock()
+	h.bingArchive = merged
+	h.bingArchiveMu.Unlock()
+}
+
+func (h *WallpaperHandler) getBingArchiveSnapshot() []WallpaperItem {
+	h.bingArchiveMu.RLock()
+	defer h.bingArchiveMu.RUnlock()
+	if len(h.bingArchive) == 0 {
+		return nil
+	}
+	out := make([]WallpaperItem, len(h.bingArchive))
+	copy(out, h.bingArchive)
+	return out
+}
+
+func (h *WallpaperHandler) mergeBingArchive(fresh []WallpaperItem) []WallpaperItem {
+	h.bingArchiveMu.Lock()
+	combined := make([]WallpaperItem, 0, len(fresh)+len(h.bingArchive))
+	// Place fresh items first so updated titles/URLs win over older archive entries.
+	combined = append(combined, fresh...)
+	combined = append(combined, h.bingArchive...)
+	merged := normalizeAndSortBingItems(combined)
+	changed := !wallpaperSlicesEqual(h.bingArchive, merged)
+	h.bingArchive = merged
+	archiveFile := h.bingArchiveFile
+	snapshot := make([]WallpaperItem, len(merged))
+	copy(snapshot, merged)
+	h.bingArchiveMu.Unlock()
+
+	if changed && archiveFile != "" {
+		h.bingPersistMu.Lock()
+		latest := h.getBingArchiveSnapshot()
+		if err := persistBingArchiveFile(archiveFile, latest); err != nil {
+			h.logger.Warn("failed to persist bing wallpaper archive",
+				zap.String("path", archiveFile),
+				zap.Error(err),
+			)
+		}
+		h.bingPersistMu.Unlock()
+	}
+	return snapshot
+}
+
+func normalizeAndSortBingItems(items []WallpaperItem) []WallpaperItem {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]WallpaperItem, 0, len(items))
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		fullURL := strings.TrimSpace(item.FullURL)
+		if id == "" || fullURL == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		thumbURL := strings.TrimSpace(item.ThumbURL)
+		if thumbURL == "" {
+			thumbURL = fullURL
+		}
+		title := strings.TrimSpace(item.Title)
+		if title == "" {
+			title = "必应每日壁纸"
+		}
+		out = append(out, WallpaperItem{
+			ID:       id,
+			Title:    title,
+			ThumbURL: thumbURL,
+			FullURL:  fullURL,
+			Source:   "bing",
+		})
+	}
+	// Bing IDs use "bing-YYYYMMDD", so descending lexicographical order places
+	// newest daily wallpapers first.
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > maxBingArchiveItems {
+		out = out[:maxBingArchiveItems]
+	}
+	return out
+}
+
+func wallpaperSlicesEqual(a, b []WallpaperItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func persistBingArchiveFile(path string, items []WallpaperItem) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create bing archive dir: %w", err)
+	}
+	encoded, err := json.MarshalIndent(bingArchiveFilePayload{Wallpapers: items}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode bing archive: %w", err)
+	}
+	tmpFile, err := os.CreateTemp(dir, ".bing_wallpapers_*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp bing archive: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(encoded); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("write temp bing archive: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temp bing archive: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename bing archive: %w", err)
+	}
+	return nil
+}
+
 func (h *WallpaperHandler) fetchBingWallpapers(ctx context.Context) ([]WallpaperItem, error) {
 	offsets := []int{0, 8}
 	items := make([]WallpaperItem, 0, 16)
@@ -635,6 +881,12 @@ func (h *WallpaperHandler) fetchBingWallpapers(ctx context.Context) ([]Wallpaper
 		body, err := h.fetchLimitedJSON(ctx, endpoint)
 		if err != nil {
 			if batchIdx == 0 {
+				if ctx.Err() == nil {
+					if archived := h.getBingArchiveSnapshot(); len(archived) > 0 {
+						h.logger.Warn("bing upstream failed; serving persisted archive fallback", zap.Error(err))
+						return archived, nil
+					}
+				}
 				return nil, fmt.Errorf("fetch bing wallpapers: %w", err)
 			}
 			h.logger.Warn("bing secondary batch fetch failed",
@@ -647,6 +899,10 @@ func (h *WallpaperHandler) fetchBingWallpapers(ctx context.Context) ([]Wallpaper
 		var parsed bingArchiveResponse
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			if batchIdx == 0 {
+				if archived := h.getBingArchiveSnapshot(); len(archived) > 0 {
+					h.logger.Warn("bing decode failed; serving persisted archive fallback", zap.Error(err))
+					return archived, nil
+				}
 				return nil, fmt.Errorf("decode bing response: %w", err)
 			}
 			h.logger.Warn("bing secondary batch decode failed",
@@ -691,7 +947,7 @@ func (h *WallpaperHandler) fetchBingWallpapers(ctx context.Context) ([]Wallpaper
 			})
 		}
 	}
-	return items, nil
+	return h.mergeBingArchive(items), nil
 }
 
 type wallhavenSearchResponse struct {
@@ -838,6 +1094,33 @@ func parseWallhavenPage(raw string) (int, error) {
 	return page, nil
 }
 
+func parseOptionalBingPage(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	page, err := strconv.Atoi(trimmed)
+	if err != nil || page < 1 || page > maxBingPage {
+		return 0, errors.New("invalid page")
+	}
+	return page, nil
+}
+
+func paginateWallpapers(items []WallpaperItem, page, pageSize int) ([]WallpaperItem, bool) {
+	if page <= 0 || pageSize <= 0 {
+		return items, false
+	}
+	start := (page - 1) * pageSize
+	if start >= len(items) {
+		return []WallpaperItem{}, false
+	}
+	end := start + pageSize
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[start:end], end < len(items)
+}
+
 func parseImageContentType(rawHeader string) (string, string, error) {
 	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(rawHeader))
 	if err != nil {
@@ -890,6 +1173,19 @@ func writeWallpaperJSON(w http.ResponseWriter, items []WallpaperItem) {
 	w.Header().Set("Cache-Control", "public, max-age=900")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"wallpapers": items,
+	})
+}
+
+func writeBingWallpaperJSON(w http.ResponseWriter, items []WallpaperItem, hasMore bool, total int) {
+	if items == nil {
+		items = []WallpaperItem{}
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=900")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"wallpapers": items,
+		"has_more":   hasMore,
+		"total":      total,
 	})
 }
 

@@ -1,6 +1,7 @@
 import { type Ref, computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { WallpaperGalleryTab } from '../components/WallpaperGalleryModal.vue';
 import {
+  BING_MIN_PAGE,
   SOLID_WALLPAPERS,
   WALLHAVEN_MAX_PAGE,
   WALLHAVEN_MIN_PAGE,
@@ -14,6 +15,7 @@ import {
   clearSavedWallpaper,
   decodeWallpaperImage,
   fetchRemoteWallpapers,
+  fetchRemoteWallpapersPage,
   formatProxiedCssImageUrl,
   isWallpaperFavorited,
   loadFavoriteWallpapers,
@@ -104,7 +106,10 @@ export function useWallpaper(deps: UseWallpaperDeps) {
   const wallhavenSort = ref<WallhavenSort>('toplist');
   const wallhavenPage = ref<number>(WALLHAVEN_MIN_PAGE);
   const wallhavenItems = ref<WallpaperItem[]>([]);
+  const bingPage = ref<number>(BING_MIN_PAGE);
   const bingItems = ref<WallpaperItem[]>([]);
+  const bingHasMore = ref(true);
+  const bingTotal = ref<number | null>(null);
   const favoriteWallpapers = ref<WallpaperItem[]>(loadFavoriteWallpapers());
   const wallpaperLoading = ref(false);
   const wallpaperLoadingMore = ref(false);
@@ -170,6 +175,11 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     if (wallpaperTab.value === 'bing') return bingItems.value;
     if (wallpaperTab.value === 'favorites') return favoriteWallpapers.value;
     return SOLID_WALLPAPERS;
+  });
+  const galleryHasMore = computed<boolean>(() => {
+    if (wallpaperTab.value === 'wallhaven') return wallhavenHasMore.value;
+    if (wallpaperTab.value === 'bing') return bingHasMore.value;
+    return false;
   });
 
   function handleToggleFavoriteWallpaper(item: WallpaperItem | null): void {
@@ -385,17 +395,21 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     if (wallpaperFetchController) {
       wallpaperFetchController.abort();
     }
-    if (source === 'wallhaven' && wallpaperAppendController) {
+    if (wallpaperAppendController) {
       wallpaperAppendController.abort();
       wallpaperAppendController = null;
       wallpaperLoadingMore.value = false;
+    }
+    if (source === 'bing' && forceRefresh) {
+      bingPage.value = BING_MIN_PAGE;
+      bingHasMore.value = true;
     }
     const controller = new AbortController();
     wallpaperFetchController = controller;
     wallpaperLoading.value = true;
     wallpaperError.value = '';
     try {
-      const items = await fetchRemoteWallpapers(
+      const pageResult = await fetchRemoteWallpapersPage(
         source,
         source === 'wallhaven'
           ? {
@@ -403,15 +417,20 @@ export function useWallpaper(deps: UseWallpaperDeps) {
               sort: wallhavenSort.value,
               page: wallhavenPage.value,
             }
-          : {},
+          : {
+              page: bingPage.value,
+            },
         controller.signal,
       );
+      const { items } = pageResult;
       if (source === 'wallhaven') {
         wallhavenItems.value = items;
         wallhavenHasMore.value =
           items.length > 0 && wallhavenPage.value < WALLHAVEN_MAX_PAGE;
       } else {
         bingItems.value = items;
+        bingHasMore.value = pageResult.hasMore && items.length > 0;
+        bingTotal.value = pageResult.total ?? items.length;
       }
       syncWallpaperWindowPool();
       if (items.length === 0) {
@@ -491,15 +510,76 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     }
   }
 
+  async function loadNextBingPage(): Promise<void> {
+    if (
+      wallpaperTab.value !== 'bing' ||
+      wallpaperLoading.value ||
+      wallpaperLoadingMore.value ||
+      !bingHasMore.value
+    ) {
+      return;
+    }
+    const nextPage = bingPage.value + 1;
+    if (wallpaperAppendController) {
+      wallpaperAppendController.abort();
+    }
+    const controller = new AbortController();
+    wallpaperAppendController = controller;
+    wallpaperLoadingMore.value = true;
+    try {
+      const pageResult = await fetchRemoteWallpapersPage(
+        'bing',
+        { page: nextPage },
+        controller.signal,
+      );
+      if (controller.signal.aborted || unmounted) {
+        return;
+      }
+      bingPage.value = nextPage;
+      if (pageResult.total !== null) {
+        bingTotal.value = pageResult.total;
+      }
+      if (pageResult.items.length === 0) {
+        bingHasMore.value = false;
+        return;
+      }
+      const existingIds = new Set(bingItems.value.map((item) => item.id));
+      const uniqueNew = pageResult.items.filter(
+        (item) => !existingIds.has(item.id),
+      );
+      if (uniqueNew.length > 0) {
+        bingItems.value = [...bingItems.value, ...uniqueNew];
+        wallpaperWindow.appendPool(uniqueNew);
+      }
+      bingHasMore.value = pageResult.hasMore && uniqueNew.length > 0;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      showToast('加载更多必应壁纸失败，请稍后重试');
+    } finally {
+      if (wallpaperAppendController === controller) {
+        wallpaperAppendController = null;
+        wallpaperLoadingMore.value = false;
+      }
+    }
+  }
+
   function handleWallpaperGridScroll(ev: Event): void {
-    if (wallpaperTab.value !== 'wallhaven') return;
+    if (wallpaperTab.value !== 'wallhaven' && wallpaperTab.value !== 'bing') {
+      return;
+    }
     const el = ev.target as HTMLElement | null;
     if (!el) return;
     if (
       el.scrollTop + el.clientHeight >=
       el.scrollHeight - WALLPAPER_INFINITE_SCROLL_THRESHOLD_PX
     ) {
-      void loadNextWallhavenPage();
+      if (wallpaperTab.value === 'wallhaven') {
+        void loadNextWallhavenPage();
+      } else {
+        void loadNextBingPage();
+      }
     }
   }
 
@@ -526,7 +606,7 @@ export function useWallpaper(deps: UseWallpaperDeps) {
   }
 
   function selectWallpaperTab(tab: WallpaperGalleryTab): void {
-    if (tab !== 'wallhaven' && wallpaperAppendController) {
+    if (wallpaperAppendController) {
       wallpaperAppendController.abort();
       wallpaperAppendController = null;
       wallpaperLoadingMore.value = false;
@@ -743,6 +823,8 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     wallpaperLoading,
     wallpaperLoadingMore,
     wallhavenHasMore,
+    bingTotal,
+    galleryHasMore,
     wallpaperError,
     wallpaperGalleryRef,
     isSwitchingRandomWallpaper,

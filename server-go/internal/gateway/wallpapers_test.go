@@ -2,12 +2,16 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -565,6 +569,240 @@ func TestWallpaperImageProxySSRFAndSVGRejection(t *testing.T) {
 		h.ServeWallpaperImage(rec, req)
 		if rec.Code != http.StatusBadGateway {
 			t.Errorf("image proxy %s: expected 502, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestWallpaperHandlerBingArchivePersistenceAndFallback(t *testing.T) {
+	archivePath := filepath.Join(t.TempDir(), BingArchiveFileName)
+
+	// Seed disk archive with an older historical item outside Bing's 16-day window.
+	seedPayload := bingArchiveFilePayload{
+		Wallpapers: []WallpaperItem{
+			{
+				ID:       "bing-20260101",
+				Title:    "元旦雪峰",
+				ThumbURL: "https://cn.bing.com/th?id=OHR.NewYear_ZH-CN0001_1920x1080.jpg",
+				FullURL:  "https://cn.bing.com/th?id=OHR.NewYear_ZH-CN0001_1920x1080.jpg",
+				Source:   "bing",
+			},
+		},
+	}
+	rawSeed, err := json.Marshal(seedPayload)
+	if err != nil {
+		t.Fatalf("marshal seed: %v", err)
+	}
+	if err := os.WriteFile(archivePath, rawSeed, 0o644); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+
+	var failUpstream atomic.Bool
+	bingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failUpstream.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("idx") == "0" {
+			_, _ = io.WriteString(w, `{
+				"images": [
+					{
+						"startdate": "20261206",
+						"url": "/th?id=OHR.WinterLake_ZH-CN1111_1920x1080.jpg",
+						"title": "冬湖静影"
+					}
+				]
+			}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"images":[]}`)
+	}))
+	defer bingServer.Close()
+
+	h1 := NewWallpaperHandler(
+		WithBingBaseURL(bingServer.URL),
+		WithWallpaperHTTPClient(bingServer.Client()),
+		WithBingArchiveFile(archivePath),
+	)
+
+	rec1 := httptest.NewRecorder()
+	h1.ServeWallpapers(rec1, httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=bing", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	var resp1 struct {
+		Wallpapers []WallpaperItem `json:"wallpapers"`
+		HasMore    bool            `json:"has_more"`
+		Total      int             `json:"total"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode resp1: %v", err)
+	}
+	if resp1.Total != 2 || len(resp1.Wallpapers) != 2 || resp1.HasMore {
+		t.Fatalf("expected 2 merged wallpapers with has_more=false, got total=%d len=%d has_more=%v",
+			resp1.Total, len(resp1.Wallpapers), resp1.HasMore)
+	}
+	if resp1.Wallpapers[0].ID != "bing-20261206" || resp1.Wallpapers[1].ID != "bing-20260101" {
+		t.Errorf("expected newest-first order, got %+v", resp1.Wallpapers)
+	}
+
+	// Simulate restart + upstream outage: a fresh handler must load persisted archive
+	// and fall back cleanly instead of returning 502.
+	failUpstream.Store(true)
+	h2 := NewWallpaperHandler(
+		WithBingBaseURL(bingServer.URL),
+		WithWallpaperHTTPClient(bingServer.Client()),
+		WithBingArchiveFile(archivePath),
+	)
+	rec2 := httptest.NewRecorder()
+	h2.ServeWallpapers(rec2, httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=bing", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 archive fallback on upstream failure, got %d", rec2.Code)
+	}
+	var resp2 struct {
+		Wallpapers []WallpaperItem `json:"wallpapers"`
+		Total      int             `json:"total"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode resp2: %v", err)
+	}
+	if resp2.Total != 2 || len(resp2.Wallpapers) != 2 {
+		t.Fatalf("expected 2 persisted wallpapers on fallback, got total=%d len=%d", resp2.Total, len(resp2.Wallpapers))
+	}
+}
+
+func TestWallpaperHandlerBingPaginationAndRefresher(t *testing.T) {
+	archivePath := filepath.Join(t.TempDir(), BingArchiveFileName)
+
+	// Seed 29 historical items so page 1 returns 24 (has_more=true),
+	// page 2 returns 6 (has_more=false) once 1 fresh item is merged (total=30).
+	seeded := make([]WallpaperItem, 0, 29)
+	for i := 1; i <= 29; i++ {
+		dateStr := fmt.Sprintf("202610%02d", i)
+		seeded = append(seeded, WallpaperItem{
+			ID:       "bing-" + dateStr,
+			Title:    "历史壁纸 " + dateStr,
+			ThumbURL: "https://cn.bing.com/th?id=OHR.Seed_" + dateStr + "_1920x1080.jpg",
+			FullURL:  "https://cn.bing.com/th?id=OHR.Seed_" + dateStr + "_1920x1080.jpg",
+			Source:   "bing",
+		})
+	}
+	rawSeed, err := json.Marshal(bingArchiveFilePayload{Wallpapers: seeded})
+	if err != nil {
+		t.Fatalf("marshal seed: %v", err)
+	}
+	if err := os.WriteFile(archivePath, rawSeed, 0o644); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+
+	var upstreamHits atomic.Int32
+	bingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("idx") == "0" {
+			_, _ = io.WriteString(w, `{
+				"images": [
+					{
+						"startdate": "20261206",
+						"url": "/th?id=OHR.Latest_ZH-CN_1920x1080.jpg",
+						"title": "今日最新"
+					}
+				]
+			}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"images":[]}`)
+	}))
+	defer bingServer.Close()
+
+	h := NewWallpaperHandler(
+		WithBingBaseURL(bingServer.URL),
+		WithWallpaperHTTPClient(bingServer.Client()),
+		WithBingArchiveFile(archivePath),
+	)
+
+	// Background refresher warms the cache cleanly and shuts down without race.
+	ctx, cancel := context.WithCancel(context.Background())
+	stopRefresher := h.StartBingArchiveRefresher(ctx)
+	cancel()
+	stopRefresher()
+
+	// Page 1: 24 items, has_more=true, total=30.
+	rec1 := httptest.NewRecorder()
+	h.ServeWallpapers(rec1, httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=bing&page=1", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("page 1: expected 200, got %d", rec1.Code)
+	}
+	var resp1 struct {
+		Wallpapers []WallpaperItem `json:"wallpapers"`
+		HasMore    bool            `json:"has_more"`
+		Total      int             `json:"total"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode page 1: %v", err)
+	}
+	if len(resp1.Wallpapers) != 24 || !resp1.HasMore || resp1.Total != 30 {
+		t.Fatalf("page 1: expected len=24 has_more=true total=30, got len=%d has_more=%v total=%d",
+			len(resp1.Wallpapers), resp1.HasMore, resp1.Total)
+	}
+	if resp1.Wallpapers[0].ID != "bing-20261206" {
+		t.Errorf("page 1: expected newest item first, got %q", resp1.Wallpapers[0].ID)
+	}
+
+	hitsAfterPage1 := upstreamHits.Load()
+
+	// Page 2: remaining 6 items, has_more=false, served from cache (zero extra upstream hits).
+	rec2 := httptest.NewRecorder()
+	h.ServeWallpapers(rec2, httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=bing&page=2", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("page 2: expected 200, got %d", rec2.Code)
+	}
+	var resp2 struct {
+		Wallpapers []WallpaperItem `json:"wallpapers"`
+		HasMore    bool            `json:"has_more"`
+		Total      int             `json:"total"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode page 2: %v", err)
+	}
+	if len(resp2.Wallpapers) != 6 || resp2.HasMore || resp2.Total != 30 {
+		t.Fatalf("page 2: expected len=6 has_more=false total=30, got len=%d has_more=%v total=%d",
+			len(resp2.Wallpapers), resp2.HasMore, resp2.Total)
+	}
+	if upstreamHits.Load() != hitsAfterPage1 {
+		t.Errorf("expected page 2 to reuse cached bing catalog, hits grew from %d to %d",
+			hitsAfterPage1, upstreamHits.Load())
+	}
+
+	// Out-of-range page returns empty slice with has_more=false.
+	rec3 := httptest.NewRecorder()
+	h.ServeWallpapers(rec3, httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=bing&page=3", nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("page 3: expected 200, got %d", rec3.Code)
+	}
+	var resp3 struct {
+		Wallpapers []WallpaperItem `json:"wallpapers"`
+		HasMore    bool            `json:"has_more"`
+	}
+	if err := json.Unmarshal(rec3.Body.Bytes(), &resp3); err != nil {
+		t.Fatalf("decode page 3: %v", err)
+	}
+	if len(resp3.Wallpapers) != 0 || resp3.HasMore {
+		t.Errorf("page 3: expected empty list and has_more=false, got len=%d has_more=%v",
+			len(resp3.Wallpapers), resp3.HasMore)
+	}
+
+	// Invalid bing page params must return 400.
+	for _, target := range []string{
+		"/api/wallpapers?source=bing&page=0",
+		"/api/wallpapers?source=bing&page=-1",
+		"/api/wallpapers?source=bing&page=abc",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeWallpapers(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s: expected 400, got %d", target, rec.Code)
 		}
 	}
 }

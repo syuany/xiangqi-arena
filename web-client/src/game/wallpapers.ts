@@ -36,6 +36,15 @@ export interface WallpaperWireItem {
 /** Wire DTO response returned by `GET /api/wallpapers`. */
 export interface WallpaperListResponse {
   readonly wallpapers: readonly WallpaperWireItem[];
+  readonly has_more?: boolean;
+  readonly total?: number;
+}
+
+/** Paginated result returned by `fetchRemoteWallpapersPage`. */
+export interface WallpaperPageResult {
+  readonly items: WallpaperItem[];
+  readonly hasMore: boolean;
+  readonly total: number | null;
 }
 
 /** Labeled filter option for Wallhaven categories and sort toggles. */
@@ -72,6 +81,12 @@ export const WALLHAVEN_MAX_PAGE = 20;
 
 /** Minimum page index supported by the Wallhaven gateway proxy. */
 export const WALLHAVEN_MIN_PAGE = 1;
+
+/** Minimum page index supported by the Bing archived wallpaper proxy. */
+export const BING_MIN_PAGE = 1;
+
+/** Page size returned by the Bing archived wallpaper proxy when paginated. */
+export const BING_PAGE_SIZE = 24;
 
 /** Number of upcoming wallpapers kept decoded ahead in the sliding window cache. */
 export const WALLPAPER_WINDOW_SIZE = 5;
@@ -391,13 +406,17 @@ export function pickRandomWallpaper(
 interface CachedWallpaperListEntry {
   readonly cachedAt: number;
   readonly items: readonly WallpaperItem[];
+  readonly hasMore?: boolean;
+  readonly total?: number | null;
 }
 
 function buildWallpaperListCacheKey(
   source: 'bing' | 'wallhaven',
   query: RemoteWallpaperQuery,
 ): string {
-  if (source === 'bing') return 'bing';
+  if (source === 'bing') {
+    return query.page !== undefined ? `bing:p${query.page}` : 'bing';
+  }
   const category = query.category ?? 'all';
   const sort = query.sort ?? 'toplist';
   const page = query.page ?? WALLHAVEN_MIN_PAGE;
@@ -407,7 +426,7 @@ function buildWallpaperListCacheKey(
 function readWallpaperListCache(
   cacheKey: string,
   expectedSource: 'bing' | 'wallhaven',
-): WallpaperItem[] | null {
+): WallpaperPageResult | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_WALLPAPER_LIST_CACHE_KEY);
     if (!raw) return null;
@@ -451,7 +470,13 @@ function readWallpaperListCache(
         cssBackground: '',
       });
     }
-    return validated.length > 0 ? validated : null;
+    if (validated.length === 0) return null;
+    const hasMore =
+      typeof record.hasMore === 'boolean'
+        ? record.hasMore
+        : expectedSource === 'wallhaven';
+    const total = typeof record.total === 'number' ? record.total : null;
+    return { items: validated, hasMore, total };
   } catch {
     return null;
   }
@@ -459,9 +484,9 @@ function readWallpaperListCache(
 
 function writeWallpaperListCache(
   cacheKey: string,
-  items: readonly WallpaperItem[],
+  result: WallpaperPageResult,
 ): void {
-  if (items.length === 0) return;
+  if (result.items.length === 0) return;
   try {
     const now = Date.now();
     const store: Record<string, CachedWallpaperListEntry> = {};
@@ -481,12 +506,20 @@ function writeWallpaperListCache(
             store[k] = {
               cachedAt: rec.cachedAt,
               items: rec.items as WallpaperItem[],
+              hasMore:
+                typeof rec.hasMore === 'boolean' ? rec.hasMore : undefined,
+              total: typeof rec.total === 'number' ? rec.total : undefined,
             };
           }
         }
       }
     }
-    store[cacheKey] = { cachedAt: now, items };
+    store[cacheKey] = {
+      cachedAt: now,
+      items: result.items,
+      hasMore: result.hasMore,
+      total: result.total,
+    };
 
     const keys = Object.keys(store);
     if (keys.length > WALLPAPER_LIST_CACHE_MAX_ENTRIES) {
@@ -510,15 +543,15 @@ function writeWallpaperListCache(
 }
 
 /**
- * Fetches normalized remote wallpapers (`bing` or `wallhaven`) through the Go
- * gateway in-memory JSON proxy, backed by a bounded 30-minute localStorage
- * cache for instant gallery loading across tab switches and page refreshes.
+ * Fetches a page of normalized remote wallpapers (`bing` or `wallhaven`) along
+ * with pagination metadata (`hasMore`, `total`) through the Go gateway proxy,
+ * backed by a bounded 30-minute localStorage cache.
  */
-export async function fetchRemoteWallpapers(
+export async function fetchRemoteWallpapersPage(
   source: 'bing' | 'wallhaven',
   query: RemoteWallpaperQuery = {},
   signal?: AbortSignal,
-): Promise<WallpaperItem[]> {
+): Promise<WallpaperPageResult> {
   const cacheKey = buildWallpaperListCacheKey(source, query);
   const cached = readWallpaperListCache(cacheKey, source);
   if (cached) {
@@ -530,6 +563,8 @@ export async function fetchRemoteWallpapers(
     if (query.category) params.set('category', query.category);
     if (query.sort) params.set('sort', query.sort);
     if (query.page !== undefined) params.set('page', String(query.page));
+  } else if (query.page !== undefined) {
+    params.set('page', String(query.page));
   }
 
   const resp = await fetch(`/api/wallpapers?${params.toString()}`, {
@@ -563,8 +598,36 @@ export async function fetchRemoteWallpapers(
       cssBackground: '',
     }));
 
-  writeWallpaperListCache(cacheKey, normalized);
-  return normalized;
+  const hasMore =
+    typeof data.has_more === 'boolean'
+      ? data.has_more
+      : source === 'wallhaven'
+        ? normalized.length > 0 &&
+          (query.page ?? WALLHAVEN_MIN_PAGE) < WALLHAVEN_MAX_PAGE
+        : normalized.length >= BING_PAGE_SIZE;
+  const total = typeof data.total === 'number' ? data.total : null;
+  const pageResult: WallpaperPageResult = {
+    items: normalized,
+    hasMore,
+    total,
+  };
+
+  writeWallpaperListCache(cacheKey, pageResult);
+  return pageResult;
+}
+
+/**
+ * Fetches normalized remote wallpapers (`bing` or `wallhaven`) through the Go
+ * gateway in-memory JSON proxy, backed by a bounded 30-minute localStorage
+ * cache for instant gallery loading across tab switches and page refreshes.
+ */
+export async function fetchRemoteWallpapers(
+  source: 'bing' | 'wallhaven',
+  query: RemoteWallpaperQuery = {},
+  signal?: AbortSignal,
+): Promise<WallpaperItem[]> {
+  const result = await fetchRemoteWallpapersPage(source, query, signal);
+  return result.items;
 }
 
 /**

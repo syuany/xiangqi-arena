@@ -120,7 +120,10 @@ func main() {
 	)
 	defer gwServer.Shutdown()
 
-	wallpaperHandler := gateway.NewWallpaperHandler(gateway.WithWallpaperLogger(logger))
+	wallpaperHandler := gateway.NewWallpaperHandler(
+		gateway.WithWallpaperLogger(logger),
+		gateway.WithWallpaperDataDir(cfg.DataDir),
+	)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", gwServer.ServeWS)
@@ -168,6 +171,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	stopBingRefresher := wallpaperHandler.StartBingArchiveRefresher(ctx)
+	defer stopBingRefresher()
 
 	aiTarget := "builtin-fallback"
 	if aiBackend != nil {
