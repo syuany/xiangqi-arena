@@ -1,11 +1,13 @@
 <script lang="ts">
 import type { PieceTypeValue, SideValue } from '../game/types';
 
+/** Single captured chess piece displayed in a player's HUD strip. */
 export interface CapturedItem {
   type: PieceTypeValue;
   wasHidden: boolean;
 }
 
+/** View model for the top or bottom player HUD bar. */
 export interface SeatBarData {
   side: SideValue;
   sideLabel: string;
@@ -38,8 +40,13 @@ defineProps<{
   seat: SeatBarData;
   keyPrefix: 'top' | 'bot';
   showClock: boolean;
+  clockClickable?: boolean;
   isFullscreen: boolean;
   hasBattleWallpaper: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: 'clock-click'): void;
 }>();
 
 function formatMs(ms: number): string {
@@ -158,7 +165,17 @@ function handleCapturedImageSrc(
         'is-urgent-time': seat.isUrgentLowTime,
       }"
     >
-      <span class="clock-text">
+      <button
+        v-if="clockClickable"
+        type="button"
+        class="clock-text clock-trigger"
+        title="点击调整局时与步时"
+        @click="emit('clock-click')"
+      >
+        {{ formatMs(seat.stepLeftMs) }} ·
+        {{ formatMs(seat.totalLeftMs) }}
+      </button>
+      <span v-else class="clock-text">
         {{ formatMs(seat.stepLeftMs) }} ·
         {{ formatMs(seat.totalLeftMs) }}
       </span>
@@ -301,6 +318,31 @@ function handleCapturedImageSrc(
 .clock-text {
   font-weight: 500;
   letter-spacing: 0.02em;
+}
+
+.clock-trigger {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+  text-shadow: inherit;
+  cursor: pointer;
+  transition: color 0.15s ease, opacity 0.15s ease;
+}
+
+.clock-trigger:hover {
+  color: var(--text-primary);
+}
+
+.clock-trigger:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 3px;
+  border-radius: 4px;
 }
 
 /* Fullscreen scaling */

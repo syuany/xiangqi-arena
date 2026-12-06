@@ -1,4 +1,5 @@
 <script lang="ts">
+/** Preset PVP match time-control configuration (total game time + per-step limit). */
 export interface PvpTimePreset {
   readonly id: string;
   readonly label: string;
@@ -11,6 +12,9 @@ export interface PvpTimePreset {
 <script setup lang="ts">
 import { type RoomLobbyNotify, Side, type SideValue } from '../game/types';
 
+const MS_PER_SECOND = 1000;
+const MS_PER_MINUTE = 60_000;
+
 defineProps<{
   section: 'board' | 'postgame';
   pveReadyStage?: 'none' | 'waiting' | 'stamped';
@@ -22,8 +26,8 @@ defineProps<{
   opponentPvpReady?: boolean;
   opponentPvpSeated?: boolean;
   myPvpReady: boolean;
-  isPvpHost: boolean;
-  presets: readonly PvpTimePreset[];
+  isPvpHost?: boolean;
+  presets?: readonly PvpTimePreset[];
   topSeatReady?: boolean;
   bottomSeatReady?: boolean;
   incomingDrawOffer?: boolean;
@@ -45,10 +49,16 @@ const emit = defineEmits<{
   (e: 'toggle-postgame-time-picker'): void;
 }>();
 
+function formatTotalMinutes(totalMs: number): number {
+  return Math.max(1, Math.round(totalMs / MS_PER_MINUTE));
+}
+
+function formatStepSeconds(stepMs: number): number {
+  return Math.max(1, Math.round(stepMs / MS_PER_SECOND));
+}
+
 function formatTimeControlLabel(totalMs: number, stepMs: number): string {
-  const totalMin = Math.max(1, Math.round(totalMs / 60_000));
-  const stepSec = Math.max(1, Math.round(stepMs / 1000));
-  return `局时 ${totalMin} 分钟 · 步时 ${stepSec} 秒`;
+  return `局时 ${formatTotalMinutes(totalMs)} 分钟 · 步时 ${formatStepSeconds(stepMs)} 秒`;
 }
 </script>
 
@@ -140,7 +150,7 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
           </Transition>
         </div>
 
-        <div class="pve-ready-card pvp-ready-card">
+        <div class="pvp-ready-card">
           <h3 class="pvp-ready-title">好友对战</h3>
 
           <div class="pvp-room-code-row">
@@ -155,39 +165,21 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
             </button>
           </div>
 
-          <div class="pvp-time-summary">
-            {{
-              formatTimeControlLabel(
-                pvpLobbyState.total_timeout_ms,
-                pvpLobbyState.step_timeout_ms,
-              )
-            }}
-          </div>
+          <div class="pvp-card-divider" aria-hidden="true" />
 
-          <div
-            v-if="isPvpHost"
-            class="pvp-preset-grid"
-            role="group"
-            aria-label="局时步时预设"
-          >
-            <button
-              v-for="preset in presets"
-              :key="preset.id"
-              type="button"
-              class="pvp-preset-chip"
-              :class="{
-                active:
-                  pvpLobbyState.total_timeout_ms === preset.totalMs &&
-                  pvpLobbyState.step_timeout_ms === preset.stepMs,
-              }"
-              @click="emit('select-preset', preset)"
-            >
-              <span>{{ preset.label }}</span>
-              <small>{{ preset.desc }}</small>
-            </button>
-          </div>
-          <div v-else class="pvp-guest-hint">
-            由房主调整局时与步时
+          <div class="pvp-time-rows">
+            <div class="pvp-time-row">
+              <span class="pvp-time-key">局时</span>
+              <span class="pvp-time-val">
+                {{ formatTotalMinutes(pvpLobbyState.total_timeout_ms) }} 分钟
+              </span>
+            </div>
+            <div class="pvp-time-row">
+              <span class="pvp-time-key">步时</span>
+              <span class="pvp-time-val">
+                {{ formatStepSeconds(pvpLobbyState.step_timeout_ms) }} 秒
+              </span>
+            </div>
           </div>
 
           <div v-if="!opponentPvpSeated" class="pvp-wait-hint">
@@ -569,19 +561,33 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
   opacity: 0;
 }
 
-/* Batch L/N: PVP Pre-Game Ready Overlay additions */
+/* Minimalist dark-obsidian glass PVP Pre-Game Ready Overlay */
 .pvp-ready-card {
-  width: min(94%, 440px);
-  padding: 16px 14px 14px;
-  gap: 10px;
+  width: min(86%, 340px);
+  padding: 24px 26px 22px;
+  box-sizing: border-box;
+  border-radius: 16px;
+  background: rgba(16, 18, 24, 0.86);
+  backdrop-filter: blur(20px) saturate(130%);
+  -webkit-backdrop-filter: blur(20px) saturate(130%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 20px 48px rgba(0, 0, 0, 0.46);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  color: #f3f1ec;
 }
 
 .pvp-ready-title {
   margin: 0;
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  color: #3a2414;
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: 0.24em;
+  text-indent: 0.24em;
+  color: #e8e4dc;
   line-height: 1.3;
   text-align: center;
 }
@@ -590,54 +596,108 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  margin: 2px 0;
+  gap: 10px;
 }
 
 .pvp-room-code-label {
   font-size: 12px;
-  color: #6b533b;
+  letter-spacing: 0.06em;
+  color: #9a9ea8;
 }
 
 .pvp-room-code-value {
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: 0.16em;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.2em;
   font-variant-numeric: tabular-nums;
-  color: #3a2414;
+  color: #f7f3ea;
 }
 
 .pvp-copy-btn {
   height: 24px;
-  padding: 0 9px;
+  padding: 0 10px;
   border-radius: 999px;
-  border: 1px solid rgba(139, 69, 45, 0.36);
-  background: rgba(196, 61, 47, 0.1);
-  color: #9b2c20;
+  border: 1px solid rgba(214, 184, 128, 0.34);
+  background: rgba(214, 184, 128, 0.12);
+  color: #e2c896;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
+  letter-spacing: 0.06em;
   cursor: pointer;
-  transition: background-color 0.14s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .pvp-copy-btn:hover {
-  background: rgba(196, 61, 47, 0.2);
+  background: rgba(214, 184, 128, 0.22);
+  border-color: rgba(214, 184, 128, 0.56);
 }
 
-.pvp-time-summary {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: #4f3824;
-  text-align: center;
-  margin-bottom: 2px;
-}
-
-.pvp-preset-grid {
+.pvp-card-divider {
   width: 100%;
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
-  margin-bottom: 2px;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.12) 20%,
+    rgba(255, 255, 255, 0.12) 80%,
+    transparent 100%
+  );
+}
+
+.pvp-time-rows {
+  width: 100%;
+  max-width: 210px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pvp-time-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 13.5px;
+  line-height: 1.4;
+}
+
+.pvp-time-key {
+  color: #9a9ea8;
+  letter-spacing: 0.12em;
+}
+
+.pvp-time-val {
+  color: #f3f1ec;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+}
+
+.pvp-wait-hint {
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  color: #8b909c;
+  text-align: center;
+  margin-top: 2px;
+}
+
+.pvp-ready-overlay .pve-ready-actions {
+  width: min(86%, 340px);
+}
+
+.pvp-ready-overlay .pve-ready-btn.start {
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: #f2efe9;
+  color: #14161b;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
+}
+
+.pvp-ready-overlay .pve-ready-btn.back {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(18, 20, 26, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #dcdfe6;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
 }
 
 .pvp-preset-chip {
@@ -649,9 +709,9 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
   min-width: 0;
   padding: 5px 2px;
   border-radius: 7px;
-  border: 1px solid rgba(112, 82, 54, 0.28);
-  background: rgba(255, 252, 245, 0.65);
-  color: #4b3522;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(24, 26, 32, 0.56);
+  color: #e4e5e7;
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
@@ -667,22 +727,14 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
 }
 
 .pvp-preset-chip:hover {
-  background: rgba(255, 252, 245, 0.92);
-  border-color: rgba(155, 44, 32, 0.45);
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(214, 184, 128, 0.45);
 }
 
 .pvp-preset-chip.active {
-  background: #b8372a;
-  border-color: #9b2c20;
-  color: #fffaf2;
-}
-
-.pvp-guest-hint,
-.pvp-wait-hint {
-  font-size: 11.5px;
-  color: #7c5e42;
-  text-align: center;
-  margin-top: 2px;
+  background: rgba(214, 184, 128, 0.22);
+  border-color: rgba(214, 184, 128, 0.72);
+  color: #f7e6c4;
 }
 
 /* Batch L/N: Borderless Non-blocking PVP Post-Game Rematch Bar */
@@ -892,11 +944,10 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
 
 @media (max-width: 480px) {
   .pvp-ready-card {
-    width: min(96%, 440px);
-    padding: 12px 8px 10px;
+    width: min(92%, 340px);
+    padding: 20px 18px 18px;
   }
 
-  .pvp-preset-grid,
   .pvp-postgame-presets {
     gap: 3px;
   }

@@ -376,6 +376,7 @@ const PVP_TIME_PRESETS: readonly TimeControlPreset[] = [
 const selectedPvpPresetId = ref<string>('10m-60s');
 const pvpLobbyState = ref<RoomLobbyNotify | null>(null);
 const showPostgameTimePicker = ref(false);
+const hudTimePickerOpen = ref(false);
 const roomDialogMode = ref<'create' | 'join' | null>(null);
 const LOW_TIME_WARN_SEC = 10;
 const LOW_TIME_URGENT_SEC = 5;
@@ -576,6 +577,9 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (leaveRoomConfirmOpen.value) {
       leaveRoomConfirmOpen.value = false;
     }
+    if (hudTimePickerOpen.value) {
+      hudTimePickerOpen.value = false;
+    }
     if (wallpaperContextMenu.value.open) {
       wallpaperContextMenu.value.open = false;
     }
@@ -685,6 +689,22 @@ const isPvPRoom = computed(() => {
 const isPvpHost = computed(
   () => Boolean(pvpLobbyState.value && pvpLobbyState.value.host_uid === myUid.value),
 );
+
+const canAdjustHudClock = computed(() =>
+  Boolean(
+    pvpLobbyState.value &&
+      (pvpLobbyState.value.phase === 'pregame' ||
+        pvpLobbyState.value.phase === 'postgame') &&
+      isPvpHost.value &&
+      !activeReplay.value,
+  ),
+);
+
+watch(canAdjustHudClock, (allowed) => {
+  if (!allowed) {
+    hudTimePickerOpen.value = false;
+  }
+});
 
 const myPvpReady = computed(() => {
   const lobby = pvpLobbyState.value;
@@ -2328,6 +2348,7 @@ function handleEnvelope(env: WsEnvelope): void {
         clearPvPRequestStates();
         pvpLobbyState.value = null;
         showPostgameTimePicker.value = false;
+        hudTimePickerOpen.value = false;
         snapshot.value = null;
         lastSettlement.value = null;
         roomMessages.value = [];
@@ -2338,10 +2359,25 @@ function handleEnvelope(env: WsEnvelope): void {
         currentView.value = 'home';
         break;
       }
+      const prevLobby = pvpLobbyState.value;
+      const timeControlChanged =
+        !prevLobby ||
+        prevLobby.total_timeout_ms !== notify.total_timeout_ms ||
+        prevLobby.step_timeout_ms !== notify.step_timeout_ms;
       pvpLobbyState.value = notify;
       if (notify.phase === 'playing') {
         showPostgameTimePicker.value = false;
+        hudTimePickerOpen.value = false;
         lastSettlement.value = null;
+      } else if (
+        (notify.phase === 'pregame' || timeControlChanged) &&
+        notify.total_timeout_ms > 0 &&
+        notify.step_timeout_ms > 0
+      ) {
+        redStepLeftMs.value = notify.step_timeout_ms;
+        blackStepLeftMs.value = notify.step_timeout_ms;
+        redTotalLeftMs.value = notify.total_timeout_ms;
+        blackTotalLeftMs.value = notify.total_timeout_ms;
       }
       const matchedPreset = PVP_TIME_PRESETS.find(
         (p) =>
@@ -2450,6 +2486,7 @@ function resetBoardAndMatchState(): void {
   pveReadyStage.value = 'none';
   pvpLobbyState.value = null;
   showPostgameTimePicker.value = false;
+  hudTimePickerOpen.value = false;
   lastCountdownTickKey = '';
   settlePendingRoomRestore();
   stopMatchTimer();
@@ -3349,6 +3386,7 @@ function handleTogglePvpReady(): void {
 
 function handleSelectPvpTimePreset(preset: TimeControlPreset): void {
   selectedPvpPresetId.value = preset.id;
+  hudTimePickerOpen.value = false;
   const lobby = pvpLobbyState.value;
   if (
     !lobby ||
@@ -3917,8 +3955,10 @@ onBeforeUnmount(() => {
             :seat="topSeat"
             key-prefix="top"
             :show-clock="Boolean(snapshot && topSeat.seated && !isUnlimitedGame)"
+            :clock-clickable="canAdjustHudClock"
             :is-fullscreen="isFullscreen"
             :has-battle-wallpaper="showBattleWallpaper"
+            @clock-click="hudTimePickerOpen = true"
           />
 
           <!-- Enlarged static-asset wooden Xiangqi/Jieqi canvas -->
@@ -3942,8 +3982,6 @@ onBeforeUnmount(() => {
               :opponent-pvp-ready="opponentPvpReady"
               :opponent-pvp-seated="opponentPvpSeated"
               :my-pvp-ready="myPvpReady"
-              :is-pvp-host="isPvpHost"
-              :presets="PVP_TIME_PRESETS"
               :top-seat-ready="topSeat.isReady"
               :bottom-seat-ready="bottomSeat.isReady"
               :incoming-draw-offer="Boolean(incomingDrawOffer)"
@@ -3952,7 +3990,6 @@ onBeforeUnmount(() => {
               @confirm-pve-ready="handleConfirmPvEReady"
               @cancel-pve-ready="handleCancelPvEReady"
               @copy-room-id="handleCopyRoomId"
-              @select-preset="handleSelectPvpTimePreset"
               @toggle-pvp-ready="handleTogglePvpReady"
               @leave-room="handleLeaveRoomClick"
               @reply-draw-offer="handleReplyDrawOffer"
@@ -3965,8 +4002,10 @@ onBeforeUnmount(() => {
             :seat="bottomSeat"
             key-prefix="bot"
             :show-clock="Boolean(snapshot && bottomSeat.seated && !isUnlimitedGame)"
+            :clock-clickable="canAdjustHudClock"
             :is-fullscreen="isFullscreen"
             :has-battle-wallpaper="showBattleWallpaper"
+            @clock-click="hudTimePickerOpen = true"
           />
 
           <!-- Non-blocking PVP Post-Game Rematch Bar (keeps final checkmate board visible) -->
@@ -4207,6 +4246,49 @@ onBeforeUnmount(() => {
       @update:board-opacity="updateBoardOpacity"
       @grid-scroll="handleWallpaperGridScroll"
     />
+
+    <!-- PVP time-control selector modal (triggered by HUD clock in non-playing PVP state) -->
+    <Transition name="modal-fade">
+      <div
+        v-if="hudTimePickerOpen && canAdjustHudClock && pvpLobbyState"
+        class="leave-confirm-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="调整局时与步时"
+        @click.self="hudTimePickerOpen = false"
+      >
+        <div class="hud-time-dialog">
+          <div class="hud-time-header">
+            <h3 class="hud-time-title">调整局时与步时</h3>
+            <button
+              class="hud-time-close"
+              type="button"
+              aria-label="关闭"
+              @click="hudTimePickerOpen = false"
+            >
+              ×
+            </button>
+          </div>
+          <div class="hud-time-grid" role="group" aria-label="局时步时预设">
+            <button
+              v-for="preset in PVP_TIME_PRESETS"
+              :key="`hud-${preset.id}`"
+              type="button"
+              class="hud-time-option"
+              :class="{
+                active:
+                  pvpLobbyState.total_timeout_ms === preset.totalMs &&
+                  pvpLobbyState.step_timeout_ms === preset.stepMs,
+              }"
+              @click="handleSelectPvpTimePreset(preset)"
+            >
+              <span class="hud-time-option-label">{{ preset.label }}</span>
+              <span class="hud-time-option-desc">{{ preset.desc }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
 
     <!-- Leave active PvE room confirmation dialog -->
     <Transition name="modal-fade">
@@ -4708,6 +4790,104 @@ button:active:not(:disabled) {
   justify-content: flex-end;
   gap: 10px;
   margin-top: 4px;
+}
+
+.hud-time-dialog {
+  width: min(360px, 92vw);
+  padding: 20px 22px 22px;
+  border-radius: 16px;
+  background: rgba(16, 18, 24, 0.92);
+  backdrop-filter: blur(20px) saturate(130%);
+  -webkit-backdrop-filter: blur(20px) saturate(130%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 22px 52px rgba(0, 0, 0, 0.52);
+  color: #f3f1ec;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hud-time-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.hud-time-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  color: #f3f1ec;
+}
+
+.hud-time-close {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9a9ea8;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.hud-time-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f3f1ec;
+}
+
+.hud-time-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hud-time-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e4e5e7;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.hud-time-option:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(214, 184, 128, 0.4);
+}
+
+.hud-time-option.active {
+  background: rgba(214, 184, 128, 0.16);
+  border-color: rgba(214, 184, 128, 0.64);
+  color: #f7e6c4;
+}
+
+.hud-time-option-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+}
+
+.hud-time-option-desc {
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: #9a9ea8;
+}
+
+.hud-time-option.active .hud-time-option-desc {
+  color: #e2c896;
 }
 
 .battle-wallpaper-scrim {
