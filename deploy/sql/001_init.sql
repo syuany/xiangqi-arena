@@ -1,5 +1,7 @@
 -- Xiangqi Arena 核心表结构初始化 (MySQL 8.0)
 
+SET NAMES utf8mb4;
+
 CREATE DATABASE IF NOT EXISTS xiangqi_arena
   DEFAULT CHARACTER SET utf8mb4
   DEFAULT COLLATE utf8mb4_unicode_ci;

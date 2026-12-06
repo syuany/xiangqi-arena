@@ -49,7 +49,7 @@ func LoadFromEnv() Config {
 		AIBackend:       getEnv("AI_BACKEND", "pikafish"),
 		PikafishBin:     getEnv("PIKAFISH_BIN", ""),
 		ReplayDir:       getEnv("REPLAY_DIR", ""),
-		MySQLDSN:        getEnv("MYSQL_DSN", "xiangqi:xiangqi_dev@tcp(127.0.0.1:3306)/xiangqi_arena?parseTime=true"),
+		MySQLDSN:        getEnv("MYSQL_DSN", "xiangqi:xiangqi_dev@tcp(127.0.0.1:3306)/xiangqi_arena?parseTime=true&charset=utf8mb4"),
 		RedisAddr:       getEnv("REDIS_ADDR", "127.0.0.1:6379"),
 		MetricsAddr:     getEnv("METRICS_ADDR", ""),
 		JWTSecret:       getEnv("JWT_SECRET", "dev-change-me-in-prod"),
