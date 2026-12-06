@@ -369,7 +369,8 @@ button:active:not(:disabled) {
 }
 
 .jieqi-friend-slot {
-  min-height: 58px;
+  height: 102px;
+  justify-content: flex-start;
 }
 
 .jieqi-room-input {
@@ -468,6 +469,7 @@ button:active:not(:disabled) {
 
 .jieqi-option-label {
   font-size: 11.5px;
+  line-height: 16px;
   font-weight: 500;
   color: var(--text-muted);
   letter-spacing: 0.04em;

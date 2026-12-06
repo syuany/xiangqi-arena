@@ -421,7 +421,6 @@ const {
   favoriteWallpapers,
   wallpaperLoading,
   wallpaperLoadingMore,
-  bingTotal,
   galleryHasMore,
   wallpaperError,
   wallpaperGalleryRef,
@@ -507,12 +506,14 @@ function toggleSidebar(): void {
   sidebarVisible.value = !sidebarVisible.value;
   if (!sidebarVisible.value) {
     activeDrawer.value = null;
+    roomDialogMode.value = null;
   }
 }
 
 function enterFullscreen(): void {
   isFullscreen.value = true;
   activeDrawer.value = null;
+  roomDialogMode.value = null;
   const el = document.documentElement;
   if (typeof el.requestFullscreen === 'function' && !document.fullscreenElement) {
     void el.requestFullscreen().catch(() => {
@@ -4125,10 +4126,10 @@ onBeforeUnmount(() => {
       @select="toggleDrawer"
     />
 
-    <!-- Compact centered floating dialogs ("小方框") for Create / Join Room -->
+    <!-- Compact popover beside the right sidebar for Create / Join Room -->
     <RoomDialogs
       v-model:join-room-id="joinRoomIdInput"
-      :mode="!isFullscreen ? roomDialogMode : null"
+      :mode="sidebarVisible && !isFullscreen ? roomDialogMode : null"
       :presets="PVP_TIME_PRESETS"
       :selected-preset-id="selectedPvpPresetId"
       :disabled="isMatching || isPreloadingAssets"
@@ -4233,7 +4234,6 @@ onBeforeUnmount(() => {
       :loading="wallpaperLoading"
       :loading-more="wallpaperLoadingMore"
       :has-more="galleryHasMore"
-      :bing-total="bingTotal"
       :error="wallpaperError"
       :items="galleryItems"
       :active-wallpaper="activeWallpaper"

@@ -109,7 +109,6 @@ export function useWallpaper(deps: UseWallpaperDeps) {
   const bingPage = ref<number>(BING_MIN_PAGE);
   const bingItems = ref<WallpaperItem[]>([]);
   const bingHasMore = ref(true);
-  const bingTotal = ref<number | null>(null);
   const favoriteWallpapers = ref<WallpaperItem[]>(loadFavoriteWallpapers());
   const wallpaperLoading = ref(false);
   const wallpaperLoadingMore = ref(false);
@@ -325,7 +324,6 @@ export function useWallpaper(deps: UseWallpaperDeps) {
         if (bingItems.value.length === 0 && items.length > 0) {
           bingItems.value = items;
           bingHasMore.value = bingPageResult.hasMore;
-          bingTotal.value = bingPageResult.total ?? items.length;
         }
       }
       const pool = getCombinedWallpaperPool();
@@ -458,7 +456,6 @@ export function useWallpaper(deps: UseWallpaperDeps) {
       } else {
         bingItems.value = items;
         bingHasMore.value = pageResult.hasMore && items.length > 0;
-        bingTotal.value = pageResult.total ?? items.length;
       }
       syncWallpaperWindowPool();
       if (items.length === 0) {
@@ -564,9 +561,6 @@ export function useWallpaper(deps: UseWallpaperDeps) {
         return;
       }
       bingPage.value = nextPage;
-      if (pageResult.total !== null) {
-        bingTotal.value = pageResult.total;
-      }
       if (pageResult.items.length === 0) {
         bingHasMore.value = false;
         return;
@@ -780,7 +774,7 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     if (
       target &&
       target.closest(
-        'canvas, button, input, textarea, select, a, .side-drawer, .wallpaper-modal-backdrop, .wallpaper-context-menu, .emoji-popover, .account-popover, .ai-skin-picker, .chat-popover',
+        'canvas, button, input, textarea, select, a, .side-drawer, .room-popover, .wallpaper-modal-backdrop, .wallpaper-context-menu, .emoji-popover, .account-popover, .ai-skin-picker, .chat-popover',
       )
     ) {
       return;
@@ -851,7 +845,6 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     wallpaperLoading,
     wallpaperLoadingMore,
     wallhavenHasMore,
-    bingTotal,
     galleryHasMore,
     wallpaperError,
     wallpaperGalleryRef,

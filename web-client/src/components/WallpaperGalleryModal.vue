@@ -23,7 +23,6 @@ defineProps<{
   loading: boolean;
   loadingMore: boolean;
   hasMore: boolean;
-  bingTotal?: number | null;
   error: string;
   items: readonly WallpaperItem[];
   activeWallpaper: WallpaperItem | null;
@@ -194,16 +193,11 @@ defineExpose({ resetScrollTop });
               </div>
             </div>
 
-            <div v-else class="wp-topbar-hint">
-              {{
-                tab === 'bing'
-                  ? bingTotal
-                    ? `必应每日高清精选壁纸（服务端每日自动归档，已收录 ${bingTotal} 张）`
-                    : '必应每日高清精选壁纸（服务端每日自动归档）'
-                  : tab === 'favorites'
-                    ? '我的收藏壁纸'
-                    : '低饱和度宣纸与墨韵纯色渐变，专注对弈体验'
-              }}
+            <div
+              v-else-if="tab === 'bing' || tab === 'favorites'"
+              class="wp-topbar-hint"
+            >
+              {{ tab === 'bing' ? '必应每日高清精选壁纸' : '我的收藏壁纸' }}
             </div>
 
             <button
@@ -628,6 +622,7 @@ button:active:not(:disabled) {
 }
 
 .wp-close-btn {
+  margin-left: auto;
   width: 30px;
   height: 30px;
   border: none;

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** Time-control preset option shown in the create-room sidebar popover. */
 export interface RoomDialogTimePreset {
   readonly id: string;
   readonly label: string;
@@ -23,95 +24,101 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <Transition name="modal-fade">
-    <div
+  <div
+    v-if="mode"
+    class="room-popover-backdrop"
+    aria-hidden="true"
+    @click="emit('close')"
+  />
+
+  <Transition name="popover-slide">
+    <aside
       v-if="mode"
-      class="room-dialog-backdrop"
+      :key="mode"
+      class="room-popover"
+      :class="`mode-${mode}`"
       role="dialog"
-      aria-modal="true"
+      aria-modal="false"
       :aria-label="mode === 'create' ? '创建好友房间' : '加入好友房间'"
-      @click.self="emit('close')"
     >
-      <div class="room-dialog-card">
-        <div class="room-dialog-header">
-          <span class="room-dialog-title">
-            {{ mode === 'create' ? '创建好友房间' : '加入好友房间' }}
-          </span>
+      <div class="room-popover-header">
+        <span class="room-popover-title">
+          {{ mode === 'create' ? '创建好友房间' : '加入好友房间' }}
+        </span>
+        <button
+          class="drawer-close"
+          type="button"
+          aria-label="关闭弹窗"
+          @click="emit('close')"
+        >
+          ×
+        </button>
+      </div>
+
+      <div v-if="mode === 'create'" class="room-popover-body">
+        <div class="room-popover-presets" role="group" aria-label="局时步时预设">
           <button
-            class="drawer-close"
+            v-for="preset in presets"
+            :key="`dlg-${preset.id}`"
             type="button"
-            aria-label="关闭弹窗"
-            @click="emit('close')"
+            class="room-popover-preset-btn"
+            :class="{ active: selectedPresetId === preset.id }"
+            @click="emit('update:selectedPresetId', preset.id)"
           >
-            ×
+            <span>{{ preset.label }}</span>
+            <small>{{ preset.desc }}</small>
           </button>
         </div>
-
-        <div v-if="mode === 'create'" class="room-dialog-body">
-          <div class="room-dialog-presets" role="group" aria-label="局时步时预设">
-            <button
-              v-for="preset in presets"
-              :key="`dlg-${preset.id}`"
-              type="button"
-              class="room-dialog-preset-btn"
-              :class="{ active: selectedPresetId === preset.id }"
-              @click="emit('update:selectedPresetId', preset.id)"
-            >
-              <span>{{ preset.label }}</span>
-              <small>{{ preset.desc }}</small>
-            </button>
-          </div>
-          <div class="room-dialog-actions">
-            <button
-              class="ghost-btn"
-              type="button"
-              @click="emit('close')"
-            >
-              取消
-            </button>
-            <button
-              class="solid-btn"
-              type="button"
-              :disabled="disabled"
-              @click="emit('create-room')"
-            >
-              创建房间
-            </button>
-          </div>
-        </div>
-
-        <div v-else class="room-dialog-body">
-          <p class="room-dialog-desc">
-            输入好友分享的 6 位数字房间号即可进入对局房间。
-          </p>
-          <input
-            v-model="joinRoomId"
-            class="field-input room-code-input"
-            inputmode="numeric"
-            maxlength="6"
-            placeholder="输入 6 位房间号"
-            @keyup.enter="emit('join-room')"
-          />
-          <div class="room-dialog-actions">
-            <button
-              class="ghost-btn"
-              type="button"
-              @click="emit('close')"
-            >
-              取消
-            </button>
-            <button
-              class="solid-btn"
-              type="button"
-              :disabled="disabled"
-              @click="emit('join-room')"
-            >
-              加入房间
-            </button>
-          </div>
+        <div class="room-popover-actions">
+          <button
+            class="ghost-btn"
+            type="button"
+            @click="emit('close')"
+          >
+            取消
+          </button>
+          <button
+            class="solid-btn"
+            type="button"
+            :disabled="disabled"
+            @click="emit('create-room')"
+          >
+            创建房间
+          </button>
         </div>
       </div>
-    </div>
+
+      <div v-else class="room-popover-body">
+        <p class="room-popover-desc">
+          输入好友分享的 6 位数字房间号即可入座。
+        </p>
+        <input
+          v-model="joinRoomId"
+          class="field-input room-code-input"
+          inputmode="numeric"
+          maxlength="6"
+          placeholder="输入 6 位房间号"
+          @keyup.enter="emit('join-room')"
+        />
+        <div class="room-popover-actions">
+          <button
+            class="ghost-btn"
+            type="button"
+            @click="emit('close')"
+          >
+            取消
+          </button>
+          <button
+            class="solid-btn"
+            type="button"
+            :disabled="disabled"
+            @click="emit('join-room')"
+          >
+            加入房间
+          </button>
+        </div>
+      </div>
+    </aside>
   </Transition>
 </template>
 
@@ -137,13 +144,13 @@ button:active:not(:disabled) {
 }
 
 .drawer-close {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   border: none;
   border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 18px;
+  font-size: 17px;
   line-height: 1;
   cursor: pointer;
 }
@@ -172,13 +179,13 @@ button:active:not(:disabled) {
 }
 
 .solid-btn {
-  height: 34px;
-  padding: 0 14px;
+  height: 30px;
+  padding: 0 12px;
   border-radius: 6px;
   border: none;
   background: var(--solid-bg);
   color: var(--solid-text);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -191,7 +198,7 @@ button:active:not(:disabled) {
 }
 
 .ghost-btn {
-  height: 28px;
+  height: 30px;
   padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
@@ -212,71 +219,81 @@ button:active:not(:disabled) {
   cursor: not-allowed;
 }
 
-.room-dialog-backdrop {
+/* Transparent click-outside layer seated beneath the right sidebar (z-index 30) */
+.room-popover-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 125;
-  background: rgba(8, 10, 14, 0.52);
-  backdrop-filter: blur(5px);
-  -webkit-backdrop-filter: blur(5px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
+  z-index: 24;
+  background: transparent;
 }
 
-.room-dialog-card {
-  width: min(356px, 92vw);
-  border-radius: 14px;
+/* Compact translucent glass popover anchored beside the right sidebar */
+.room-popover {
+  position: fixed;
+  right: 72px;
+  z-index: 28;
+  width: min(292px, calc(100vw - 92px));
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
+  border-radius: 12px;
   background: var(--bg-drawer);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 20px 54px rgba(0, 0, 0, 0.42);
+  border: 1px solid var(--border-subtle);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.28);
   color: var(--text-primary);
-  overflow: hidden;
 }
 
-.room-dialog-header {
+.room-popover.mode-create {
+  top: max(64px, calc(50% - 173px));
+}
+
+.room-popover.mode-join {
+  top: max(64px, calc(50% - 114px));
+}
+
+.room-popover-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px 10px;
+  padding: 10px 14px 9px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.room-dialog-title {
-  font-size: 14.5px;
+.room-popover-title {
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.02em;
 }
 
-.room-dialog-body {
-  padding: 14px 16px 16px;
+.room-popover-body {
+  padding: 12px 14px 13px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
-.room-dialog-desc {
+.room-popover-desc {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--text-secondary);
 }
 
-.room-dialog-presets {
+.room-popover-presets {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
-.room-dialog-preset-btn {
+.room-popover-preset-btn {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  padding: 7px 6px;
-  border-radius: 8px;
+  gap: 1px;
+  padding: 6px 4px;
+  border-radius: 7px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   color: var(--text-primary);
@@ -286,46 +303,70 @@ button:active:not(:disabled) {
   transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
-.room-dialog-preset-btn small {
-  font-size: 10.5px;
+.room-popover-preset-btn small {
+  font-size: 10px;
   font-weight: 400;
   color: var(--text-secondary);
 }
 
-.room-dialog-preset-btn:hover {
+.room-popover-preset-btn:hover {
   border-color: var(--border-strong);
   background: var(--bg-hover);
 }
 
-.room-dialog-preset-btn.active {
+.room-popover-preset-btn.active {
   border-color: var(--check-accent);
   background: rgba(201, 88, 79, 0.14);
 }
 
 .room-code-input {
   text-align: center;
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 600;
-  letter-spacing: 0.24em;
+  letter-spacing: 0.22em;
   font-variant-numeric: tabular-nums;
-  height: 44px;
+  height: 40px;
 }
 
-.room-dialog-actions {
+.room-popover-actions {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 2px;
 }
 
-.modal-fade-enter-active,
-.modal-fade-leave-active {
-  transition: opacity 0.16s ease;
+.popover-slide-enter-active,
+.popover-slide-leave-active {
+  transition: opacity 0.14s ease, transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.modal-fade-enter-from,
-.modal-fade-leave-to {
+.popover-slide-enter-from,
+.popover-slide-leave-to {
   opacity: 0;
+  transform: translateX(8px);
+}
+
+@media (max-width: 780px) {
+  .room-popover-backdrop {
+    z-index: 34;
+  }
+
+  .room-popover,
+  .room-popover.mode-create,
+  .room-popover.mode-join {
+    top: auto;
+    left: 50%;
+    right: auto;
+    bottom: 66px;
+    transform: translateX(-50%);
+    width: min(320px, calc(100vw - 24px));
+    z-index: 40;
+  }
+
+  .popover-slide-enter-from,
+  .popover-slide-leave-to {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
 }
 </style>
