@@ -1,34 +1,30 @@
-# Xiangqi Arena 6 周开发与 Linux 压测路线图
+# Xiangqi Arena 里程碑与路线图
 
-## Week 1 ~ 2：核心主干跑通（MVP）
-- [x] 在 Linux 环境（Ubuntu 24.04）跑通 `./scripts/gen_proto.sh`（`make proto`）生成 Go/C++ 桩代码并验证 `-DENABLE_GRPC=ON` 编译
-- [x] 实现 `server-cpp/engine/src/jieqi_logic.cc`：密码学洗牌（Linux `getrandom(2)` / 跨平台回退）、暗子初位走法（按所在位置兵种走子）、翻子后按真实身份走子、送将拦截、将军/将死/困毙判定、Fog-of-War 快照脱敏
-- [x] 补全 `server-cpp/tests/jieqi_logic_test.cc` 与 `room_manager_test.cc` 单元测试并在 Linux 下通过 ASan + UBSan 零内存错误校验
-- [x] 实现 `server-cpp/battle` 房间状态机（`WAITING/PLAYING/FINISHED`、30s 步时与 60s 掉线定时器）、gRPC `BattleServiceImpl`（`CreateRoom / GetSnapshot / SubmitMove / Resign / UpdatePresence / StreamRoomEvents`）与跨平台 JSON-Line `battle_bridge`
-- [x] 实现 `server-go/cmd/gateway` WebSocket 接入、心跳、顶号踢人、断线重连快照恢复以及 `SubprocessBattleClient` / `GRPCBattleClient` (`-tags grpcproto`) 双后端转发（当前 WS 采用 JSON Envelope，后续可按需切二进制 Protobuf Envelope）
-- [x] 实现 `web-client` 9x10 Canvas 棋盘（九宫斜线、楚河汉界、明暗子、选中高亮、上一步轨迹）与双人开房实时对战，端到端验证暗子严格脱敏为 `kHidden` 不会泄露
+## 已完成里程碑
 
-## Week 3：核心业务闭环与高可用边界
-- [x] `server-cpp/common/include/xiangqi/common/timing_wheel.h` 落地 Linux `epoll` + `timerfd` 时间轮压测与集成（`timing_wheel_test` 覆盖单圈/多圈/并发压测与 `RoomManager` 步时/断线超时判负，Linux Debug + ASan/UBSan + gRPC 全通过）
-- [x] `server-go/internal/gateway` 完善心跳超时检测、顶号踢人 (`KickOutNotify`)、JWT 令牌鉴权与断线重连拉取全量快照、断线自动退队列（防幽灵匹配）、`match_id` 幂等 ELO 结算与防透视拟人化兜底 Bot 对弈
-- [x] `server-go/internal/match` & `cmd/match` 实现标准 ELO 积分/段位计算 + 分模式动态扩圈匹配队列（0~5s `±50` / 5~10s `±150` / >10s `±300` + 超时拟人化 Bot 兜底）
-- [x] `server-go/internal/lobby` & `cmd/lobby` 实现 HS256 JWT 鉴权、`UserStore`、世界/房间即时聊天（`MemoryChatBroker` + `RedisChatBroker` Pub/Sub、限流与敏感词脱敏）与 ELO 排行榜（`MemoryLeaderboard` + `RedisLeaderboard` ZSET），并同步补齐 H5 完整匹配/聊天/排行榜/结算 UI
+### 1. C++20 规则引擎与 Linux 战斗服 (`server-cpp/`)
+- [x] `JieqiLogic` 权威揭棋规则：密码学洗牌（`getrandom(2)` / 跨平台回退）、暗子初位走法、翻子后按真实身份走子、送将拦截、将军/将死/困毙判定、Fog-of-War 快照脱敏
+- [x] `server-cpp/common` 分层时间轮（Linux `epoll` + `timerfd`），统一管理步时、总局时与掉线超时判负
+- [x] `battle_server` gRPC 服务（`CreateRoom / GetSnapshot / SubmitMove / Resign / UpdatePresence / StreamRoomEvents`）与跨平台 JSON-Line `battle_bridge`
+- [x] `jieqi_logic_test`、`room_manager_test`、`timing_wheel_test` 全量 GTest 单元测试并通过 ASan + UBSan 校验
 
-## Week 4：商城并发安全 + C++ 揭棋 AI
-- [x] `server-go/cmd/shop` 实现皮肤商城、积分流水、Redis 分布式锁 + MySQL 乐观条件更新 + 唯一订单幂等、换肤缓存生效
-- [x] 实现对局结算幂等落库与积分增减
-- [x] 实现 `server-cpp/ai` 揭棋 AI 引擎（Zobrist 哈希置换表 + Alpha-Beta 暗子期望估值 / 多线程 Determinized 信息集搜索 + gRPC `ChessAIService`）
-- [x] 接入人机对战（入门/进阶/大师三档难度）与匹配超时 AI 机器人兜底（模拟 1~2s 思考延迟）及 H5 商城多皮肤渲染
+### 2. Go 统一接入与业务网关 (`server-go/`)
+- [x] `cmd/gateway` 统一网关：WebSocket 长连接、心跳保活、顶号踢人 (`KickOutNotify`)、断线重连全量快照恢复、静态 H5 资源分层缓存托管
+- [x] 账号与游客系统：注册/登录/图形验证码、游客原地升级、HS256 JWT 鉴权、7 天未活跃游客自动清理
+- [x] 匹配与对局：ELO 动态扩圈匹配池、好友建房（含准备/改时控/再来一局）、悔棋/求和协商、房间与世界聊天、ELO 排行榜
+- [x] 商城与背包：MySQL 8 + Redis 7 持久化与缓存、分布式锁 + 条件更新防负积分、幂等订单、棋盘/棋子多套皮肤、改名卡消耗品与隐藏礼品码审计
+- [x] AI 与复盘：UCI 对接开源 **PikaJieQi**（入门/进阶/大师、对局提示、只读复盘局面分析）、对局落盘记录与 REST 复盘导出
+- [x] 壁纸代理：Wallhaven / Bing 代理、SSRF 防护、有界内存 LRU 图片缓存、必应每日元数据自动归档 (`DATA_DIR/bing_wallpapers.json`) 与分页查询
 
-## Week 5：多棋类扩展 + 大模型复盘
-- [ ] 实现 `XiangqiLogic`（复用揭棋明子走法规则），前端增加「揭棋 / 象棋」模式切换
-- [ ] （可选）实现 `BanqiLogic`（翻翻棋）
-- [ ] `server-go/cmd/lobby` 接入 Redis Stream 异步任务队列，结合 C++ AI 胜率分析 + 大模型 API 生成对局复盘报告
+### 3. H5 前端与工程化 (`web-client/`)
+- [x] Vue 3 + TypeScript + Canvas 9×10 棋盘（多套皮肤渲染、音效、轨迹高亮、吃子池、移动端响应式适配）
+- [x] iTab 风格对局室壁纸库（Wallhaven / 必应归档分页 / 纯色 / 我的收藏、滑动窗口预解码、棋盘透明度调节、右键菜单）
+- [x] Google 代码规范落地（`docs/STYLE_ADOPTION.md`、`make fmt`、`make lint`）与 Prometheus 指标暴露（`/metrics`）
 
-## Week 6：Linux 压测、性能剖析与上线部署
-- [ ] 完善 `server-go/tools/loadtest`，模拟 1000~2000 并发 WebSocket 机器人（登录 -> 匹配 -> 对局 -> 聊天 -> 结算）
-- [ ] 记录并优化关键指标：最大并发房间数、QPS、P99 落子延迟
-- [ ] 使用 `perf record` + FlameGraph 分析 C++ Battle & AI 热点函数并记录优化前后对比
-- [ ] 使用 Go `pprof` 排查 Gateway Goroutine 泄漏与 GC 停顿
-- [ ] 使用 Valgrind / ASan 验证 C++ 房间销毁零内存泄漏
-- [ ] 在 Linux 云服务器应用 `deploy/linux/sysctl-tuning.conf`，通过 Docker Compose + Nginx(HTTPS/WSS) + Prometheus/Grafana 部署上线
+---
+
+## 后续规划
+
+- [ ] **多棋类扩展**：实现 `XiangqiLogic`（标准象棋）与 `BanqiLogic`（翻翻棋），前端增加模式切换入口
+- [ ] **压测与性能剖析**：完善 `server-go/tools/loadtest` 并发机器人压测，结合 `perf` + FlameGraph（C++）与 `pprof`（Go）输出延迟与内存优化报告
+- [ ] **生产安全加固**：配置 Nginx HTTPS/WSS 反向代理、严格 WebSocket Origin 校验与 Grafana 告警面板

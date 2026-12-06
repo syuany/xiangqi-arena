@@ -33,10 +33,18 @@ make build-go && make build-cpp
 cd web-client && npm install && npm run dev
 ```
 
+## 文档导航
+
+- [系统架构设计](docs/ARCHITECTURE.md)
+- [运维与手动维护指南](docs/MAINTENANCE.md)
+- [里程碑与路线图](docs/ROADMAP.md)
+- [Google 代码规范落地指南](docs/STYLE_ADOPTION.md)
+- [开源项目致谢与技术选型](docs/OPEN_SOURCE_REFERENCES.md)
+
 ## 开源致谢
 
 - **AI 引擎**：[Pikafish](https://github.com/official-pikafish/Pikafish) / PikaJieQi（GPL-3.0）
 - **棋类音效**：[lichess-org/lila](https://github.com/lichess-org/lila/tree/master/public/sound)
-- **壁纸来源**：Bing 每日壁纸、Wallhaven、Unsplash
+- **壁纸来源**：Bing 每日壁纸、Wallhaven
 - **代码规范**：[Google Style Guides](https://github.com/google/styleguide)（CC-BY-3.0）
 - **基础框架**：Vue 3、TypeScript、Vite、Go、gRPC、Protobuf、Prometheus
