@@ -3590,6 +3590,12 @@ watch(perspective, () => {
   redrawBoard();
 });
 
+watch(isBattleView, (inBattle) => {
+  if (inBattle) {
+    void nextTick(() => redrawBoard());
+  }
+});
+
 watch(isInPlayingMatch, (playing, wasPlaying) => {
   if (wasPlaying && !playing && updateAvailable.value) {
     // Match just ended: re-surface the update banner as ready to apply.

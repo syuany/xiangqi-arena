@@ -32,6 +32,7 @@ const (
 	defaultWallpaperTTL         = 15 * time.Minute
 	defaultBingRefreshInterval  = 6 * time.Hour
 	defaultUpstreamTimeout      = 8 * time.Second
+	defaultImageFetchTimeout    = 20 * time.Second
 	maxUpstreamJSONBytes        = 2 << 20  // 2 MiB
 	maxDownloadImageBytes       = 15 << 20 // 15 MiB
 	maxWallhavenPage            = 20
@@ -168,6 +169,18 @@ type cachedWallpaperImage struct {
 	data        []byte
 }
 
+type imageFetchResult struct {
+	statusCode  int
+	contentType string
+	data        []byte
+	errMsg      string
+}
+
+type inflightImageFetch struct {
+	done chan struct{}
+	res  imageFetchResult
+}
+
 type wallpaperImageLRU struct {
 	mu         sync.Mutex
 	maxEntries int
@@ -258,9 +271,11 @@ type WallpaperHandler struct {
 	bingPersistMu   sync.Mutex
 	bingArchive     []WallpaperItem
 
-	mu         sync.RWMutex
-	cache      map[string]wallpaperCacheEntry
-	imageCache *wallpaperImageLRU
+	mu             sync.RWMutex
+	cache          map[string]wallpaperCacheEntry
+	imageCache     *wallpaperImageLRU
+	inflightMu     sync.Mutex
+	inflightImages map[string]*inflightImageFetch
 }
 
 // NewWallpaperHandler creates a WallpaperHandler with safe production defaults.
@@ -277,6 +292,7 @@ func NewWallpaperHandler(opts ...WallpaperOption) *WallpaperHandler {
 		nowFn:          time.Now,
 		cache:          make(map[string]wallpaperCacheEntry),
 		imageCache:     newWallpaperImageLRU(defaultImageCacheMaxEntries, defaultImageCacheMaxBytes),
+		inflightImages: make(map[string]*inflightImageFetch),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -610,10 +626,53 @@ func (h *WallpaperHandler) ServeWallpaperImage(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cacheKey, nil)
-	if err != nil {
-		writeWallpaperError(w, http.StatusBadRequest, "invalid image request")
+	h.inflightMu.Lock()
+	if contentType, cachedData, ok := h.imageCache.get(cacheKey); ok {
+		h.inflightMu.Unlock()
+		writeCachedWallpaperImage(w, contentType, cachedData)
 		return
+	}
+	flight, joining := h.inflightImages[cacheKey]
+	if !joining {
+		flight = &inflightImageFetch{done: make(chan struct{})}
+		h.inflightImages[cacheKey] = flight
+	}
+	h.inflightMu.Unlock()
+
+	if !joining {
+		go func() {
+			defer func() {
+				h.inflightMu.Lock()
+				delete(h.inflightImages, cacheKey)
+				h.inflightMu.Unlock()
+				close(flight.done)
+			}()
+			flight.res = h.fetchAndCacheWallpaperImage(targetURL)
+		}()
+	}
+
+	select {
+	case <-flight.done:
+		if flight.res.statusCode != http.StatusOK {
+			writeWallpaperError(w, flight.res.statusCode, flight.res.errMsg)
+			return
+		}
+		writeCachedWallpaperImage(w, flight.res.contentType, flight.res.data)
+	case <-r.Context().Done():
+		// Client disconnected while the detached upstream fetch continues
+		// in the background to populate the LRU cache for subsequent retries.
+		return
+	}
+}
+
+func (h *WallpaperHandler) fetchAndCacheWallpaperImage(targetURL *url.URL) imageFetchResult {
+	fetchCtx, cancel := context.WithTimeout(context.Background(), defaultImageFetchTimeout)
+	defer cancel()
+
+	cacheKey := targetURL.String()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, cacheKey, nil)
+	if err != nil {
+		return imageFetchResult{statusCode: http.StatusBadRequest, errMsg: "invalid image request"}
 	}
 	req.Header.Set("User-Agent", "XiangqiArena-Gateway/1.0")
 	req.Header.Set("Accept", "image/*")
@@ -621,32 +680,27 @@ func (h *WallpaperHandler) ServeWallpaperImage(w http.ResponseWriter, r *http.Re
 	resp, err := h.downloadClient.Do(req)
 	if err != nil {
 		if errors.Is(err, errDisallowedRedirectTarget) || errors.Is(err, errInvalidDownloadURL) || errors.Is(err, errDisallowedIPAddress) {
-			writeWallpaperError(w, http.StatusBadRequest, "disallowed image target")
-			return
+			return imageFetchResult{statusCode: http.StatusBadRequest, errMsg: "disallowed image target"}
 		}
 		h.logger.Warn("wallpaper image upstream error",
 			zap.String("host", targetURL.Hostname()),
 			zap.Error(err),
 		)
-		writeWallpaperError(w, http.StatusBadGateway, "failed to fetch wallpaper")
-		return
+		return imageFetchResult{statusCode: http.StatusBadGateway, errMsg: "failed to fetch wallpaper"}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		writeWallpaperError(w, http.StatusBadGateway, "upstream returned non-200 status")
-		return
+		return imageFetchResult{statusCode: http.StatusBadGateway, errMsg: "upstream returned non-200 status"}
 	}
 
 	if resp.ContentLength > maxDownloadImageBytes {
-		writeWallpaperError(w, http.StatusRequestEntityTooLarge, "wallpaper exceeds size limit")
-		return
+		return imageFetchResult{statusCode: http.StatusRequestEntityTooLarge, errMsg: "wallpaper exceeds size limit"}
 	}
 
 	contentType, _, err := parseImageContentType(resp.Header.Get("Content-Type"))
 	if err != nil {
-		writeWallpaperError(w, http.StatusBadGateway, err.Error())
-		return
+		return imageFetchResult{statusCode: http.StatusBadGateway, errMsg: err.Error()}
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadImageBytes+1))
@@ -655,16 +709,18 @@ func (h *WallpaperHandler) ServeWallpaperImage(w http.ResponseWriter, r *http.Re
 			zap.String("host", targetURL.Hostname()),
 			zap.Error(err),
 		)
-		writeWallpaperError(w, http.StatusBadGateway, "failed to read wallpaper")
-		return
+		return imageFetchResult{statusCode: http.StatusBadGateway, errMsg: "failed to read wallpaper"}
 	}
 	if len(data) > maxDownloadImageBytes {
-		writeWallpaperError(w, http.StatusRequestEntityTooLarge, "wallpaper exceeds size limit")
-		return
+		return imageFetchResult{statusCode: http.StatusRequestEntityTooLarge, errMsg: "wallpaper exceeds size limit"}
 	}
 
 	h.imageCache.put(cacheKey, contentType, data)
-	writeCachedWallpaperImage(w, contentType, data)
+	return imageFetchResult{
+		statusCode:  http.StatusOK,
+		contentType: contentType,
+		data:        data,
+	}
 }
 
 func writeCachedWallpaperImage(w http.ResponseWriter, contentType string, data []byte) {

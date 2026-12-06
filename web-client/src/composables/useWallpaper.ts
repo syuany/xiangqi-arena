@@ -288,26 +288,54 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     const controller = new AbortController();
     wallpaperBgFetchController = controller;
     try {
-      const items = await fetchRemoteWallpapers(
-        'wallhaven',
-        {
-          category: wallhavenCategory.value,
-          sort: wallhavenSort.value,
-          page: wallhavenPage.value,
-        },
-        controller.signal,
-      );
+      let items: WallpaperItem[] = [];
+      try {
+        items = await fetchRemoteWallpapers(
+          'wallhaven',
+          {
+            category: wallhavenCategory.value,
+            sort: wallhavenSort.value,
+            page: wallhavenPage.value,
+          },
+          controller.signal,
+        );
+      } catch {
+        if (controller.signal.aborted || unmounted || !isBattleView.value) {
+          return;
+        }
+        items = [];
+      }
       if (controller.signal.aborted || unmounted || !isBattleView.value) {
         return;
       }
-      if (wallhavenItems.value.length === 0 && items.length > 0) {
-        wallhavenItems.value = items;
+      if (items.length > 0) {
+        if (wallhavenItems.value.length === 0) {
+          wallhavenItems.value = items;
+        }
+      } else {
+        const bingPageResult = await fetchRemoteWallpapersPage(
+          'bing',
+          { page: BING_MIN_PAGE },
+          controller.signal,
+        );
+        if (controller.signal.aborted || unmounted || !isBattleView.value) {
+          return;
+        }
+        items = bingPageResult.items;
+        if (bingItems.value.length === 0 && items.length > 0) {
+          bingItems.value = items;
+          bingHasMore.value = bingPageResult.hasMore;
+          bingTotal.value = bingPageResult.total ?? items.length;
+        }
       }
       const pool = getCombinedWallpaperPool();
-      wallpaperWindow.start(
-        pool.length > 0 ? pool : items,
-        activeWallpaper.value?.id ?? null,
-      );
+      const effectivePool = pool.length > 0 ? pool : items;
+      if (effectivePool.length > 0) {
+        wallpaperWindow.start(
+          effectivePool,
+          activeWallpaper.value?.id ?? null,
+        );
+      }
     } catch {
       // Silent background preload failure; manual switch will retry on demand.
     } finally {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -804,5 +805,139 @@ func TestWallpaperHandlerBingPaginationAndRefresher(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("GET %s: expected 400, got %d", target, rec.Code)
 		}
+	}
+}
+
+func TestWallpaperImageProxyConcurrentDedupAndClientCancelCachePopulation(t *testing.T) {
+	fakeJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46}
+	var upstreamHits atomic.Int32
+	upstreamStarted := make(chan struct{}, 1)
+	releaseUpstream := make(chan struct{})
+
+	h := NewWallpaperHandler(WithWallpaperDownloadClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			upstreamHits.Add(1)
+			select {
+			case upstreamStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseUpstream:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(fakeJPEG)),
+				Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
+				Body:          io.NopCloser(bytes.NewReader(fakeJPEG)),
+			}, nil
+		}),
+	}))
+
+	// 1. Concurrent requests for the same uncached URL must coalesce into a single upstream fetch.
+	targetA := "/api/wallpapers/image?url=" + url.QueryEscape("https://w.wallhaven.cc/full/dd/wallhaven-dd11ee.jpg")
+	const concurrency = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency)
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			h.ServeWallpaperImage(rec, httptest.NewRequest(http.MethodGet, targetA, nil))
+			if rec.Code != http.StatusOK {
+				errs <- fmt.Errorf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				return
+			}
+			if !bytes.Equal(rec.Body.Bytes(), fakeJPEG) {
+				errs <- fmt.Errorf("response body mismatch")
+			}
+		}()
+	}
+
+	<-upstreamStarted
+	// Give sibling goroutines a brief moment to join the in-flight map before releasing upstream.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseUpstream)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Error(err)
+	}
+	if hits := upstreamHits.Load(); hits != 1 {
+		t.Fatalf("expected concurrent requests to coalesce into 1 upstream hit, got %d", hits)
+	}
+
+	// 2. If the initiating client cancels mid-download, the detached upstream fetch
+	// must still complete and populate the LRU cache for subsequent retries.
+	var hitsB atomic.Int32
+	startedB := make(chan struct{}, 1)
+	releaseB := make(chan struct{})
+	finishedB := make(chan struct{})
+
+	h2 := NewWallpaperHandler(WithWallpaperDownloadClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hitsB.Add(1)
+			select {
+			case startedB <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseB:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			defer close(finishedB)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: int64(len(fakeJPEG)),
+				Header:        http.Header{"Content-Type": []string{"image/jpeg"}},
+				Body:          io.NopCloser(bytes.NewReader(fakeJPEG)),
+			}, nil
+		}),
+	}))
+
+	targetB := "/api/wallpapers/image?url=" + url.QueryEscape("https://w.wallhaven.cc/full/cc/wallhaven-cc22ff.jpg")
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, targetB, nil).WithContext(cancelCtx)
+		h2.ServeWallpaperImage(rec, req)
+	}()
+
+	<-startedB
+	cancel()
+	<-reqDone // Initiating handler returned after client disconnect.
+
+	close(releaseB)
+	<-finishedB
+
+	// Poll briefly until the detached goroutine inserts into LRU cache.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, _, ok := h2.imageCache.get("https://w.wallhaven.cc/full/cc/wallhaven-cc22ff.jpg"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for detached fetch to populate imageCache")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	recRetry := httptest.NewRecorder()
+	h2.ServeWallpaperImage(recRetry, httptest.NewRequest(http.MethodGet, targetB, nil))
+	if recRetry.Code != http.StatusOK {
+		t.Fatalf("retry after client cancel: expected 200, got %d", recRetry.Code)
+	}
+	if !bytes.Equal(recRetry.Body.Bytes(), fakeJPEG) {
+		t.Errorf("retry response body mismatch")
+	}
+	if hits := hitsB.Load(); hits != 1 {
+		t.Fatalf("expected detached fetch to populate cache with 1 total upstream hit, got %d", hits)
 	}
 }

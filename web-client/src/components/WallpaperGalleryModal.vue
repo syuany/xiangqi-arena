@@ -7,6 +7,7 @@ import {
   type WallhavenSort,
   type WallpaperItem,
   type WallpaperSource,
+  buildWallpaperImageUrl,
   isWallpaperFavorited,
 } from '../game/wallpapers';
 
@@ -277,7 +278,7 @@ defineExpose({ resetScrollTop });
                 >
                   <img
                     v-if="item.thumbUrl"
-                    :src="item.thumbUrl"
+                    :src="buildWallpaperImageUrl(item.thumbUrl) ?? item.thumbUrl"
                     :alt="item.title"
                     class="wp-card-img"
                     loading="lazy"
