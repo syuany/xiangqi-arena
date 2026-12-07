@@ -4770,15 +4770,11 @@ onBeforeUnmount(() => {
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="kick-modal-title"
-        aria-describedby="kick-modal-desc"
       >
         <div class="kick-modal-dialog">
           <h3 id="kick-modal-title" class="kick-modal-title">
             账号已在其他页面登录
           </h3>
-          <p id="kick-modal-desc" class="kick-modal-text">
-            当前页面连接已断开
-          </p>
           <div class="kick-modal-actions">
             <button
               class="kick-modal-btn secondary"
@@ -5322,7 +5318,7 @@ button:active:not(:disabled) {
 
 .kick-modal-dialog {
   width: min(360px, 92vw);
-  padding: 24px 24px 22px;
+  padding: 26px 24px 22px;
   border-radius: 16px;
   background: rgba(16, 18, 24, 0.92);
   backdrop-filter: blur(20px) saturate(130%);
@@ -5334,7 +5330,7 @@ button:active:not(:disabled) {
   color: #f3f1ec;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 18px;
   text-align: center;
 }
 
@@ -5346,18 +5342,10 @@ button:active:not(:disabled) {
   color: #f3f1ec;
 }
 
-.kick-modal-text {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.55;
-  color: #9a9ea8;
-}
-
 .kick-modal-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
-  margin-top: 10px;
 }
 
 .kick-modal-btn {
