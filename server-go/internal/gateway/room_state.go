@@ -21,6 +21,11 @@ const (
 	RoomPhaseClosed
 )
 
+const (
+	maxPvPUndoPerPlayer = 3
+	maxPvPDrawPerPlayer = 3
+)
+
 // String 返回房间生命周期阶段的可读日志名称。
 func (p RoomPhase) String() string {
 	switch p {
@@ -91,6 +96,10 @@ type roomBinding struct {
 	blackUndoUsedThisTurn bool
 	redDrawUsedThisTurn   bool
 	blackDrawUsedThisTurn bool
+	redUndoCount          int
+	blackUndoCount        int
+	redDrawCount          int
+	blackDrawCount        int
 	postGameSnap          *rpc.RoomSnapshot
 }
 
@@ -114,6 +123,10 @@ func (b *roomBinding) resetTurnOfferUsageLocked() {
 	b.blackUndoUsedThisTurn = false
 	b.redDrawUsedThisTurn = false
 	b.blackDrawUsedThisTurn = false
+	b.redUndoCount = 0
+	b.blackUndoCount = 0
+	b.redDrawCount = 0
+	b.blackDrawCount = 0
 }
 
 func (b *roomBinding) isInteractiveLobbyPhase() bool {

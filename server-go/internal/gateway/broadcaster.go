@@ -36,7 +36,7 @@ func (s *Server) consumeBattleEvents() {
 }
 
 func (s *Server) emitGameOver(info rpc.GameOverInfo) {
-	s.clearPendingPvPRequests(info.RoomID)
+	s.clearPendingPvPRequests(info.RoomID, "")
 	meta := s.getRoomBinding(info.RoomID)
 	if info.MatchID == "" && meta != nil {
 		info.MatchID = meta.matchID

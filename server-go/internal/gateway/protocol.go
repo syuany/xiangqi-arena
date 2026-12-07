@@ -429,10 +429,11 @@ type DrawOfferReq struct {
 
 // DrawOfferResp 表示和棋请求状态或评估/回应结果。
 type DrawOfferResp struct {
-	RoomID   string `json:"room_id"`
-	Accepted bool   `json:"accepted"`
-	Pending  bool   `json:"pending,omitempty"`
-	Message  string `json:"message,omitempty"`
+	RoomID         string `json:"room_id"`
+	Accepted       bool   `json:"accepted"`
+	Pending        bool   `json:"pending,omitempty"`
+	Message        string `json:"message,omitempty"`
+	RemainingCount *int32 `json:"remaining_count,omitempty"`
 }
 
 // DrawOfferNotify 表示 PVP 模式下向对手推送的和棋请求通知（active=false 表示取消/关闭弹窗）。
@@ -468,12 +469,13 @@ type UndoReplyReq struct {
 
 // UndoResp 表示 PVP 模式下悔棋请求的状态或对手回应结果。
 type UndoResp struct {
-	RoomID      string `json:"room_id"`
-	Accepted    bool   `json:"accepted"`
-	Pending     bool   `json:"pending,omitempty"`
-	Message     string `json:"message,omitempty"`
-	TimeoutSec  int32  `json:"timeout_sec,omitempty"`
-	ExpiresAtMs int64  `json:"expires_at_ms,omitempty"`
+	RoomID         string `json:"room_id"`
+	Accepted       bool   `json:"accepted"`
+	Pending        bool   `json:"pending,omitempty"`
+	Message        string `json:"message,omitempty"`
+	TimeoutSec     int32  `json:"timeout_sec,omitempty"`
+	ExpiresAtMs    int64  `json:"expires_at_ms,omitempty"`
+	RemainingCount *int32 `json:"remaining_count,omitempty"`
 }
 
 // AnalyzeReq 表示复盘只读局面 AI 分析请求。

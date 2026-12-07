@@ -28,6 +28,7 @@ defineProps<{
   isMatching: boolean;
   isRequestingUndo: boolean;
   canUndo: boolean;
+  pvpUndoRemaining: number;
   isUndoSupportedForRoom: boolean;
   hasActiveReplay: boolean;
   showAiSkinPicker: boolean;
@@ -35,6 +36,7 @@ defineProps<{
   effectiveAiPieceSkinId: number;
   isOfferingDraw: boolean;
   canOfferDraw: boolean;
+  pvpDrawRemaining: number;
   canResign: boolean;
   canSaveReplay: boolean;
   isFullscreen: boolean;
@@ -152,7 +154,9 @@ defineExpose({
         isPvERoom && !isUndoSupportedForRoom
           ? '进阶与大师难度不支持悔棋'
           : isPvPRoom
-            ? '向对手请求悔棋'
+            ? pvpUndoRemaining <= 0
+              ? '本局悔棋次数已用完（最多 3 次）'
+              : `刚落子后可向对手请求悔棋（剩余 ${pvpUndoRemaining} 次）`
             : '悔棋'
       "
       @click="emit('undo')"
@@ -168,7 +172,13 @@ defineExpose({
         <polyline points="9 14 4 9 9 4" />
         <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
       </svg>
-      <span>{{ isRequestingUndo ? '等待中' : '悔棋' }}</span>
+      <span>{{
+        isRequestingUndo
+          ? '等待中'
+          : isPvPRoom
+            ? `悔棋(${pvpUndoRemaining})`
+            : '悔棋'
+      }}</span>
     </button>
 
     <div v-if="!isPvPRoom" ref="aiSkinPickerRef" class="ai-skin-wrap">
@@ -250,7 +260,13 @@ defineExpose({
       class="tool-btn"
       :class="{ active: isOfferingDraw }"
       :disabled="!canOfferDraw"
-      :title="isPvERoom ? '向 AI 请求和棋' : '向对手请求和棋'"
+      :title="
+        isPvERoom
+          ? '向 AI 请求和棋'
+          : pvpDrawRemaining <= 0
+            ? '本局提和次数已用完（最多 3 次）'
+            : `向对手请求和棋（剩余 ${pvpDrawRemaining} 次）`
+      "
       @click="emit('offer-draw')"
     >
       <svg
@@ -266,7 +282,15 @@ defineExpose({
         <path d="M5 7l-2.5 5.5a3 3 0 0 0 5 0L5 7z" />
         <path d="M19 7l-2.5 5.5a3 3 0 0 0 5 0L19 7z" />
       </svg>
-      <span>{{ isOfferingDraw ? (isPvPRoom ? '等待中' : '评估中') : '和棋' }}</span>
+      <span>{{
+        isOfferingDraw
+          ? isPvPRoom
+            ? '等待中'
+            : '评估中'
+          : isPvPRoom
+            ? `提和(${pvpDrawRemaining})`
+            : '提和'
+      }}</span>
     </button>
 
     <button
@@ -422,7 +446,7 @@ defineExpose({
         <polyline points="16 17 21 12 16 7" />
         <line x1="21" y1="12" x2="9" y2="12" />
       </svg>
-      <span>退出房间</span>
+      <span>离开</span>
     </button>
   </aside>
 </template>

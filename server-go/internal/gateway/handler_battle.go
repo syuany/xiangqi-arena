@@ -116,7 +116,7 @@ func (s *Server) handleMove(ctx context.Context, sess Session, seq uint64, paylo
 		}
 	}
 	s.roomMu.Unlock()
-	s.clearPendingPvPRequests(roomID)
+	s.clearPendingPvPRequests(roomID, "对手已落子，悔棋请求已取消")
 
 	if outcome.Snapshot != nil {
 		s.ensureRoomRuntime(outcome.Snapshot)
@@ -584,11 +584,11 @@ func (s *Server) handleDrawOffer(ctx context.Context, sess Session, seq uint64, 
 	return nil
 }
 
-func (s *Server) clearPendingPvPRequests(roomID string) {
+func (s *Server) clearPendingPvPRequests(roomID, undoCancelReason string) {
 	if roomID == "" {
 		return
 	}
-	var drawPeer, undoPeer int64
+	var drawPeer, undoPeer, undoRequester int64
 	s.roomMu.Lock()
 	if cur, ok := s.rooms[roomID]; ok && cur != nil {
 		if cur.pendingDrawUID > 0 {
@@ -600,6 +600,7 @@ func (s *Server) clearPendingPvPRequests(roomID string) {
 			cur.pendingDrawUID = 0
 		}
 		if cur.pendingUndoUID > 0 {
+			undoRequester = cur.pendingUndoUID
 			if cur.pendingUndoUID == cur.redUID {
 				undoPeer = cur.blackUID
 			} else if cur.pendingUndoUID == cur.blackUID {
@@ -626,6 +627,15 @@ func (s *Server) clearPendingPvPRequests(roomID string) {
 			Active: false,
 		}); err == nil {
 			s.hub.SendTo(undoPeer, frame)
+		}
+	}
+	if undoRequester > 0 && undoCancelReason != "" {
+		if frame, err := MarshalEnvelope(CmdUndoResp, 0, ErrOK, "", UndoResp{
+			RoomID:   roomID,
+			Accepted: false,
+			Message:  undoCancelReason,
+		}); err == nil {
+			s.hub.SendTo(undoRequester, frame)
 		}
 	}
 }
@@ -717,13 +727,13 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 	}
 
 	mySide := s.sideOfPlayer(roomID, sess.UID(), beforeSnap)
-	if beforeSnap.CurrentTurn != mySide {
-		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, "仅轮到您行棋时可请求悔棋")
+	if beforeSnap.CurrentTurn == mySide {
+		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, "轮到您行棋时不可悔棋，仅刚落子后可请求悔棋")
 		return nil
 	}
-	const steps int32 = 2
+	const steps int32 = 1
 	if beforeSnap.MoveCount < steps {
-		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, "当前无可悔之棋")
+		s.sendError(sess, CmdUndoResp, seq, ErrInvalidParam, "开局尚未走子，暂不可悔棋")
 		return nil
 	}
 
@@ -737,10 +747,11 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 	}
 
 	var (
-		peerUID     int64
-		fromNick    string
-		expiresAtMs int64
-		errMsg      string
+		peerUID        int64
+		fromNick       string
+		expiresAtMs    int64
+		remainingCount *int32
+		errMsg         string
 	)
 	s.roomMu.Lock()
 	cur, ok := s.rooms[roomID]
@@ -752,6 +763,9 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 		} else {
 			errMsg = "对手已发起悔棋请求，请直接回应"
 		}
+	} else if (sess.UID() == cur.redUID && cur.redUndoCount >= maxPvPUndoPerPlayer) ||
+		(sess.UID() == cur.blackUID && cur.blackUndoCount >= maxPvPUndoPerPlayer) {
+		errMsg = "本局悔棋次数已用完（最多 3 次）"
 	} else if (sess.UID() == cur.redUID && cur.redUndoUsedThisTurn) || (sess.UID() == cur.blackUID && cur.blackUndoUsedThisTurn) {
 		errMsg = "本回合已请求过悔棋，请先落子后再试"
 	} else {
@@ -760,15 +774,24 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 		cur.pendingUndoSteps = steps
 		cur.pendingUndoReqID++
 		reqID := cur.pendingUndoReqID
+		var rem int32
 		if sess.UID() == cur.redUID {
 			cur.redUndoUsedThisTurn = true
+			cur.redUndoCount++
+			rem = int32(maxPvPUndoPerPlayer - cur.redUndoCount)
 			peerUID = cur.blackUID
 			fromNick = cur.redNickname
 		} else {
 			cur.blackUndoUsedThisTurn = true
+			cur.blackUndoCount++
+			rem = int32(maxPvPUndoPerPlayer - cur.blackUndoCount)
 			peerUID = cur.redUID
 			fromNick = cur.blackNickname
 		}
+		if rem < 0 {
+			rem = 0
+		}
+		remainingCount = &rem
 		expiresAtMs = time.Now().Add(timeout).UnixMilli()
 		cur.pendingUndoTimer = time.AfterFunc(timeout, func() {
 			s.onUndoOfferTimeout(roomID, reqID)
@@ -785,11 +808,12 @@ func (s *Server) handlePvPUndoRequest(ctx context.Context, sess Session, seq uin
 	}
 
 	if respFrame, mErr := MarshalEnvelope(CmdUndoResp, seq, ErrOK, "", UndoResp{
-		RoomID:      roomID,
-		Pending:     true,
-		Message:     "已向对手发送悔棋请求，等待对方回应",
-		TimeoutSec:  timeoutSec,
-		ExpiresAtMs: expiresAtMs,
+		RoomID:         roomID,
+		Pending:        true,
+		Message:        "已向对手发送悔棋请求，等待对方回应",
+		TimeoutSec:     timeoutSec,
+		ExpiresAtMs:    expiresAtMs,
+		RemainingCount: remainingCount,
 	}); mErr == nil {
 		_ = sess.Send(respFrame)
 	}
@@ -1007,9 +1031,10 @@ func (s *Server) handlePvPDrawOffer(ctx context.Context, sess Session, seq uint6
 	}
 
 	var (
-		peerUID  int64
-		fromNick string
-		errMsg   string
+		peerUID        int64
+		fromNick       string
+		remainingCount *int32
+		errMsg         string
 	)
 	s.roomMu.Lock()
 	cur, ok := s.rooms[roomID]
@@ -1021,6 +1046,9 @@ func (s *Server) handlePvPDrawOffer(ctx context.Context, sess Session, seq uint6
 		} else {
 			errMsg = "对手已发起和棋请求，请直接回应"
 		}
+	} else if (sess.UID() == cur.redUID && cur.redDrawCount >= maxPvPDrawPerPlayer) ||
+		(sess.UID() == cur.blackUID && cur.blackDrawCount >= maxPvPDrawPerPlayer) {
+		errMsg = "本局提和次数已用完（最多 3 次）"
 	} else if (sess.UID() == cur.redUID && cur.redDrawUsedThisTurn) || (sess.UID() == cur.blackUID && cur.blackDrawUsedThisTurn) {
 		errMsg = "本回合已请求过和棋，请先落子后再试"
 	} else if !cur.lastDrawOfferAt.IsZero() && time.Since(cur.lastDrawOfferAt) < drawOfferCooldown {
@@ -1028,15 +1056,24 @@ func (s *Server) handlePvPDrawOffer(ctx context.Context, sess Session, seq uint6
 	} else {
 		cur.pendingDrawUID = sess.UID()
 		cur.lastDrawOfferAt = time.Now()
+		var rem int32
 		if sess.UID() == cur.redUID {
 			cur.redDrawUsedThisTurn = true
+			cur.redDrawCount++
+			rem = int32(maxPvPDrawPerPlayer - cur.redDrawCount)
 			peerUID = cur.blackUID
 			fromNick = cur.redNickname
 		} else {
 			cur.blackDrawUsedThisTurn = true
+			cur.blackDrawCount++
+			rem = int32(maxPvPDrawPerPlayer - cur.blackDrawCount)
 			peerUID = cur.redUID
 			fromNick = cur.blackNickname
 		}
+		if rem < 0 {
+			rem = 0
+		}
+		remainingCount = &rem
 	}
 	s.roomMu.Unlock()
 
@@ -1049,9 +1086,10 @@ func (s *Server) handlePvPDrawOffer(ctx context.Context, sess Session, seq uint6
 	}
 
 	if respFrame, mErr := MarshalEnvelope(CmdDrawOfferResp, seq, ErrOK, "", DrawOfferResp{
-		RoomID:  roomID,
-		Pending: true,
-		Message: "已向对手发送和棋请求，等待对方回应",
+		RoomID:         roomID,
+		Pending:        true,
+		Message:        "已向对手发送和棋请求，等待对方回应",
+		RemainingCount: remainingCount,
 	}); mErr == nil {
 		_ = sess.Send(respFrame)
 	}

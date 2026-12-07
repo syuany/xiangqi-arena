@@ -304,10 +304,15 @@ const lastMove = ref<Move | null>(null);
 const hintMove = ref<Move | null>(null);
 const isRequestingHint = ref(false);
 const pendingHintContext = ref<PendingHintContext | null>(null);
+const MAX_PVP_UNDO_PER_MATCH = 3;
+const MAX_PVP_DRAW_PER_MATCH = 3;
+
 const isOfferingDraw = ref(false);
 const isRequestingUndo = ref(false);
 const pvpUndoUsedThisTurn = ref(false);
 const pvpDrawUsedThisTurn = ref(false);
+const pvpUndoRemaining = ref(MAX_PVP_UNDO_PER_MATCH);
+const pvpDrawRemaining = ref(MAX_PVP_DRAW_PER_MATCH);
 const incomingDrawOffer = ref<{ roomId: string; fromNickname: string } | null>(
   null,
 );
@@ -342,7 +347,10 @@ function startUndoOfferCountdown(expiresAtMs: number): void {
   undoCountdownTimer = window.setInterval(update, 250);
 }
 
-function clearPvPRequestStates(resetTurnUsage = false): void {
+function clearPvPRequestStates(
+  resetTurnUsage = false,
+  resetMatchQuotas = false,
+): void {
   isOfferingDraw.value = false;
   isRequestingUndo.value = false;
   incomingDrawOffer.value = null;
@@ -351,6 +359,10 @@ function clearPvPRequestStates(resetTurnUsage = false): void {
   if (resetTurnUsage) {
     pvpUndoUsedThisTurn.value = false;
     pvpDrawUsedThisTurn.value = false;
+  }
+  if (resetMatchQuotas) {
+    pvpUndoRemaining.value = MAX_PVP_UNDO_PER_MATCH;
+    pvpDrawRemaining.value = MAX_PVP_DRAW_PER_MATCH;
   }
 }
 const updateAvailable = ref(false);
@@ -776,12 +788,13 @@ const canUndo = computed(() => {
     if (
       isRequestingUndo.value ||
       pvpUndoUsedThisTurn.value ||
+      pvpUndoRemaining.value <= 0 ||
       mySide.value === Side.NONE ||
-      snapshot.value.current_turn !== mySide.value
+      snapshot.value.current_turn === mySide.value
     ) {
       return false;
     }
-    return snapshot.value.move_count >= 2;
+    return snapshot.value.move_count >= 1;
   }
   return snapshot.value.move_count > 0;
 });
@@ -798,6 +811,7 @@ const canOfferDraw = computed(() => {
   if (isPvPRoom.value) {
     return (
       !pvpDrawUsedThisTurn.value &&
+      pvpDrawRemaining.value > 0 &&
       mySide.value !== Side.NONE &&
       snapshot.value.current_turn === mySide.value
     );
@@ -1849,7 +1863,7 @@ function handleEnvelope(env: WsEnvelope): void {
       selectedPos.value = null;
       syncClocksFromSnapshot(snap);
       if (isNewRoom) {
-        clearPvPRequestStates(true);
+        clearPvPRequestStates(true, true);
         clearReplayState();
         manualFlip.value = false;
         activeGameFrames.value = [
@@ -1975,6 +1989,11 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.DRAW_OFFER_RESP: {
       const resp = env.payload as DrawOfferResp;
+      if (typeof resp.remaining_count === 'number') {
+        pvpDrawRemaining.value = Math.max(0, resp.remaining_count);
+      } else if (resp.pending && isPvPRoom.value) {
+        pvpDrawRemaining.value = Math.max(0, pvpDrawRemaining.value - 1);
+      }
       if (resp.pending) {
         isOfferingDraw.value = true;
         if (isPvPRoom.value) {
@@ -2034,7 +2053,7 @@ function handleEnvelope(env: WsEnvelope): void {
         incomingUndoOffer.value = {
           roomId: notify.room_id,
           fromNickname: notify.from_nickname || '对手',
-          steps: notify.steps || 2,
+          steps: notify.steps || 1,
           expiresAtMs,
         };
         startUndoOfferCountdown(expiresAtMs);
@@ -2052,6 +2071,11 @@ function handleEnvelope(env: WsEnvelope): void {
     case CmdId.UNDO_RESP: {
       const resp = env.payload as UndoResp;
       if (!resp) break;
+      if (typeof resp.remaining_count === 'number') {
+        pvpUndoRemaining.value = Math.max(0, resp.remaining_count);
+      } else if (resp.pending && isPvPRoom.value) {
+        pvpUndoRemaining.value = Math.max(0, pvpUndoRemaining.value - 1);
+      }
       if (resp.pending) {
         isRequestingUndo.value = true;
         if (isPvPRoom.value) {
@@ -2193,13 +2217,7 @@ function handleEnvelope(env: WsEnvelope): void {
       hintMove.value = null;
       isRequestingHint.value = false;
       pendingHintContext.value = null;
-      isOfferingDraw.value = false;
-      isRequestingUndo.value = false;
-      pvpUndoUsedThisTurn.value = false;
-      pvpDrawUsedThisTurn.value = false;
-      incomingDrawOffer.value = null;
-      incomingUndoOffer.value = null;
-      stopUndoOfferCountdown();
+      clearPvPRequestStates(true, true);
       isCheck.value = false;
       if (
         over.reason === GameOverReason.STEP_TIMEOUT ||
@@ -2576,7 +2594,7 @@ function resetBoardAndMatchState(): void {
   isRequestingHint.value = false;
   pendingHintContext.value = null;
   pendingUndoRequest.value = false;
-  clearPvPRequestStates(true);
+  clearPvPRequestStates(true, true);
   isCheck.value = false;
   lastSettlement.value = null;
   lastMatchId.value = '';
@@ -4150,6 +4168,7 @@ onBeforeUnmount(() => {
           :is-matching="isMatching"
           :is-requesting-undo="isRequestingUndo"
           :can-undo="canUndo"
+          :pvp-undo-remaining="pvpUndoRemaining"
           :is-undo-supported-for-room="isUndoSupportedForRoom"
           :has-active-replay="Boolean(activeReplay)"
           :show-ai-skin-picker="showAiSkinPicker"
@@ -4157,6 +4176,7 @@ onBeforeUnmount(() => {
           :effective-ai-piece-skin-id="effectiveAiPieceSkinId"
           :is-offering-draw="isOfferingDraw"
           :can-offer-draw="canOfferDraw"
+          :pvp-draw-remaining="pvpDrawRemaining"
           :can-resign="Boolean(snapshot && snapshot.state === RoomState.PLAYING)"
           :can-save-replay="Boolean(exportableMatchId)"
           :is-fullscreen="isFullscreen"

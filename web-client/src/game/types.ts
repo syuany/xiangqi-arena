@@ -446,6 +446,7 @@ export interface DrawOfferResp {
   accepted: boolean;
   pending?: boolean;
   message?: string;
+  remaining_count?: number;
 }
 
 /** Real-time PVP draw offer notification pushed to the opponent. */
@@ -475,6 +476,7 @@ export interface UndoResp {
   message?: string;
   timeout_sec?: number;
   expires_at_ms?: number;
+  remaining_count?: number;
 }
 
 /** Read-only replay position AI analysis response. */
