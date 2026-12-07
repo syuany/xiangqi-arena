@@ -183,10 +183,23 @@ function clearPveReadyTimer(): void {
     pveReadyStartTimer = null;
   }
 }
+const STORAGE_RECEIVE_OPPONENT_CHAT_KEY = 'xiangqi_receive_opponent_chat';
+const SIX_DIGIT_ROOM_ID_RE = /^\d{6}$/;
+
+function readStoredReceiveOpponentChat(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_RECEIVE_OPPONENT_CHAT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 const sidebarVisible = ref(true);
 const activeDrawer = ref<DrawerTab | null>(null);
 const isFullscreen = ref(false);
 const isMuted = ref(soundEngine.isMuted());
+const soundEnabled = computed(() => !isMuted.value);
+const receiveOpponentChat = ref<boolean>(readStoredReceiveOpponentChat());
 const isPreloadingAssets = ref(false);
 const showPreloadOverlay = ref(false);
 const preloadFailed = ref(false);
@@ -489,10 +502,31 @@ function showToast(msg: string): void {
   }, TOAST_DURATION_MS);
 }
 
-function toggleSound(): void {
-  isMuted.value = soundEngine.toggleMuted();
-  showToast(isMuted.value ? '已静音' : '音效已开启');
+function handleSetSoundEnabled(enabled: boolean): void {
+  soundEngine.setMuted(!enabled);
+  isMuted.value = soundEngine.isMuted();
+  showToast(enabled ? '下棋音效已开启' : '下棋音效已关闭');
 }
+
+function handleSetReceiveOpponentChat(enabled: boolean): void {
+  receiveOpponentChat.value = enabled;
+  try {
+    localStorage.setItem(STORAGE_RECEIVE_OPPONENT_CHAT_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage restrictions.
+  }
+  if (!enabled) {
+    unreadChatCount.value = 0;
+  }
+  showToast(enabled ? '已开启接收对方消息' : '已关闭接收对方消息');
+}
+
+const visibleRoomMessages = computed<ChatBroadcast[]>(() => {
+  if (receiveOpponentChat.value) {
+    return roomMessages.value;
+  }
+  return roomMessages.value.filter((msg) => msg.sender_uid === myUid.value);
+});
 
 function toggleDrawer(tab: DrawerTab): void {
   if (tab === 'create' || tab === 'join') {
@@ -1537,6 +1571,11 @@ function handleEnvelope(env: WsEnvelope): void {
         isGuest.value = false;
       }
       settlePendingAuthLogin(false);
+      if (pendingUrlJoinRoomId) {
+        const directRoomId = pendingUrlJoinRoomId;
+        pendingUrlJoinRoomId = '';
+        void triggerUrlDirectJoin(directRoomId);
+      }
     }
     if (env.cmd === CmdId.MATCH_START_RESP) {
       isMatching.value = false;
@@ -1694,8 +1733,18 @@ function handleEnvelope(env: WsEnvelope): void {
       requestShopList();
       redrawBoard();
       if (data.room_id) {
+        if (pendingUrlJoinRoomId && pendingUrlJoinRoomId !== data.room_id) {
+          pendingUrlJoinRoomId = '';
+          showToast('当前有进行中的对局，请先结束或离开');
+        } else if (pendingUrlJoinRoomId === data.room_id) {
+          pendingUrlJoinRoomId = '';
+        }
         joinRoomIdInput.value = data.room_id;
         void restoreActiveRoomOnLogin(data.room_id);
+      } else if (pendingUrlJoinRoomId) {
+        const directRoomId = pendingUrlJoinRoomId;
+        pendingUrlJoinRoomId = '';
+        void triggerUrlDirectJoin(directRoomId);
       } else if (
         !activeReplay.value &&
         (pvpLobbyState.value !== null || snapshot.value !== null)
@@ -1796,7 +1845,10 @@ function handleEnvelope(env: WsEnvelope): void {
           );
           if (chatPopoverOpen.value) {
             scrollChatFeedToBottom();
-          } else if (msg.sender_uid !== myUid.value) {
+          } else if (
+            msg.sender_uid !== myUid.value &&
+            receiveOpponentChat.value
+          ) {
             unreadChatCount.value += 1;
           }
         }
@@ -2789,6 +2841,94 @@ interface HistoryRouteState {
 
 let isHandlingPopState = false;
 let lastSyncedHash = '';
+let pendingUrlJoinRoomId = '';
+let urlJoinInFlight = false;
+
+function extractDirectRoomIdFromLocation(): string {
+  const parsedHash = parseHashToRoute(window.location.hash);
+  if (
+    parsedHash.view === 'game' &&
+    parsedHash.roomId &&
+    SIX_DIGIT_ROOM_ID_RE.test(parsedHash.roomId)
+  ) {
+    return parsedHash.roomId;
+  }
+  const pathMatch = window.location.pathname.match(/^\/room\/(\d{6})\/?$/);
+  if (pathMatch && pathMatch[1]) {
+    return pathMatch[1];
+  }
+  try {
+    const queryRoom = new URLSearchParams(window.location.search).get('room') || '';
+    if (SIX_DIGIT_ROOM_ID_RE.test(queryRoom)) {
+      return queryRoom;
+    }
+  } catch {
+    // Ignore malformed query strings.
+  }
+  return '';
+}
+
+function replaceUrlToLobbyClean(): void {
+  const targetHash = '#/jieqi';
+  lastSyncedHash = targetHash;
+  try {
+    window.history.replaceState({ view: 'jieqi' }, '', `/${targetHash}`);
+  } catch {
+    // Ignore History API restrictions in sandboxed environments.
+  }
+}
+
+async function triggerUrlDirectJoin(roomId: string): Promise<void> {
+  if (!SIX_DIGIT_ROOM_ID_RE.test(roomId)) {
+    return;
+  }
+  const activeRoomId =
+    snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+  if (activeRoomId === roomId) {
+    enterGameLobby();
+    syncHistoryRoute(true);
+    return;
+  }
+  if (isInPlayingMatch.value) {
+    showToast('当前有进行中的对局，请先结束或离开');
+    syncHistoryRoute(true);
+    return;
+  }
+  if (urlJoinInFlight) {
+    return;
+  }
+  urlJoinInFlight = true;
+  joinRoomIdInput.value = roomId;
+  try {
+    await handleJoinRoom();
+  } finally {
+    urlJoinInFlight = false;
+  }
+  if (unmounted) {
+    return;
+  }
+  const joinedRoomId =
+    snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+  if (joinedRoomId !== roomId && !isInPlayingMatch.value) {
+    if (currentView.value === 'game' && !activeReplay.value && !joinedRoomId) {
+      navigateToView('jieqi');
+    } else if (currentView.value === 'home') {
+      navigateToView('jieqi');
+    }
+    replaceUrlToLobbyClean();
+  }
+}
+
+function handleHashChange(): void {
+  if (isHandlingPopState) return;
+  const directRoomId = extractDirectRoomIdFromLocation();
+  if (!directRoomId) return;
+  const activeRoomId =
+    snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+  if (directRoomId !== activeRoomId) {
+    void triggerUrlDirectJoin(directRoomId);
+  }
+}
 
 function computeCurrentRouteHash(): { hash: string; state: HistoryRouteState } {
   const view = currentView.value;
@@ -2869,10 +3009,14 @@ function syncHistoryRoute(replace = false): void {
 }
 
 function initHistoryRouteFromLocation(): void {
+  const directRoomId = extractDirectRoomIdFromLocation();
   const parsed = parseHashToRoute(window.location.hash);
   isHandlingPopState = true;
   try {
-    if (
+    if (directRoomId) {
+      pendingUrlJoinRoomId = directRoomId;
+      currentView.value = 'jieqi';
+    } else if (
       parsed.view === 'jieqi' ||
       parsed.view === 'xiangqi' ||
       parsed.view === 'banqi' ||
@@ -2889,7 +3033,9 @@ function initHistoryRouteFromLocation(): void {
   } finally {
     isHandlingPopState = false;
   }
-  syncHistoryRoute(true);
+  if (!directRoomId) {
+    syncHistoryRoute(true);
+  }
 }
 
 function handlePopState(ev: PopStateEvent): void {
@@ -2969,6 +3115,17 @@ function handlePopState(ev: PopStateEvent): void {
           : 'login';
       openAuthView(mode);
     } else if (target.view === 'game') {
+      const targetDirectRoomId =
+        target.roomId && SIX_DIGIT_ROOM_ID_RE.test(target.roomId)
+          ? target.roomId
+          : '';
+      const activeRoomId =
+        snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+      if (targetDirectRoomId && targetDirectRoomId !== activeRoomId) {
+        isHandlingPopState = false;
+        void triggerUrlDirectJoin(targetDirectRoomId);
+        return;
+      }
       if (hasActiveRoom.value || snapshot.value || activeReplay.value) {
         enterGameLobby();
       } else {
@@ -3747,11 +3904,17 @@ onMounted(() => {
   }
 
   initHistoryRouteFromLocation();
+  if (pendingUrlJoinRoomId && !savedToken) {
+    const directRoomId = pendingUrlJoinRoomId;
+    pendingUrlJoinRoomId = '';
+    void triggerUrlDirectJoin(directRoomId);
+  }
   document.addEventListener('fullscreenchange', handleFullscreenChange);
   document.addEventListener('pointerdown', handleDocumentPointerDown);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('keydown', handleWindowKeyDown);
   window.addEventListener('popstate', handlePopState);
+  window.addEventListener('hashchange', handleHashChange);
 
   if (typeof BroadcastChannel !== 'undefined') {
     try {
@@ -3879,6 +4042,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange);
   window.removeEventListener('keydown', handleWindowKeyDown);
   window.removeEventListener('popstate', handlePopState);
+  window.removeEventListener('hashchange', handleHashChange);
   renderer?.destroy();
   renderer = null;
   wsClient.disconnect();
@@ -3948,6 +4112,8 @@ onBeforeUnmount(() => {
       :remaining-renames="remainingRenames"
       :is-updating-profile="isUpdatingProfile"
       :rename-input="renameInput"
+      :receive-opponent-chat="receiveOpponentChat"
+      :sound-enabled="soundEnabled"
       @go-home="goHome"
       @go-xiangqi="goXiangqiLobby"
       @go-jieqi="goJieqiLobby"
@@ -3961,6 +4127,8 @@ onBeforeUnmount(() => {
       @open-auth="openAuthView"
       @logout="handleLogout"
       @quick-guest="handleQuickGuestExperience"
+      @update:receive-opponent-chat="handleSetReceiveOpponentChat"
+      @update:sound-enabled="handleSetSoundEnabled"
     />
 
     <!-- Smooth non-intrusive version update banner -->
@@ -4203,7 +4371,6 @@ onBeforeUnmount(() => {
           :can-resign="Boolean(snapshot && snapshot.state === RoomState.PLAYING)"
           :can-save-replay="Boolean(exportableMatchId)"
           :is-fullscreen="isFullscreen"
-          :is-muted="isMuted"
           :has-battle-wallpaper="showBattleWallpaper"
           @update:selected-ai-difficulty="selectedAiDifficulty = $event"
           @select-preferred-side="selectPreferredSide"
@@ -4217,7 +4384,6 @@ onBeforeUnmount(() => {
           @flip-board="manualFlip = !manualFlip"
           @save-replay="handleSaveReplay"
           @toggle-fullscreen="toggleFullscreen"
-          @toggle-sound="toggleSound"
           @leave-room="handleLeaveRoomClick"
         >
           <template #chat>
@@ -4235,7 +4401,8 @@ onBeforeUnmount(() => {
               :red-avatar-id="snapshot?.red_player.avatar_id || pvpLobbyState?.red_avatar || ''"
               :black-uid="snapshot?.black_player.uid ?? 0"
               :black-avatar-id="snapshot?.black_player.avatar_id || pvpLobbyState?.black_avatar || ''"
-              :messages="roomMessages"
+              :messages="visibleRoomMessages"
+              :receive-opponent-chat="receiveOpponentChat"
               :has-battle-wallpaper="showBattleWallpaper"
               @toggle="toggleChatPopover"
               @send="handleSendChat"

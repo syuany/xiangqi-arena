@@ -22,6 +22,8 @@ const props = defineProps<{
   remainingRenames: number;
   isUpdatingProfile: boolean;
   renameInput: string;
+  receiveOpponentChat: boolean;
+  soundEnabled: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -32,12 +34,15 @@ const emit = defineEmits<{
   (e: 'open-auth', mode: 'login' | 'upgrade'): void;
   (e: 'logout'): void;
   (e: 'quick-guest'): void;
+  (e: 'update:receiveOpponentChat', value: boolean): void;
+  (e: 'update:soundEnabled', value: boolean): void;
 }>();
 
 const accountWrapRef = ref<HTMLElement | null>(null);
 const avatarFileInputRef = ref<HTMLInputElement | null>(null);
 const accountPopoverOpen = ref(false);
 const accountSubPanel = ref<AccountSubPanel>(null);
+const settingsPanelOpen = ref(false);
 const isPickingAvatarFile = ref(false);
 let accountHoverCloseTimer: number | null = null;
 
@@ -88,7 +93,11 @@ function handleAccountMouseLeave(): void {
   ) {
     return;
   }
-  if (isPickingAvatarFile.value || accountSubPanel.value !== null) {
+  if (
+    isPickingAvatarFile.value ||
+    accountSubPanel.value !== null ||
+    settingsPanelOpen.value
+  ) {
     return;
   }
   const activeEl = document.activeElement;
@@ -103,6 +112,7 @@ function handleAccountMouseLeave(): void {
   accountHoverCloseTimer = window.setTimeout(() => {
     accountPopoverOpen.value = false;
     accountSubPanel.value = null;
+    settingsPanelOpen.value = false;
     accountHoverCloseTimer = null;
   }, 160);
 }
@@ -112,6 +122,7 @@ function handleAccountAvatarClick(): void {
   accountPopoverOpen.value = !accountPopoverOpen.value;
   if (!accountPopoverOpen.value) {
     accountSubPanel.value = null;
+    settingsPanelOpen.value = false;
   }
 }
 
@@ -119,6 +130,7 @@ function close(): void {
   clearAccountHoverTimer();
   accountPopoverOpen.value = false;
   accountSubPanel.value = null;
+  settingsPanelOpen.value = false;
 }
 
 function isOpen(): boolean {
@@ -133,6 +145,10 @@ function containsTarget(target: Node | null): boolean {
 
 function toggleAccountSubPanel(panel: Exclude<AccountSubPanel, null>): void {
   accountSubPanel.value = accountSubPanel.value === panel ? null : panel;
+}
+
+function toggleSettingsPanel(): void {
+  settingsPanelOpen.value = !settingsPanelOpen.value;
 }
 
 function handleRenameInput(ev: Event): void {
@@ -263,7 +279,7 @@ defineExpose({
   <div
     ref="accountWrapRef"
     class="nav-account-wrap"
-    :class="{ open: accountPopoverOpen }"
+    :class="{ open: accountPopoverOpen, 'settings-open': settingsPanelOpen }"
     @mouseenter="handleAccountMouseEnter"
     @mouseleave="handleAccountMouseLeave"
   >
@@ -272,6 +288,7 @@ defineExpose({
       type="button"
       :class="{
         open: accountPopoverOpen,
+        'settings-open': settingsPanelOpen,
         'is-guest': !loggedIn,
         'has-img': loggedIn,
       }"
@@ -300,10 +317,14 @@ defineExpose({
     <Transition name="account-pop">
       <div
         v-if="accountPopoverOpen"
-        class="account-popover"
-        role="dialog"
-        aria-label="个人账号卡片"
+        class="account-popover-shell"
+        :class="{ 'settings-open': settingsPanelOpen }"
       >
+        <div
+          class="account-popover"
+          role="dialog"
+          aria-label="个人账号卡片"
+        >
         <template v-if="loggedIn">
           <div class="account-header">
             <div class="account-nickname">
@@ -555,6 +576,32 @@ defineExpose({
             <button
               class="account-menu-row"
               type="button"
+              :class="{ 'settings-active': settingsPanelOpen }"
+              :aria-expanded="settingsPanelOpen"
+              @click="toggleSettingsPanel"
+            >
+              <span class="account-menu-left">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <circle cx="12" cy="12" r="3" />
+                  <path
+                    d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+                  />
+                </svg>
+                <span>设置</span>
+              </span>
+              <span class="account-menu-chevron" aria-hidden="true">›</span>
+            </button>
+
+            <button
+              class="account-menu-row"
+              type="button"
               @click="emit('open-auth', 'login')"
             >
               <span class="account-menu-left">
@@ -623,8 +670,95 @@ defineExpose({
               以游客身份快速体验
             </button>
           </div>
+          <div class="account-menu account-guest-settings-menu">
+            <div class="account-menu-divider" />
+            <button
+              class="account-menu-row"
+              type="button"
+              :class="{ 'settings-active': settingsPanelOpen }"
+              :aria-expanded="settingsPanelOpen"
+              @click="toggleSettingsPanel"
+            >
+              <span class="account-menu-left">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <circle cx="12" cy="12" r="3" />
+                  <path
+                    d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+                  />
+                </svg>
+                <span>设置</span>
+              </span>
+              <span class="account-menu-chevron" aria-hidden="true">›</span>
+            </button>
+          </div>
         </template>
       </div>
+
+      <Transition name="settings-fly">
+        <div
+          v-if="settingsPanelOpen"
+          class="account-settings-flyout"
+          role="dialog"
+          aria-label="偏好设置"
+        >
+          <div class="settings-flyout-header">
+            <span>偏好设置</span>
+            <button
+              class="settings-flyout-close"
+              type="button"
+              aria-label="关闭设置"
+              @click="settingsPanelOpen = false"
+            >
+              ×
+            </button>
+          </div>
+          <div class="settings-flyout-list">
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <span class="settings-toggle-title">对局时接收对方消息</span>
+                <span class="settings-toggle-desc">关闭后立即隐藏对手聊天消息</span>
+              </div>
+              <button
+                class="settings-switch"
+                :class="{ checked: receiveOpponentChat }"
+                type="button"
+                role="switch"
+                :aria-checked="receiveOpponentChat"
+                aria-label="对局时接收对方消息"
+                @click="emit('update:receiveOpponentChat', !receiveOpponentChat)"
+              >
+                <span class="settings-switch-thumb" />
+              </button>
+            </div>
+
+            <div class="settings-toggle-row">
+              <div class="settings-toggle-copy">
+                <span class="settings-toggle-title">下棋音效</span>
+                <span class="settings-toggle-desc">落子、吃子、将军与倒计时提示音</span>
+              </div>
+              <button
+                class="settings-switch"
+                :class="{ checked: soundEnabled }"
+                type="button"
+                role="switch"
+                :aria-checked="soundEnabled"
+                aria-label="下棋音效"
+                @click="emit('update:soundEnabled', !soundEnabled)"
+              >
+                <span class="settings-switch-thumb" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </div>
     </Transition>
   </div>
 </template>
@@ -633,6 +767,8 @@ defineExpose({
 /* Circular user avatar + hover-zoom popover (left of theme toggle) */
 .nav-account-wrap {
   --popover-w: 296px;
+  --settings-w: 244px;
+  --settings-gap: 8px;
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -698,6 +834,14 @@ defineExpose({
     0 8px 22px rgba(0, 0, 0, 0.38);
 }
 
+.nav-avatar-btn.open.settings-open {
+  transform: translate(
+      calc((var(--popover-w) - 34px) / -2 - var(--settings-w) - var(--settings-gap)),
+      34px
+    )
+    scale(1.85);
+}
+
 .nav-avatar-img {
   width: 100%;
   height: 100%;
@@ -713,10 +857,21 @@ defineExpose({
   user-select: none;
 }
 
-.account-popover {
+.account-popover-shell {
   position: absolute;
   top: 50px;
   right: 0;
+  width: var(--popover-w);
+  z-index: 60;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.account-popover-shell.settings-open {
+  transform: translateX(calc(-1 * (var(--settings-w) + var(--settings-gap))));
+}
+
+.account-popover {
+  position: relative;
   width: var(--popover-w);
   max-height: calc(100vh - 76px);
   overflow-y: auto;
@@ -728,7 +883,145 @@ defineExpose({
   box-shadow:
     0 18px 46px rgba(0, 0, 0, 0.42),
     0 2px 10px rgba(0, 0, 0, 0.22);
-  z-index: 60;
+}
+
+.account-settings-flyout {
+  position: absolute;
+  top: 0;
+  left: calc(100% + var(--settings-gap));
+  width: var(--settings-w);
+  padding: 12px 14px 14px 14px;
+  box-sizing: border-box;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow:
+    0 18px 46px rgba(0, 0, 0, 0.42),
+    0 2px 10px rgba(0, 0, 0, 0.22);
+  z-index: 61;
+}
+
+.settings-fly-enter-active,
+.settings-fly-leave-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.settings-fly-enter-from,
+.settings-fly-leave-to {
+  opacity: 0;
+  transform: translateX(-10px) scale(0.97);
+}
+
+.settings-flyout-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-flyout-close {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.settings-flyout-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.settings-flyout-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.settings-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-toggle-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.settings-toggle-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.settings-switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg-input);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.settings-switch.checked {
+  background: var(--accent, #22c55e);
+  border-color: transparent;
+}
+
+.settings-switch-thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+  transform: translateX(0);
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.settings-switch.checked .settings-switch-thumb {
+  transform: translateX(16px);
+}
+
+.account-menu-row.settings-active {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.account-guest-settings-menu {
+  margin-top: 8px;
 }
 
 .account-pop-enter-active,
@@ -1067,8 +1360,22 @@ defineExpose({
   .nav-account-wrap {
     --popover-w: min(296px, calc(100vw - 20px));
   }
-  .account-popover {
+  .account-popover-shell {
     top: 48px;
+  }
+}
+
+@media (max-width: 640px) {
+  .nav-avatar-btn.open.settings-open {
+    transform: translate(calc((var(--popover-w) - 34px) / -2), 34px) scale(1.85);
+  }
+  .account-popover-shell.settings-open {
+    transform: none;
+  }
+  .account-settings-flyout {
+    position: static;
+    width: 100%;
+    margin-top: 8px;
   }
 }
 </style>

@@ -438,3 +438,35 @@ func TestPostGameReplayRejoinAndRematchFlow(t *testing.T) {
 		t.Fatalf("unexpected players in Round 2: red=%d black=%d", startSnap.RedPlayer.UID, startSnap.BlackPlayer.UID)
 	}
 }
+
+func TestRoomJoinFailedAttemptRateLimit(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_ = wsSendAndRead(t, conn, CmdLoginReq, 1, LoginReq{Nickname: "ScannerA"})
+
+	for i := 0; i < roomJoinFailLimit; i++ {
+		env := wsSendAndRead(t, conn, CmdRoomJoinReq, uint64(i+2), RoomJoinReq{RoomID: "199999"})
+		if env.Code != ErrRoomNotFound {
+			t.Fatalf("attempt %d: expected ErrRoomNotFound, got %+v", i+1, env)
+		}
+	}
+
+	limited := wsSendAndRead(t, conn, CmdRoomJoinReq, 99, RoomJoinReq{RoomID: "199999"})
+	if limited.Code != ErrRateLimited {
+		t.Fatalf("expected ErrRateLimited after %d failed joins, got %+v", roomJoinFailLimit, limited)
+	}
+}

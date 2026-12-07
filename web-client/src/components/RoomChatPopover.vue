@@ -45,6 +45,7 @@ const props = defineProps<{
   messages: readonly ChatBroadcast[];
   modelValue: string;
   hasBattleWallpaper: boolean;
+  receiveOpponentChat: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -239,6 +240,13 @@ defineExpose({
         </div>
 
         <div class="chat-popover-body">
+          <div
+            v-if="hasActiveRoom && !isPvERoom && !receiveOpponentChat"
+            class="chat-muted-notice"
+            role="status"
+          >
+            已关闭接收对方消息（可在右上角头像 → 设置中开启）
+          </div>
           <div v-if="!hasActiveRoom" class="chat-empty-state">
             进入对局房间后即可与对手聊天
           </div>
@@ -841,6 +849,17 @@ defineExpose({
 .emoji-pop-leave-to {
   opacity: 0;
   transform: translateY(6px);
+}
+
+.chat-muted-notice {
+  padding: 6px 10px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  background: var(--bg-input);
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: center;
+  flex-shrink: 0;
 }
 
 @media (max-width: 1280px) and (min-width: 781px) {

@@ -40,6 +40,8 @@ const (
 	maxTopN                  = 100
 	maxRoomChatHistory       = 100
 	undoPenaltyPointsDivisor = 2
+	roomJoinFailLimit        = 10
+	roomJoinFailWindow       = time.Minute
 
 	// 6位数字房间号首位按模式分桶，便于日志/数据库/监控直接统计：
 	// 1xxxxx: 好友建房 PVP; 2xxxxx: 排位匹配 PVP; 8xxxxx: 人机对弈 PvE。
@@ -290,6 +292,9 @@ type Server struct {
 	roomChatCancels map[string]func()
 	roomChatHistory map[string][]lobby.ChatMessage
 
+	joinFailMu    sync.Mutex
+	joinFailTimes map[int64][]time.Time
+
 	botMu sync.Mutex
 	bots  map[string]*botRunner
 
@@ -334,6 +339,7 @@ func NewServer(hub *Hub, router *Router, battle rpc.BattleBackend, opts ...Serve
 		rooms:            make(map[string]*roomBinding),
 		roomChatCancels:  make(map[string]func()),
 		roomChatHistory:  make(map[string][]lobby.ChatMessage),
+		joinFailTimes:    make(map[int64][]time.Time),
 		bots:             make(map[string]*botRunner),
 		analyzeTasks:     make(map[int64]analyzeTask),
 		ctx:              ctx,

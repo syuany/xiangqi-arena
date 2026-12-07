@@ -142,6 +142,8 @@ const (
 	ErrUnauthorized int32 = 1002
 	// ErrDuplicateLogin 表示同账号异地登录触发顶号踢人。
 	ErrDuplicateLogin int32 = 1003
+	// ErrRateLimited 表示请求过于频繁，已被限流。
+	ErrRateLimited int32 = 1004
 	// ErrAlreadyInMatch 表示玩家已在匹配队列中。
 	ErrAlreadyInMatch int32 = 2001
 	// ErrAlreadyInRoom 表示玩家已处于活跃房间中。

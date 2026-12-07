@@ -24,6 +24,8 @@ defineProps<{
   remainingRenames: number;
   isUpdatingProfile: boolean;
   renameInput: string;
+  receiveOpponentChat: boolean;
+  soundEnabled: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -40,6 +42,8 @@ const emit = defineEmits<{
   (e: 'open-auth', mode: 'login' | 'upgrade'): void;
   (e: 'logout'): void;
   (e: 'quick-guest'): void;
+  (e: 'update:receiveOpponentChat', value: boolean): void;
+  (e: 'update:soundEnabled', value: boolean): void;
 }>();
 
 const accountPopoverRef = ref<InstanceType<typeof AccountPopover> | null>(null);
@@ -135,6 +139,8 @@ defineExpose({
         :remaining-renames="remainingRenames"
         :is-updating-profile="isUpdatingProfile"
         :rename-input="renameInput"
+        :receive-opponent-chat="receiveOpponentChat"
+        :sound-enabled="soundEnabled"
         @update:rename-input="emit('update:renameInput', $event)"
         @rename="emit('rename')"
         @upload-avatar="emit('upload-avatar', $event)"
@@ -142,6 +148,8 @@ defineExpose({
         @open-auth="emit('open-auth', $event)"
         @logout="emit('logout')"
         @quick-guest="emit('quick-guest')"
+        @update:receive-opponent-chat="emit('update:receiveOpponentChat', $event)"
+        @update:sound-enabled="emit('update:soundEnabled', $event)"
       />
 
       <button

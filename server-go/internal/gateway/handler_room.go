@@ -260,6 +260,53 @@ func (s *Server) ensureWaitingBattleSnapshot(ctx context.Context, roomID string,
 	return created, nil
 }
 
+// isRoomJoinRateLimited reports whether uid has reached the failed room-join
+// sliding-window threshold and should be temporarily throttled.
+func (s *Server) isRoomJoinRateLimited(uid int64, now time.Time) bool {
+	if uid == 0 {
+		return false
+	}
+	cutoff := now.Add(-roomJoinFailWindow)
+	s.joinFailMu.Lock()
+	defer s.joinFailMu.Unlock()
+	prev := s.joinFailTimes[uid]
+	if len(prev) == 0 {
+		return false
+	}
+	kept := prev[:0]
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.joinFailTimes, uid)
+		return false
+	}
+	s.joinFailTimes[uid] = kept
+	return len(kept) >= roomJoinFailLimit
+}
+
+// recordRoomJoinFailure appends a failed room-join timestamp for uid within the
+// sliding rate-limit window to prevent 6-digit room ID enumeration.
+func (s *Server) recordRoomJoinFailure(uid int64, now time.Time) {
+	if uid == 0 {
+		return
+	}
+	cutoff := now.Add(-roomJoinFailWindow)
+	s.joinFailMu.Lock()
+	defer s.joinFailMu.Unlock()
+	prev := s.joinFailTimes[uid]
+	kept := prev[:0]
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	s.joinFailTimes[uid] = kept
+}
+
 func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, payload []byte) error {
 	if sess.UID() == 0 {
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrUnauthorized, "please login first")
@@ -277,10 +324,17 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 	}
 	roomID := strings.TrimSpace(req.RoomID)
 
+	now := time.Now()
+	if s.isRoomJoinRateLimited(sess.UID(), now) {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRateLimited, "尝试过于频繁，请稍后再试")
+		return nil
+	}
+
 	// Gateway 房间表是权威注册表：已销毁或不存在的房间绝不穿透到 C++ 战斗服，
 	// 防止因 gRPC 侧残留旧房间导致复活僵尸局或错建 requireReady=false 绑定。
 	existingBinding := s.getRoomBinding(roomID)
 	if existingBinding == nil {
+		s.recordRoomJoinFailure(sess.UID(), now)
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "房间不存在或已关闭")
 		return nil
 	}
