@@ -170,6 +170,7 @@ const currentView = ref<AppView>('home');
 const pveReadyStage = ref<PveReadyStage>('none');
 const lobbyFriendMode = ref<LobbyFriendMode>('create');
 const tabTakenOver = ref(false);
+const kickedModalOpen = ref(false);
 let pveReadyStartTimer: number | null = null;
 let sessionChannel: BroadcastChannel | null = null;
 const TAB_ID =
@@ -1394,16 +1395,16 @@ const settlementSummary = computed(() => {
       : myUid.value === over.black_uid
         ? over.black_points_reward ?? 0
         : 0;
-  const undoPart = over.undo_penalty ? '（含悔棋积分减半）' : '';
-  const rewardPart =
-    myReward > 0 ? ` · 积分 +${myReward}${undoPart}` : undoPart;
+  const rewardPart = myReward > 0 ? ` · 积分 +${myReward}` : '';
   return `${winText} · 棋力 ${formatSignedDelta(myDelta)}${rewardPart}`;
 });
 
 const showConnectionBanner = computed(
   () =>
-    connStatus.value === 'kicked' ||
-    (connStatus.value === 'disconnected' && connNotice.value !== ''),
+    !kickedModalOpen.value &&
+    !tabTakenOver.value &&
+    connStatus.value === 'disconnected' &&
+    connNotice.value !== '',
 );
 
 function formatSignedDelta(delta: number): string {
@@ -1811,6 +1812,7 @@ function handleEnvelope(env: WsEnvelope): void {
       loadAiPieceSkinForUid(data.uid);
       loggedIn.value = true;
       tabTakenOver.value = false;
+      kickedModalOpen.value = false;
       try {
         sessionChannel?.postMessage({
           type: 'tab_takeover',
@@ -2103,7 +2105,7 @@ function handleEnvelope(env: WsEnvelope): void {
         }
         soundEngine.playSelect();
         if (wasPvEUndo) {
-          showToast('已悔棋（本局结算积分将减半）');
+          showToast('已悔棋');
         }
       }
       if (snap.state === RoomState.PLAYING) {
@@ -2695,7 +2697,8 @@ function handleEnvelope(env: WsEnvelope): void {
       clearPvPRequestStates();
       isUsingItem.value = false;
       stopMatchTimer();
-      connNotice.value = env.message || '账号已在其他设备登录';
+      connNotice.value = '';
+      kickedModalOpen.value = true;
       break;
     }
   }
@@ -2853,7 +2856,9 @@ function handleAuthSuccess(payload: {
 async function handleQuickGuestExperience(): Promise<void> {
   closeAccountPopover();
   if (loggedIn.value && isGuest.value) {
-    currentView.value = authReturnView.value;
+    if (currentView.value === 'auth') {
+      currentView.value = authReturnView.value;
+    }
     showToast(`当前已是游客身份（${myNickname.value}）`);
     return;
   }
@@ -2862,7 +2867,9 @@ async function handleQuickGuestExperience(): Promise<void> {
   }
   const ok = await ensureAuthenticatedSession();
   if (ok) {
-    currentView.value = authReturnView.value;
+    if (currentView.value === 'auth') {
+      currentView.value = authReturnView.value;
+    }
     showToast(`已以游客身份进入（${myNickname.value}）`);
   }
 }
@@ -3301,21 +3308,40 @@ function goBanqiLobby(): void {
 
 function handleReconnectFromTakeover(): void {
   tabTakenOver.value = false;
+  kickedModalOpen.value = false;
+  connNotice.value = '';
+  const hasStoredCred =
+    Boolean(myToken.value) ||
+    Boolean(
+      myNickname.value && myNickname.value.startsWith(GUEST_NICKNAME_PREFIX),
+    );
+  if (!hasStoredCred) {
+    if (connStatus.value === 'kicked') {
+      connStatus.value = 'disconnected';
+    }
+    openAuthView('login');
+    return;
+  }
   if (!wsClient.isOpen()) {
     wsClient.connect(defaultWsUrl);
   } else if (myToken.value) {
     wsClient.send(CmdId.LOGIN_REQ, { token: myToken.value });
-  } else if (
-    myNickname.value &&
-    myNickname.value.startsWith(GUEST_NICKNAME_PREFIX)
-  ) {
+  } else {
     wsClient.send(CmdId.LOGIN_REQ, {
       nickname: myNickname.value,
       is_guest: true,
     });
-  } else {
-    openAuthView('login');
   }
+}
+
+function handleReturnToLoginFromKick(): void {
+  tabTakenOver.value = false;
+  kickedModalOpen.value = false;
+  connNotice.value = '';
+  if (connStatus.value === 'kicked') {
+    connStatus.value = 'disconnected';
+  }
+  openAuthView('login');
 }
 
 async function handleEnterPvEReadyRoom(): Promise<void> {
@@ -4048,6 +4074,7 @@ onMounted(() => {
           loggedIn.value
         ) {
           tabTakenOver.value = true;
+          kickedModalOpen.value = true;
           clearPveReadyTimer();
           pveReadyStage.value = 'none';
           loggedIn.value = false;
@@ -4278,24 +4305,9 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Multi-tab takeover gentle banner -->
-    <div v-if="tabTakenOver && !isFullscreen" class="notice-bar">
-      <span>当前账号已在另一个标签页中接管</span>
-      <button class="notice-action" type="button" @click="handleReconnectFromTakeover">
-        重新连接
-      </button>
-    </div>
-
-    <!-- Gentle banner only when actually disconnected or kicked -->
-    <div v-else-if="showConnectionBanner && !isFullscreen" class="notice-bar">
+    <!-- Gentle banner only when actually disconnected -->
+    <div v-if="showConnectionBanner && !isFullscreen" class="notice-bar">
       <span>{{ connNotice }}</span>
-      <button
-        v-if="connStatus === 'kicked'"
-        class="notice-action"
-        @click="openAuthView('login')"
-      >
-        重新登录
-      </button>
     </div>
 
     <div v-if="toastText" class="toast-pill">{{ toastText }}</div>
@@ -4312,6 +4324,7 @@ onBeforeUnmount(() => {
       :reset-nonce="authResetNonce"
       @switch-mode="switchAuthMode"
       @auth-success="handleAuthSuccess"
+      @guest-login="handleQuickGuestExperience"
       @toast="showToast"
       @backdrop-click="activeDrawer = null"
     />
@@ -4743,6 +4756,43 @@ onBeforeUnmount(() => {
               @click="confirmLeaveRoom"
             >
               确认退出
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- Multi-tab duplicate-login / kick-out frosted-glass modal -->
+    <Transition name="modal-fade">
+      <div
+        v-if="kickedModalOpen || tabTakenOver"
+        class="kick-modal-backdrop"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="kick-modal-title"
+        aria-describedby="kick-modal-desc"
+      >
+        <div class="kick-modal-dialog">
+          <h3 id="kick-modal-title" class="kick-modal-title">
+            账号已在其他页面登录
+          </h3>
+          <p id="kick-modal-desc" class="kick-modal-text">
+            当前页面连接已断开
+          </p>
+          <div class="kick-modal-actions">
+            <button
+              class="kick-modal-btn secondary"
+              type="button"
+              @click="handleReturnToLoginFromKick"
+            >
+              返回登录
+            </button>
+            <button
+              class="kick-modal-btn primary"
+              type="button"
+              @click="handleReconnectFromTakeover"
+            >
+              重新连接
             </button>
           </div>
         </div>
@@ -5255,6 +5305,96 @@ button:active:not(:disabled) {
   justify-content: flex-end;
   gap: 10px;
   margin-top: 4px;
+}
+
+.kick-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  background: rgba(8, 10, 14, 0.62);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.kick-modal-dialog {
+  width: min(360px, 92vw);
+  padding: 24px 24px 22px;
+  border-radius: 16px;
+  background: rgba(16, 18, 24, 0.92);
+  backdrop-filter: blur(20px) saturate(130%);
+  -webkit-backdrop-filter: blur(20px) saturate(130%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 24px 56px rgba(0, 0, 0, 0.56);
+  color: #f3f1ec;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+}
+
+.kick-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #f3f1ec;
+}
+
+.kick-modal-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: #9a9ea8;
+}
+
+.kick-modal-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.kick-modal-btn {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.kick-modal-btn.secondary {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #dcdfe6;
+}
+
+.kick-modal-btn.secondary:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.kick-modal-btn.primary {
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: #f2efe9;
+  color: #14161b;
+  font-weight: 600;
+}
+
+.kick-modal-btn.primary:hover {
+  background: #ffffff;
 }
 
 .hud-time-dialog {

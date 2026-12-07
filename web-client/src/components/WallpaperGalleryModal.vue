@@ -203,7 +203,7 @@ defineExpose({ resetScrollTop });
             <button
               class="wp-close-btn"
               type="button"
-              title="关闭 (Esc)"
+              title="关闭"
               aria-label="关闭壁纸库"
               @click="emit('close')"
             >

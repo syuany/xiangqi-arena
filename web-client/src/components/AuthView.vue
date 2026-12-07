@@ -34,6 +34,7 @@ const emit = defineEmits<{
     e: 'auth-success',
     payload: { resp: AuthResponse; toast: string; rememberMe?: boolean },
   ): void;
+  (e: 'guest-login'): void;
   (e: 'toast', message: string): void;
   (e: 'backdrop-click'): void;
 }>();
@@ -483,15 +484,25 @@ onMounted(() => {
           </div>
         </div>
 
-        <label v-if="mode === 'login'" class="auth-remember-row">
-          <input
-            v-model="authRememberMe"
-            class="auth-remember-checkbox"
-            type="checkbox"
+        <div v-if="mode === 'login'" class="auth-remember-row">
+          <label class="auth-remember-label">
+            <input
+              v-model="authRememberMe"
+              class="auth-remember-checkbox"
+              type="checkbox"
+              :disabled="authSubmitting"
+            />
+            <span>下次自动登录</span>
+          </label>
+          <button
+            class="auth-guest-link"
+            type="button"
             :disabled="authSubmitting"
-          />
-          <span>下次自动登录</span>
-        </label>
+            @click="emit('guest-login')"
+          >
+            以游客登录
+          </button>
+        </div>
 
         <p
           v-if="mode === 'upgrade' && isInPlayingMatch"
@@ -807,6 +818,13 @@ input[type='password']::-ms-clear {
 }
 
 .auth-remember-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auth-remember-label {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -814,7 +832,28 @@ input[type='password']::-ms-clear {
   color: var(--text-secondary);
   cursor: pointer;
   user-select: none;
-  align-self: flex-start;
+}
+
+.auth-guest-link {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  user-select: none;
+}
+
+.auth-guest-link:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.auth-guest-link:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .auth-remember-checkbox {

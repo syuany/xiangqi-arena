@@ -505,7 +505,7 @@ defineExpose({
                     <line x1="19" y1="8" x2="19" y2="14" />
                     <line x1="22" y1="11" x2="16" y2="11" />
                   </svg>
-                  <span>注册正式账号（保留战绩与积分）</span>
+                  <span>注册正式账号</span>
                 </span>
                 <span class="account-menu-chevron" aria-hidden="true">›</span>
               </button>

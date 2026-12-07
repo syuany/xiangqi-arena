@@ -94,7 +94,7 @@ export class WsClient {
       try {
         const env = JSON.parse(ev.data) as WsEnvelope;
         if (env.cmd === CmdId.KICK_OUT_NOTIFY) {
-          this.disconnect('kicked', env.message || '账号已在其他设备登录');
+          this.disconnect('kicked', '');
         }
         this.callbacks.onEnvelope(env);
       } catch {

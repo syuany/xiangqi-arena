@@ -153,8 +153,8 @@ defineExpose({
           ? '进阶与大师难度不支持悔棋'
           : isPvPRoom
             ? pvpUndoRemaining <= 0
-              ? '本局悔棋次数已用完（最多 3 次）'
-              : `刚落子后可向对手请求悔棋（剩余 ${pvpUndoRemaining} 次）`
+              ? '本局悔棋次数已用完'
+              : '刚落子后可向对手请求悔棋'
             : '悔棋'
       "
       @click="emit('undo')"
@@ -187,7 +187,7 @@ defineExpose({
         :title="
           hasActiveReplay
             ? '复盘模式不支持切换对手皮肤'
-            : '切换 AI 棋子皮肤（已拥有）'
+            : '切换 AI 棋子皮肤'
         "
         @click="emit('toggle-ai-skin-picker')"
       >
@@ -262,8 +262,8 @@ defineExpose({
         isPvERoom
           ? '向 AI 请求和棋'
           : pvpDrawRemaining <= 0
-            ? '本局提和次数已用完（最多 3 次）'
-            : `向对手请求和棋（剩余 ${pvpDrawRemaining} 次）`
+            ? '本局提和次数已用完'
+            : '向对手请求和棋'
       "
       @click="emit('offer-draw')"
     >
@@ -356,7 +356,7 @@ defineExpose({
     <button
       class="tool-btn"
       :class="{ active: isFullscreen }"
-      :title="isFullscreen ? '退出全屏 (Esc)' : '全屏专注对弈'"
+      :title="isFullscreen ? '退出全屏' : '全屏专注对弈'"
       @click="emit('toggle-fullscreen')"
     >
       <svg
