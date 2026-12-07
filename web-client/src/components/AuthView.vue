@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
+import { nextTick, onMounted, ref, watch } from 'vue';
 import {
   AuthApiError,
   type AuthResponse,
@@ -30,7 +30,11 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'switch-mode', mode: 'login' | 'register'): void;
-  (e: 'auth-success', payload: { resp: AuthResponse; toast: string }): void;
+  (
+    e: 'auth-success',
+    payload: { resp: AuthResponse; toast: string; rememberMe?: boolean },
+  ): void;
+  (e: 'toast', message: string): void;
   (e: 'backdrop-click'): void;
 }>();
 
@@ -41,11 +45,13 @@ const authConfirmPassword = ref('');
 const authCaptchaCode = ref('');
 const authCaptchaId = ref('');
 const authCaptchaImage = ref('');
+const authRememberMe = ref(true);
 const authShowPassword = ref(false);
 const authShowConfirmPassword = ref(false);
 const authSubmitting = ref(false);
 const authLoadingCaptcha = ref(false);
 const authError = ref('');
+const captchaInputRef = ref<HTMLInputElement | null>(null);
 
 function isValidRegistrationUsername(username: string): boolean {
   if (username.length < MIN_USERNAME_LEN || username.length > MAX_USERNAME_LEN) {
@@ -90,6 +96,7 @@ function resetAuthFormFields(): void {
   authPassword.value = '';
   authConfirmPassword.value = '';
   authCaptchaCode.value = '';
+  authRememberMe.value = true;
   authShowPassword.value = false;
   authShowConfirmPassword.value = false;
   authError.value = '';
@@ -189,17 +196,35 @@ async function handleAuthSubmit(): Promise<void> {
         password,
         captcha_id: authCaptchaId.value,
         captcha_code: captchaCode,
+        remember_me: authRememberMe.value,
       });
-      emit('auth-success', { resp, toast: `欢迎回来，${resp.nickname}` });
+      emit('auth-success', {
+        resp,
+        toast: `欢迎回来，${resp.nickname}`,
+        rememberMe: authRememberMe.value,
+      });
     } else if (mode === 'register') {
-      const resp = await registerAccount({
+      await registerAccount({
         username,
         nickname: nickname || undefined,
         password,
         captcha_id: authCaptchaId.value,
         captcha_code: captchaCode,
       });
-      emit('auth-success', { resp, toast: '注册成功，欢迎来到象棋竞技场' });
+      authUsername.value = username;
+      authPassword.value = password;
+      authNickname.value = '';
+      authConfirmPassword.value = '';
+      authCaptchaCode.value = '';
+      authShowPassword.value = false;
+      authShowConfirmPassword.value = false;
+      authError.value = '';
+      emit('switch-mode', 'login');
+      emit('toast', '注册成功，请登录');
+      void refreshAuthCaptcha();
+      void nextTick(() => {
+        captchaInputRef.value?.focus();
+      });
     } else {
       if (!props.myToken) {
         authError.value = '游客登录凭证无效，请先重新以游客身份进入';
@@ -428,6 +453,7 @@ onMounted(() => {
           <div class="auth-captcha-row">
             <input
               id="auth-captcha-input"
+              ref="captchaInputRef"
               v-model="authCaptchaCode"
               class="field-input auth-input auth-captcha-input"
               type="text"
@@ -456,6 +482,16 @@ onMounted(() => {
             </button>
           </div>
         </div>
+
+        <label v-if="mode === 'login'" class="auth-remember-row">
+          <input
+            v-model="authRememberMe"
+            class="auth-remember-checkbox"
+            type="checkbox"
+            :disabled="authSubmitting"
+          />
+          <span>下次自动登录</span>
+        </label>
 
         <p
           v-if="mode === 'upgrade' && isInPlayingMatch"
@@ -768,6 +804,25 @@ input[type='password']::-ms-clear {
 .auth-captcha-loading {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.auth-remember-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  align-self: flex-start;
+}
+
+.auth-remember-checkbox {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--solid-bg);
+  cursor: pointer;
 }
 
 .auth-error-msg {

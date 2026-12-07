@@ -25,6 +25,12 @@ const (
 	// DefaultTokenTTL 是签发 JWT 令牌的默认有效期。
 	DefaultTokenTTL = 24 * time.Hour
 
+	// SessionTokenTTL 是非自动登录（单次会话）签发 JWT 的有效期（24 小时）。
+	SessionTokenTTL = 24 * time.Hour
+
+	// AutoLoginTokenTTL 是勾选"下次自动登录"后签发 JWT 的有效期（30 天）。
+	AutoLoginTokenTTL = 30 * 24 * time.Hour
+
 	// MaxNicknameRunes 是玩家昵称允许的最大字符数。
 	MaxNicknameRunes = 32
 
@@ -170,13 +176,21 @@ func NewTokenManager(secret string, ttl time.Duration, opts ...TokenOption) *Tok
 	return m
 }
 
-// Sign 为指定玩家签发 HS256 JWT 字符串。
+// Sign 为指定玩家签发默认有效期的 HS256 JWT 字符串。
 func (m *TokenManager) Sign(uid int64, nickname string) (string, error) {
+	return m.SignWithTTL(uid, nickname, m.ttl)
+}
+
+// SignWithTTL 为指定玩家签发指定有效期的 HS256 JWT 字符串（ttl <= 0 时回退至默认有效期）。
+func (m *TokenManager) SignWithTTL(uid int64, nickname string, ttl time.Duration) (string, error) {
 	if len(m.secret) == 0 {
 		return "", ErrInvalidSecret
 	}
 	if uid <= 0 {
 		return "", fmt.Errorf("%w: non-positive uid", ErrInvalidToken)
+	}
+	if ttl <= 0 {
+		ttl = m.ttl
 	}
 
 	now := m.nowFunc().UTC()
@@ -185,7 +199,7 @@ func (m *TokenManager) Sign(uid int64, nickname string) (string, error) {
 		Nickname: nickname,
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(m.ttl)),
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 		},
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jc)

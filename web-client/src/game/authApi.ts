@@ -45,6 +45,7 @@ export interface LoginRequest {
   readonly password: string;
   readonly captcha_id: string;
   readonly captcha_code: string;
+  readonly remember_me?: boolean;
 }
 
 /** Payload sent to `POST /api/auth/upgrade-guest`. */

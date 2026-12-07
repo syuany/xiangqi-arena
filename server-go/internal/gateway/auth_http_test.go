@@ -382,3 +382,88 @@ func TestHTTPAuthRegisterLoginUpgradeAndWSSecurity(t *testing.T) {
 		t.Fatalf("nickname-only login status = %d, want 401", nickLoginResp.StatusCode)
 	}
 }
+
+func TestHTTPAuthLoginRememberMeTokenTTL(t *testing.T) {
+	battle := newMockBattleBackend()
+	defer func() { _ = battle.Close() }()
+
+	captchaStore := NewCaptchaStore()
+	userStore := lobby.NewUserStore()
+	if _, err := userStore.RegisterWithPassword("remember_hero", "自动登录棋手", "pass123456"); err != nil {
+		t.Fatalf("RegisterWithPassword error = %v", err)
+	}
+
+	gw := NewServer(
+		NewHub(),
+		NewRouter(),
+		battle,
+		WithUserStore(userStore),
+		WithCaptchaStore(captchaStore),
+		WithJWTSecret("test-remember-me-secret"),
+	)
+	defer gw.Shutdown()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/auth/login", gw.ServeAuthLogin)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	boolPtr := func(v bool) *bool { return &v }
+	cases := []struct {
+		name       string
+		rememberMe *bool
+		wantTTL    time.Duration
+	}{
+		{
+			name:       "default_omitted_30d",
+			rememberMe: nil,
+			wantTTL:    lobby.AutoLoginTokenTTL,
+		},
+		{
+			name:       "remember_me_true_30d",
+			rememberMe: boolPtr(true),
+			wantTTL:    lobby.AutoLoginTokenTTL,
+		},
+		{
+			name:       "remember_me_false_24h",
+			rememberMe: boolPtr(false),
+			wantTTL:    lobby.SessionTokenTTL,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			capID, capCode, _, err := captchaStore.generateWithCode()
+			if err != nil {
+				t.Fatalf("generateWithCode error = %v", err)
+			}
+			body, _ := json.Marshal(AuthLoginReq{
+				Username:    "remember_hero",
+				Password:    "pass123456",
+				CaptchaID:   capID,
+				CaptchaCode: capCode,
+				RememberMe:  tc.rememberMe,
+			})
+			resp, err := http.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(body))
+			if err != nil {
+				t.Fatalf("POST /api/auth/login error = %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			var authData AuthResp
+			if err := json.NewDecoder(resp.Body).Decode(&authData); err != nil {
+				t.Fatalf("decode login resp: %v", err)
+			}
+			claims, err := gw.tokens.Verify(authData.Token)
+			if err != nil {
+				t.Fatalf("Verify token error = %v", err)
+			}
+			gotTTL := time.Duration(claims.ExpiresAt-claims.IssuedAt) * time.Second
+			if gotTTL != tc.wantTTL {
+				t.Fatalf("token TTL = %v, want %v", gotTTL, tc.wantTTL)
+			}
+		})
+	}
+}

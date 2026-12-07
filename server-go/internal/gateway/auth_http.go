@@ -325,6 +325,7 @@ type AuthLoginReq struct {
 	Password    string `json:"password"`
 	CaptchaID   string `json:"captcha_id"`
 	CaptchaCode string `json:"captcha_code"`
+	RememberMe  *bool  `json:"remember_me,omitempty"`
 }
 
 // AuthUpgradeGuestReq 表示 POST /api/auth/upgrade-guest 请求载荷。
@@ -492,7 +493,11 @@ func (s *Server) ServeAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, err := s.tokens.Sign(user.UID, user.Nickname)
+	tokenTTL := lobby.AutoLoginTokenTTL
+	if req.RememberMe != nil && !*req.RememberMe {
+		tokenTTL = lobby.SessionTokenTTL
+	}
+	token, err := s.tokens.SignWithTTL(user.UID, user.Nickname, tokenTTL)
 	if err != nil {
 		writeAuthError(w, http.StatusInternalServerError, "登录凭证签发失败")
 		return

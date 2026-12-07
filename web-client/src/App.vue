@@ -186,6 +186,98 @@ function clearPveReadyTimer(): void {
 const STORAGE_RECEIVE_OPPONENT_CHAT_KEY = 'xiangqi_receive_opponent_chat';
 const SIX_DIGIT_ROOM_ID_RE = /^\d{6}$/;
 
+let isPersistentAuthSession = false;
+
+function loadStoredAuthToken(): { token: string; persistent: boolean } {
+  try {
+    const sessionToken = sessionStorage.getItem(STORAGE_JWT_KEY) || '';
+    if (sessionToken) {
+      return { token: sessionToken, persistent: false };
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+  try {
+    const localToken = localStorage.getItem(STORAGE_JWT_KEY) || '';
+    if (localToken) {
+      return { token: localToken, persistent: true };
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+  return { token: '', persistent: false };
+}
+
+function saveStoredAuthToken(token: string, rememberMe: boolean): void {
+  isPersistentAuthSession = rememberMe;
+  try {
+    if (rememberMe) {
+      localStorage.setItem(STORAGE_JWT_KEY, token);
+      sessionStorage.removeItem(STORAGE_JWT_KEY);
+    } else {
+      sessionStorage.setItem(STORAGE_JWT_KEY, token);
+      localStorage.removeItem(STORAGE_JWT_KEY);
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+function clearStoredAuthToken(): void {
+  isPersistentAuthSession = false;
+  try {
+    sessionStorage.removeItem(STORAGE_JWT_KEY);
+  } catch {
+    // Ignore storage restrictions.
+  }
+  try {
+    localStorage.removeItem(STORAGE_JWT_KEY);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+function loadStoredNickname(): string {
+  try {
+    const sessionNick = sessionStorage.getItem(STORAGE_NICKNAME_KEY) || '';
+    if (sessionNick) return sessionNick;
+  } catch {
+    // Ignore storage restrictions.
+  }
+  try {
+    return localStorage.getItem(STORAGE_NICKNAME_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveStoredNickname(nickname: string, rememberMe: boolean): void {
+  try {
+    if (rememberMe) {
+      localStorage.setItem(STORAGE_NICKNAME_KEY, nickname);
+      sessionStorage.removeItem(STORAGE_NICKNAME_KEY);
+    } else {
+      sessionStorage.setItem(STORAGE_NICKNAME_KEY, nickname);
+      localStorage.removeItem(STORAGE_NICKNAME_KEY);
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+function clearStoredNickname(): void {
+  try {
+    sessionStorage.removeItem(STORAGE_NICKNAME_KEY);
+  } catch {
+    // Ignore storage restrictions.
+  }
+  try {
+    localStorage.removeItem(STORAGE_NICKNAME_KEY);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
 function readStoredReceiveOpponentChat(): boolean {
   try {
     const raw = localStorage.getItem(STORAGE_RECEIVE_OPPONENT_CHAT_KEY);
@@ -1567,15 +1659,16 @@ function handleEnvelope(env: WsEnvelope): void {
     if (env.cmd === CmdId.LOGIN_RESP) {
       if (env.code === ErrorCode.UNAUTHORIZED) {
         myToken.value = '';
-        sessionStorage.removeItem(STORAGE_JWT_KEY);
+        clearStoredAuthToken();
         loggedIn.value = false;
         isGuest.value = false;
       }
       settlePendingAuthLogin(false);
       if (pendingUrlJoinRoomId) {
-        const directRoomId = pendingUrlJoinRoomId;
-        pendingUrlJoinRoomId = '';
-        void triggerUrlDirectJoin(directRoomId);
+        authReturnView.value = 'jieqi';
+        openAuthView('login');
+        showToast('请先登录后进入房间');
+        return;
       }
     }
     if (env.cmd === CmdId.MATCH_START_RESP) {
@@ -1728,8 +1821,9 @@ function handleEnvelope(env: WsEnvelope): void {
         // Ignore BroadcastChannel posting errors.
       }
       settlePendingAuthLogin(true);
-      sessionStorage.setItem(STORAGE_JWT_KEY, data.token);
-      sessionStorage.setItem(STORAGE_NICKNAME_KEY, data.nickname);
+      const persistSession = isPersistentAuthSession && !isGuest.value;
+      saveStoredAuthToken(data.token, persistSession);
+      saveStoredNickname(data.nickname, persistSession);
       requestLeaderboard();
       requestShopList();
       redrawBoard();
@@ -1779,7 +1873,10 @@ function handleEnvelope(env: WsEnvelope): void {
       renameInput.value = resp.nickname;
       myAvatarId.value = resp.avatar_id || '';
       remainingRenames.value = resp.remaining_renames;
-      sessionStorage.setItem(STORAGE_NICKNAME_KEY, resp.nickname);
+      saveStoredNickname(
+        resp.nickname,
+        isPersistentAuthSession && !isGuest.value,
+      );
       requestLeaderboard();
       showToast(nickChanged ? '昵称已更新' : '头像已更新');
       break;
@@ -2709,7 +2806,11 @@ function switchAuthMode(mode: 'login' | 'register'): void {
   authMode.value = mode;
 }
 
-function applyHttpAuthSuccess(resp: AuthResponse, successToast: string): void {
+function applyHttpAuthSuccess(
+  resp: AuthResponse,
+  successToast: string,
+  rememberMe = false,
+): void {
   const switchingAccount = myUid.value !== 0 && myUid.value !== resp.uid;
   if (switchingAccount) {
     resetBoardAndMatchState();
@@ -2729,8 +2830,8 @@ function applyHttpAuthSuccess(resp: AuthResponse, successToast: string): void {
   myElo.value = resp.elo;
   isGuest.value = resp.is_guest;
   renameInput.value = resp.nickname;
-  sessionStorage.setItem(STORAGE_JWT_KEY, resp.token);
-  sessionStorage.setItem(STORAGE_NICKNAME_KEY, resp.nickname);
+  saveStoredAuthToken(resp.token, rememberMe);
+  saveStoredNickname(resp.nickname, rememberMe);
 
   if (!wsClient.isOpen()) {
     wsClient.connect(defaultWsUrl);
@@ -2744,8 +2845,9 @@ function applyHttpAuthSuccess(resp: AuthResponse, successToast: string): void {
 function handleAuthSuccess(payload: {
   resp: AuthResponse;
   toast: string;
+  rememberMe?: boolean;
 }): void {
-  applyHttpAuthSuccess(payload.resp, payload.toast);
+  applyHttpAuthSuccess(payload.resp, payload.toast, payload.rememberMe ?? false);
 }
 
 async function handleQuickGuestExperience(): Promise<void> {
@@ -2792,8 +2894,8 @@ function handleLogout(): void {
   };
   resetBoardAndMatchState();
   closeAccountPopover();
-  sessionStorage.removeItem(STORAGE_JWT_KEY);
-  sessionStorage.removeItem(STORAGE_NICKNAME_KEY);
+  clearStoredAuthToken();
+  clearStoredNickname();
   wsClient.disconnect();
   redrawBoard();
   showToast('已退出登录');
@@ -2817,7 +2919,7 @@ function ensureAuthenticatedSession(): Promise<boolean> {
     const guestNick = `游客_${Math.floor(RANDOM_NICK_MIN + Math.random() * RANDOM_NICK_SPAN)}`;
     myNickname.value = guestNick;
     myToken.value = '';
-    sessionStorage.removeItem(STORAGE_JWT_KEY);
+    clearStoredAuthToken();
     if (!wsClient.isOpen()) {
       wsClient.connect(defaultWsUrl);
     } else {
@@ -2881,6 +2983,13 @@ function replaceUrlToLobbyClean(): void {
 
 async function triggerUrlDirectJoin(roomId: string): Promise<void> {
   if (!SIX_DIGIT_ROOM_ID_RE.test(roomId)) {
+    return;
+  }
+  if (!loggedIn.value) {
+    pendingUrlJoinRoomId = roomId;
+    authReturnView.value = 'jieqi';
+    openAuthView('login');
+    showToast('请先登录后进入房间');
     return;
   }
   const activeRoomId =
@@ -3162,6 +3271,9 @@ watch(
 );
 
 function navigateToView(view: Exclude<AppView, 'game'>): void {
+  if (currentView.value === 'auth' && view !== 'auth') {
+    pendingUrlJoinRoomId = '';
+  }
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
   chatPopoverOpen.value = false;
@@ -3884,8 +3996,10 @@ onMounted(() => {
     // Fallback to defaults.
   }
 
-  const savedToken = sessionStorage.getItem(STORAGE_JWT_KEY) || '';
-  const savedNick = sessionStorage.getItem(STORAGE_NICKNAME_KEY) || '';
+  const storedAuth = loadStoredAuthToken();
+  const savedToken = storedAuth.token;
+  isPersistentAuthSession = storedAuth.persistent;
+  const savedNick = loadStoredNickname();
   if (savedNick) {
     myNickname.value = savedNick;
   }
@@ -3906,9 +4020,9 @@ onMounted(() => {
 
   initHistoryRouteFromLocation();
   if (pendingUrlJoinRoomId && !savedToken) {
-    const directRoomId = pendingUrlJoinRoomId;
-    pendingUrlJoinRoomId = '';
-    void triggerUrlDirectJoin(directRoomId);
+    authReturnView.value = 'jieqi';
+    openAuthView('login');
+    showToast('请先登录后进入房间');
   }
   document.addEventListener('fullscreenchange', handleFullscreenChange);
   document.addEventListener('pointerdown', handleDocumentPointerDown);
@@ -4198,6 +4312,7 @@ onBeforeUnmount(() => {
       :reset-nonce="authResetNonce"
       @switch-mode="switchAuthMode"
       @auth-success="handleAuthSuccess"
+      @toast="showToast"
       @backdrop-click="activeDrawer = null"
     />
 
