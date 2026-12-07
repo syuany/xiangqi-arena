@@ -240,6 +240,7 @@ button:active:not(:disabled) {
 }
 
 .home-mode-name {
+  font-family: 'XiangqiNotoSerif', 'Songti SC', 'SimSun', serif;
   font-size: 20px;
   font-weight: 600;
   letter-spacing: 0.06em;

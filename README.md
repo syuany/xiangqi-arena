@@ -46,5 +46,6 @@ cd web-client && npm install && npm run dev
 - **AI 引擎**：[Pikafish](https://github.com/official-pikafish/Pikafish) / PikaJieQi（GPL-3.0）
 - **棋类音效**：[lichess-org/lila](https://github.com/lichess-org/lila/tree/master/public/sound)
 - **壁纸来源**：Bing 每日壁纸、Wallhaven
+- **中文字体**（SIL OFL 1.1 子集化 WOFF2）：[思源宋体 (Noto Serif SC)](https://github.com/adobe-fonts/source-han-serif)、[霞鹜文楷 (LXGW WenKai)](https://github.com/lxgw/LxgwWenKai)、[钟齐志莽行书 (Zhi Mang Xing)](https://github.com/google/fonts/tree/main/ofl/zhimangxing)
 - **代码规范**：[Google Style Guides](https://github.com/google/styleguide)（CC-BY-3.0）
 - **基础框架**：Vue 3、TypeScript、Vite、Go、gRPC、Protobuf、Prometheus

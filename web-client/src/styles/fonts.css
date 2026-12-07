@@ -1,0 +1,23 @@
+@font-face {
+  font-family: 'XiangqiNotoSerif';
+  src: url('../assets/fonts/NotoSerifSC-Subset.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'XiangqiWenKai';
+  src: url('../assets/fonts/LXGWWenKai-Subset.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'XiangqiZhiMangXing';
+  src: url('../assets/fonts/ZhiMangXing-Subset.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}

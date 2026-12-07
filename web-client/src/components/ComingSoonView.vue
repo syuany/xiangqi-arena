@@ -75,6 +75,7 @@ button:active:not(:disabled) {
 
 .jieqi-lobby-title {
   margin: 0;
+  font-family: 'XiangqiNotoSerif', 'Songti SC', 'SimSun', serif;
   font-size: 28px;
   font-weight: 600;
   letter-spacing: 0.1em;

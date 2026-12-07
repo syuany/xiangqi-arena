@@ -364,19 +364,18 @@ function formatStepSeconds(stepMs: number): number {
   transform: rotate(45deg);
 }
 
-.pve-ready-title,
-.pve-ready-btn,
-.pvp-board-primary-btn,
-.pve-ready-stamp {
-  font-family: 'STKaiti', 'KaiTi', 'Kaiti SC', 'BiauKai', 'AR PL UKai CN', 'Songti SC', serif;
-}
-
 .pve-ready-title {
+  font-family: 'XiangqiNotoSerif', 'Songti SC', 'SimSun', serif;
   font-size: 20px;
   font-weight: 700;
   letter-spacing: 0.2em;
   text-indent: 0.2em;
   color: #3b2d20;
+}
+
+.pve-ready-btn,
+.pvp-board-primary-btn {
+  font-family: 'XiangqiWenKai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
 }
 
 .pve-ready-info {
@@ -459,8 +458,10 @@ function formatStepSeconds(stepMs: number): number {
     0 4px 12px rgba(120, 20, 14, 0.22);
   background: rgba(206, 56, 44, 0.84);
   color: #fdf6ec;
-  font-size: 22px;
-  font-weight: 700;
+  font-family: 'XiangqiZhiMangXing', 'XiangqiWenKai', 'STKaiti', 'KaiTi', cursive, serif;
+  font-size: 25px;
+  font-weight: 400;
+  line-height: 1.15;
   letter-spacing: 0.22em;
   text-indent: 0.22em;
   transform: rotate(-8deg);
