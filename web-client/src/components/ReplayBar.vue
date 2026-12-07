@@ -161,7 +161,7 @@ function handleSliderInput(ev: Event): void {
     </div>
     <div v-if="isBatchAnalyzing" class="replay-analysis-progress">
       <div class="replay-analysis-progress-meta">
-        <span>后台分析中 {{ analyzedCount }}/{{ totalAnalyzableSteps }} 步（可自由浏览）</span>
+        <span>后台分析中 {{ analyzedCount }}/{{ totalAnalyzableSteps }} 步</span>
         <span>{{ analysisPercent }}%</span>
       </div>
       <div

@@ -41,6 +41,7 @@ defineProps<{
   keyPrefix: 'top' | 'bot';
   showClock: boolean;
   clockClickable?: boolean;
+  showPresenceDot?: boolean;
   isFullscreen: boolean;
   hasBattleWallpaper: boolean;
 }>();
@@ -126,7 +127,7 @@ function handleCapturedImageSrc(
         <div class="player-name-row">
           <span class="player-name">{{ seat.nickname }}</span>
           <span
-            v-if="seat.seated"
+            v-if="seat.seated && showPresenceDot !== false"
             class="presence-dot"
             :class="{ online: seat.online }"
           />

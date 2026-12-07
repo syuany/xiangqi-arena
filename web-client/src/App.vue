@@ -4057,7 +4057,6 @@ onBeforeUnmount(() => {
             >
               <span class="room-code-badge-label">房间号</span>
               <span class="room-code-badge-num">{{ pvpLobbyState.room_id }}</span>
-              <span class="room-code-badge-copy">复制</span>
             </button>
           </div>
 
@@ -4067,6 +4066,7 @@ onBeforeUnmount(() => {
             key-prefix="top"
             :show-clock="Boolean(snapshot && topSeat.seated && !isUnlimitedGame)"
             :clock-clickable="canAdjustHudClock"
+            :show-presence-dot="!activeReplay"
             :is-fullscreen="isFullscreen"
             :has-battle-wallpaper="showBattleWallpaper"
             @clock-click="hudTimePickerOpen = true"
@@ -4113,6 +4113,7 @@ onBeforeUnmount(() => {
             key-prefix="bot"
             :show-clock="Boolean(snapshot && bottomSeat.seated && !isUnlimitedGame)"
             :clock-clickable="canAdjustHudClock"
+            :show-presence-dot="!activeReplay"
             :is-fullscreen="isFullscreen"
             :has-battle-wallpaper="showBattleWallpaper"
             @clock-click="hudTimePickerOpen = true"
@@ -4650,20 +4651,9 @@ button:active:not(:disabled) {
 }
 
 .room-code-badge-num {
-  font-weight: 600;
+  font-weight: 400;
   letter-spacing: 0.08em;
   font-variant-numeric: tabular-nums;
-}
-
-.room-code-badge-copy {
-  padding-left: 5px;
-  border-left: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  font-size: 10.5px;
-}
-
-.room-code-badge:hover .room-code-badge-copy {
-  color: var(--text-primary);
 }
 
 .board-frame {
@@ -5073,14 +5063,8 @@ button:active:not(:disabled) {
   border-color: rgba(255, 255, 255, 0.34);
 }
 
-.app-root.has-battle-wallpaper .room-code-badge-label,
-.app-root.has-battle-wallpaper .room-code-badge-copy {
+.app-root.has-battle-wallpaper .room-code-badge-label {
   color: rgba(243, 241, 236, 0.74);
-  border-left-color: rgba(255, 255, 255, 0.18);
-}
-
-.app-root.has-battle-wallpaper .room-code-badge:hover .room-code-badge-copy {
-  color: #f3f1ec;
 }
 
 .ctx-fade-enter-active,

@@ -364,10 +364,19 @@ function formatStepSeconds(stepMs: number): number {
   transform: rotate(45deg);
 }
 
+.pve-ready-title,
+.pvp-ready-title,
+.pve-ready-btn,
+.pvp-board-primary-btn,
+.pve-ready-stamp {
+  font-family: 'STKaiti', 'KaiTi', 'Kaiti SC', 'BiauKai', 'AR PL UKai CN', 'Songti SC', serif;
+}
+
 .pve-ready-title {
-  font-size: 17px;
+  font-size: 20px;
   font-weight: 700;
-  letter-spacing: 0.18em;
+  letter-spacing: 0.2em;
+  text-indent: 0.2em;
   color: #3b2d20;
 }
 
@@ -401,9 +410,10 @@ function formatStepSeconds(stepMs: number): number {
 .pve-ready-btn {
   height: 40px;
   border-radius: 999px;
-  font-size: 15px;
+  font-size: 18px;
   font-weight: 600;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.16em;
+  text-indent: 0.16em;
   cursor: pointer;
   transition: filter 0.14s ease, opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
 }
@@ -450,8 +460,8 @@ function formatStepSeconds(stepMs: number): number {
     0 4px 12px rgba(120, 20, 14, 0.22);
   background: rgba(206, 56, 44, 0.84);
   color: #fdf6ec;
-  font-size: 20px;
-  font-weight: 800;
+  font-size: 22px;
+  font-weight: 700;
   letter-spacing: 0.22em;
   text-indent: 0.22em;
   transform: rotate(-8deg);
@@ -509,8 +519,8 @@ function formatStepSeconds(stepMs: number): number {
 
 .pvp-ready-title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 500;
+  font-size: 19px;
+  font-weight: 600;
   letter-spacing: 0.24em;
   text-indent: 0.24em;
   color: #e8e4dc;

@@ -24,15 +24,12 @@ const LAST_MOVE_DEST_RATIO = 0.395;
 const LEGAL_DOT_RADIUS_RATIO = 0.16;
 const LEGAL_DOT_MIN_RADIUS_PX = 4.5;
 const LEGAL_CAPTURE_RING_RATIO = 0.43;
-const HINT_ORIGIN_DOT_RATIO = 0.105;
-const HINT_ORIGIN_DOT_MIN_PX = 4.2;
 const HINT_START_OFFSET_RATIO = 0.15;
 const HINT_SHAFT_START_HALF_W_RATIO = 0.048;
 const HINT_SHAFT_END_HALF_W_RATIO = 0.08;
 const HINT_ARROW_HEAD_LEN_RATIO = 0.34;
 const HINT_ARROW_HEAD_MIN_LEN_PX = 13;
 const HINT_ARROW_HEAD_HALF_W_RATIO = 0.21;
-const HINT_TARGET_HALO_RATIO = 0.42;
 const MAX_DPR = 2.5;
 const IMAGE_RETRY_COOLDOWN_MS = 3000;
 const SKINS_BASE_PATH = '/assets/skins';
@@ -1284,94 +1281,62 @@ export class BoardRenderer {
     const fromPt = this.toDisplayCoords(move.from, perspective);
     const toPt = this.toDisplayCoords(move.to, perspective);
 
-    ctx.save();
-
-    // Subtle soft translucent target halo at destination
-    const haloRadius = cellSize * HINT_TARGET_HALO_RATIO;
-    const haloGrad = ctx.createRadialGradient(
-      toPt.x,
-      toPt.y,
-      haloRadius * 0.25,
-      toPt.x,
-      toPt.y,
-      haloRadius,
-    );
-    haloGrad.addColorStop(0, 'rgba(56, 189, 248, 0.04)');
-    haloGrad.addColorStop(0.75, 'rgba(56, 189, 248, 0.14)');
-    haloGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
-    ctx.fillStyle = haloGrad;
-    ctx.beginPath();
-    ctx.arc(toPt.x, toPt.y, haloRadius, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(toPt.x, toPt.y, haloRadius * 0.94, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // Subtle small translucent origin dot
-    const originDotRadius = Math.max(
-      HINT_ORIGIN_DOT_MIN_PX,
-      cellSize * HINT_ORIGIN_DOT_RATIO,
-    );
-    ctx.fillStyle = 'rgba(125, 211, 252, 0.5)';
-    ctx.beginPath();
-    ctx.arc(fromPt.x, fromPt.y, originDotRadius, 0, Math.PI * 2);
-    ctx.fill();
-
     // Sleek tapered translucent ice-cyan gradient arrow from origin to destination
     const dx = toPt.x - fromPt.x;
     const dy = toPt.y - fromPt.y;
     const dist = Math.hypot(dx, dy);
-    if (dist > cellSize * 0.35) {
-      const ux = dx / dist;
-      const uy = dy / dist;
-      const px = -uy;
-      const py = ux;
-
-      const startOffset = Math.min(cellSize * HINT_START_OFFSET_RATIO, dist * 0.2);
-      const startX = fromPt.x + ux * startOffset;
-      const startY = fromPt.y + uy * startOffset;
-
-      const headLen = Math.min(
-        Math.max(HINT_ARROW_HEAD_MIN_LEN_PX, cellSize * HINT_ARROW_HEAD_LEN_RATIO),
-        dist * 0.48,
-      );
-      const neckX = toPt.x - ux * headLen;
-      const neckY = toPt.y - uy * headLen;
-
-      const startHalfW = cellSize * HINT_SHAFT_START_HALF_W_RATIO;
-      const neckHalfW = cellSize * HINT_SHAFT_END_HALF_W_RATIO;
-      const headHalfW = cellSize * HINT_ARROW_HEAD_HALF_W_RATIO;
-
-      const arrowGrad = ctx.createLinearGradient(
-        startX,
-        startY,
-        toPt.x,
-        toPt.y,
-      );
-      arrowGrad.addColorStop(0, 'rgba(125, 211, 252, 0.35)');
-      arrowGrad.addColorStop(0.65, 'rgba(56, 189, 248, 0.72)');
-      arrowGrad.addColorStop(1, 'rgba(56, 189, 248, 0.85)');
-
-      ctx.shadowColor = 'rgba(15, 23, 42, 0.28)';
-      ctx.shadowBlur = 6;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1.5;
-
-      ctx.fillStyle = arrowGrad;
-      ctx.beginPath();
-      ctx.moveTo(startX + px * startHalfW, startY + py * startHalfW);
-      ctx.lineTo(neckX + px * neckHalfW, neckY + py * neckHalfW);
-      ctx.lineTo(neckX + px * headHalfW, neckY + py * headHalfW);
-      ctx.lineTo(toPt.x, toPt.y);
-      ctx.lineTo(neckX - px * headHalfW, neckY - py * headHalfW);
-      ctx.lineTo(neckX - px * neckHalfW, neckY - py * neckHalfW);
-      ctx.lineTo(startX - px * startHalfW, startY - py * startHalfW);
-      ctx.closePath();
-      ctx.fill();
+    if (dist <= cellSize * 0.35) {
+      return;
     }
+
+    ctx.save();
+
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const px = -uy;
+    const py = ux;
+
+    const startOffset = Math.min(cellSize * HINT_START_OFFSET_RATIO, dist * 0.2);
+    const startX = fromPt.x + ux * startOffset;
+    const startY = fromPt.y + uy * startOffset;
+
+    const headLen = Math.min(
+      Math.max(HINT_ARROW_HEAD_MIN_LEN_PX, cellSize * HINT_ARROW_HEAD_LEN_RATIO),
+      dist * 0.48,
+    );
+    const neckX = toPt.x - ux * headLen;
+    const neckY = toPt.y - uy * headLen;
+
+    const startHalfW = cellSize * HINT_SHAFT_START_HALF_W_RATIO;
+    const neckHalfW = cellSize * HINT_SHAFT_END_HALF_W_RATIO;
+    const headHalfW = cellSize * HINT_ARROW_HEAD_HALF_W_RATIO;
+
+    const arrowGrad = ctx.createLinearGradient(
+      startX,
+      startY,
+      toPt.x,
+      toPt.y,
+    );
+    arrowGrad.addColorStop(0, 'rgba(125, 211, 252, 0.35)');
+    arrowGrad.addColorStop(0.65, 'rgba(56, 189, 248, 0.72)');
+    arrowGrad.addColorStop(1, 'rgba(56, 189, 248, 0.85)');
+
+    ctx.shadowColor = 'rgba(15, 23, 42, 0.28)';
+    ctx.shadowBlur = 6;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1.5;
+
+    ctx.fillStyle = arrowGrad;
+    ctx.beginPath();
+    ctx.moveTo(startX + px * startHalfW, startY + py * startHalfW);
+    ctx.lineTo(neckX + px * neckHalfW, neckY + py * neckHalfW);
+    ctx.lineTo(neckX + px * headHalfW, neckY + py * headHalfW);
+    ctx.lineTo(toPt.x, toPt.y);
+    ctx.lineTo(neckX - px * headHalfW, neckY - py * headHalfW);
+    ctx.lineTo(neckX - px * neckHalfW, neckY - py * neckHalfW);
+    ctx.lineTo(startX - px * startHalfW, startY - py * startHalfW);
+    ctx.closePath();
+    ctx.fill();
 
     ctx.restore();
   }
