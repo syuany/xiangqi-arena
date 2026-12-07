@@ -375,7 +375,6 @@ const PVP_TIME_PRESETS: readonly TimeControlPreset[] = [
 
 const selectedPvpPresetId = ref<string>('10m-60s');
 const pvpLobbyState = ref<RoomLobbyNotify | null>(null);
-const showPostgameTimePicker = ref(false);
 const hudTimePickerOpen = ref(false);
 const roomDialogMode = ref<'create' | 'join' | null>(null);
 const LOW_TIME_WARN_SEC = 10;
@@ -2382,7 +2381,6 @@ function handleEnvelope(env: WsEnvelope): void {
       if (notify.phase === 'closed') {
         clearPvPRequestStates();
         pvpLobbyState.value = null;
-        showPostgameTimePicker.value = false;
         hudTimePickerOpen.value = false;
         snapshot.value = null;
         lastSettlement.value = null;
@@ -2401,7 +2399,6 @@ function handleEnvelope(env: WsEnvelope): void {
         prevLobby.step_timeout_ms !== notify.step_timeout_ms;
       pvpLobbyState.value = notify;
       if (notify.phase === 'playing') {
-        showPostgameTimePicker.value = false;
         hudTimePickerOpen.value = false;
         lastSettlement.value = null;
       } else if (
@@ -2451,7 +2448,6 @@ function handleEnvelope(env: WsEnvelope): void {
       clearPveReadyTimer();
       pveReadyStage.value = 'none';
       pvpLobbyState.value = null;
-      showPostgameTimePicker.value = false;
       loggedIn.value = false;
       isGuest.value = false;
       isMatching.value = false;
@@ -2520,7 +2516,6 @@ function resetBoardAndMatchState(): void {
   clearPveReadyTimer();
   pveReadyStage.value = 'none';
   pvpLobbyState.value = null;
-  showPostgameTimePicker.value = false;
   hudTimePickerOpen.value = false;
   lastCountdownTickKey = '';
   settlePendingRoomRestore();
@@ -4008,9 +4003,20 @@ onBeforeUnmount(() => {
     >
       <div class="stage-play-area">
         <div class="board-column">
-          <!-- Post-game settlement summary line only -->
+          <!-- Post-game settlement summary line + top-right PVP room code badge -->
           <div class="status-line">
-            <span v-if="boardStatusText">{{ boardStatusText }}</span>
+            <span class="status-line-text">{{ boardStatusText }}</span>
+            <button
+              v-if="pvpLobbyState && pvpLobbyState.room_id && !activeReplay"
+              type="button"
+              class="room-code-badge"
+              title="点击复制房间号"
+              @click="handleCopyRoomId(pvpLobbyState.room_id)"
+            >
+              <span class="room-code-badge-label">房间号</span>
+              <span class="room-code-badge-num">{{ pvpLobbyState.room_id }}</span>
+              <span class="room-code-badge-copy">复制</span>
+            </button>
           </div>
 
           <!-- Top player bar + compact mini captured pieces (ref/3.jpg) -->
@@ -4035,7 +4041,6 @@ onBeforeUnmount(() => {
             />
 
             <PvpOverlays
-              section="board"
               :pve-ready-stage="pveReadyStage"
               :has-snapshot="Boolean(snapshot)"
               :has-active-replay="Boolean(activeReplay)"
@@ -4069,22 +4074,6 @@ onBeforeUnmount(() => {
             :is-fullscreen="isFullscreen"
             :has-battle-wallpaper="showBattleWallpaper"
             @clock-click="hudTimePickerOpen = true"
-          />
-
-          <!-- Non-blocking PVP Post-Game Rematch Bar (keeps final checkmate board visible) -->
-          <PvpOverlays
-            section="postgame"
-            :has-active-replay="Boolean(activeReplay)"
-            :pvp-lobby-state="pvpLobbyState"
-            :my-pvp-ready="myPvpReady"
-            :is-pvp-host="isPvpHost"
-            :presets="PVP_TIME_PRESETS"
-            :board-status-text="boardStatusText"
-            :show-postgame-time-picker="showPostgameTimePicker"
-            @toggle-pvp-ready="handleTogglePvpReady"
-            @toggle-postgame-time-picker="showPostgameTimePicker = !showPostgameTimePicker"
-            @leave-room="handleLeaveRoomClick"
-            @select-preset="handleSelectPvpTimePreset"
           />
 
           <!-- Compact replay playback bar when reviewing a saved match -->
@@ -4572,11 +4561,63 @@ button:active:not(:disabled) {
 .status-line {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   color: var(--text-secondary);
   padding: 0 2px;
-  min-height: 18px;
+  min-height: 22px;
+}
+
+.status-line-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-code-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.room-code-badge:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.room-code-badge-label {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.room-code-badge-num {
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+
+.room-code-badge-copy {
+  padding-left: 5px;
+  border-left: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+}
+
+.room-code-badge:hover .room-code-badge-copy {
+  color: var(--text-primary);
 }
 
 .board-frame {
@@ -4970,6 +5011,30 @@ button:active:not(:disabled) {
 
 .app-root.has-battle-wallpaper .status-line {
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.78), 0 0 8px rgba(0, 0, 0, 0.45);
+}
+
+.app-root.has-battle-wallpaper .room-code-badge {
+  background: rgba(16, 18, 24, 0.62);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: #f3f1ec;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  text-shadow: none;
+}
+
+.app-root.has-battle-wallpaper .room-code-badge:hover {
+  background: rgba(24, 28, 36, 0.78);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.app-root.has-battle-wallpaper .room-code-badge-label,
+.app-root.has-battle-wallpaper .room-code-badge-copy {
+  color: rgba(243, 241, 236, 0.74);
+  border-left-color: rgba(255, 255, 255, 0.18);
+}
+
+.app-root.has-battle-wallpaper .room-code-badge:hover .room-code-badge-copy {
+  color: #f3f1ec;
 }
 
 .ctx-fade-enter-active,

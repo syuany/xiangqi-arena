@@ -1,14 +1,3 @@
-<script lang="ts">
-/** Preset PVP match time-control configuration (total game time + per-step limit). */
-export interface PvpTimePreset {
-  readonly id: string;
-  readonly label: string;
-  readonly desc: string;
-  readonly totalMs: number;
-  readonly stepMs: number;
-}
-</script>
-
 <script setup lang="ts">
 import { type RoomLobbyNotify, Side, type SideValue } from '../game/types';
 
@@ -16,7 +5,6 @@ const MS_PER_SECOND = 1000;
 const MS_PER_MINUTE = 60_000;
 
 defineProps<{
-  section: 'board' | 'postgame';
   pveReadyStage?: 'none' | 'waiting' | 'stamped';
   hasSnapshot?: boolean;
   hasActiveReplay: boolean;
@@ -26,27 +14,21 @@ defineProps<{
   opponentPvpReady?: boolean;
   opponentPvpSeated?: boolean;
   myPvpReady: boolean;
-  isPvpHost?: boolean;
-  presets?: readonly PvpTimePreset[];
   topSeatReady?: boolean;
   bottomSeatReady?: boolean;
   incomingDrawOffer?: boolean;
   incomingUndoOffer?: boolean;
   undoCountdownSec?: number;
-  boardStatusText?: string;
-  showPostgameTimePicker?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'confirm-pve-ready'): void;
   (e: 'cancel-pve-ready'): void;
   (e: 'copy-room-id', roomId: string): void;
-  (e: 'select-preset', preset: PvpTimePreset): void;
   (e: 'toggle-pvp-ready'): void;
   (e: 'leave-room'): void;
   (e: 'reply-draw-offer', accept: boolean): void;
   (e: 'reply-undo-offer', accept: boolean): void;
-  (e: 'toggle-postgame-time-picker'): void;
 }>();
 
 function formatTotalMinutes(totalMs: number): number {
@@ -56,15 +38,10 @@ function formatTotalMinutes(totalMs: number): number {
 function formatStepSeconds(stepMs: number): number {
   return Math.max(1, Math.round(stepMs / MS_PER_SECOND));
 }
-
-function formatTimeControlLabel(totalMs: number, stepMs: number): string {
-  return `局时 ${formatTotalMinutes(totalMs)} 分钟 · 步时 ${formatStepSeconds(stepMs)} 秒`;
-}
 </script>
 
 <template>
-  <template v-if="section === 'board'">
-    <!-- Classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) -->
+  <!-- Classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) -->
     <Transition name="ready-fade">
       <div
         v-if="pveReadyStage && pveReadyStage !== 'none' && !hasSnapshot && !hasActiveReplay"
@@ -253,6 +230,24 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
       </div>
     </div>
 
+    <!-- In-board lower-center post-game rematch actions (flex row ready for future sibling buttons) -->
+    <Transition name="ready-fade">
+      <div
+        v-if="pvpLobbyState && pvpLobbyState.phase === 'postgame' && !hasActiveReplay"
+        class="pvp-postgame-board-actions"
+        role="group"
+        aria-label="对局结束操作"
+      >
+        <button
+          class="pve-ready-btn pvp-board-primary-btn"
+          type="button"
+          @click="emit('toggle-pvp-ready')"
+        >
+          {{ myPvpReady ? '取消准备' : '再来一局' }}
+        </button>
+      </div>
+    </Transition>
+
     <!-- Non-blocking PVP draw/undo interactive prompt pill -->
     <Transition name="overlay-fade">
       <div
@@ -303,74 +298,6 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
         </div>
       </div>
     </Transition>
-  </template>
-
-  <!-- Non-blocking PVP Post-Game Rematch Bar (keeps final checkmate board visible) -->
-  <div
-    v-else-if="pvpLobbyState && pvpLobbyState.phase === 'postgame' && !hasActiveReplay"
-    class="pvp-postgame-bar"
-    role="region"
-    aria-label="对局结束操作栏"
-  >
-    <div class="pvp-postgame-top">
-      <div class="pvp-postgame-status">
-        <span class="pvp-postgame-badge">{{ boardStatusText || '对局结束' }}</span>
-        <span class="pvp-postgame-meta">
-          房号 {{ pvpLobbyState.room_id }} ·
-          {{
-            formatTimeControlLabel(
-              pvpLobbyState.total_timeout_ms,
-              pvpLobbyState.step_timeout_ms,
-            )
-          }}
-        </span>
-      </div>
-      <div class="pvp-postgame-actions">
-        <button
-          class="solid-btn compact"
-          type="button"
-          @click="emit('toggle-pvp-ready')"
-        >
-          {{ myPvpReady ? '取消准备' : '再来一局' }}
-        </button>
-        <button
-          v-if="isPvpHost"
-          class="ghost-btn"
-          type="button"
-          @click="emit('toggle-postgame-time-picker')"
-        >
-          调时设置
-        </button>
-        <button
-          class="ghost-btn"
-          type="button"
-          @click="emit('leave-room')"
-        >
-          退出房间
-        </button>
-      </div>
-    </div>
-    <div
-      v-if="isPvpHost && showPostgameTimePicker"
-      class="pvp-postgame-presets"
-    >
-      <button
-        v-for="preset in presets"
-        :key="`pg-${preset.id}`"
-        type="button"
-        class="pvp-preset-chip compact"
-        :class="{
-          active:
-            pvpLobbyState.total_timeout_ms === preset.totalMs &&
-            pvpLobbyState.step_timeout_ms === preset.stepMs,
-        }"
-        @click="emit('select-preset', preset)"
-      >
-        <span>{{ preset.label }}</span>
-        <small>{{ preset.desc }}</small>
-      </button>
-    </div>
-  </div>
 </template>
 
 <style scoped>
@@ -478,7 +405,7 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
   font-weight: 600;
   letter-spacing: 0.12em;
   cursor: pointer;
-  transition: transform 0.14s ease, filter 0.14s ease, opacity 0.14s ease;
+  transition: filter 0.14s ease, opacity 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
 }
 
 .pve-ready-btn.start {
@@ -498,8 +425,7 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
 }
 
 .pve-ready-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
-  filter: brightness(1.03);
+  filter: brightness(1.04);
 }
 
 .pve-ready-btn:disabled {
@@ -700,165 +626,27 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
 }
 
-.pvp-preset-chip {
-  display: inline-flex;
-  flex-direction: column;
+.pvp-postgame-board-actions {
+  position: absolute;
+  left: 50%;
+  bottom: 25%;
+  transform: translateX(-50%);
+  z-index: 9;
+  display: flex;
   align-items: center;
   justify-content: center;
-  gap: 1px;
-  min-width: 0;
-  padding: 5px 2px;
-  border-radius: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(24, 26, 32, 0.56);
-  color: #e4e5e7;
-  font-size: 11px;
-  font-weight: 600;
+  gap: 12px;
+  max-width: calc(100% - 32px);
+}
+
+.pvp-board-primary-btn {
+  min-width: 148px;
+  padding: 0 26px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: #f2efe9;
+  color: #14161b;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.34);
   white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-.pvp-preset-chip small {
-  font-size: 9px;
-  font-weight: 400;
-  opacity: 0.85;
-  white-space: nowrap;
-}
-
-.pvp-preset-chip:hover {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(214, 184, 128, 0.45);
-}
-
-.pvp-preset-chip.active {
-  background: rgba(214, 184, 128, 0.22);
-  border-color: rgba(214, 184, 128, 0.72);
-  color: #f7e6c4;
-}
-
-/* Batch L/N: Borderless Non-blocking PVP Post-Game Rematch Bar */
-.pvp-postgame-bar {
-  margin-top: 4px;
-  padding: 6px 2px;
-  border-radius: 0;
-  background: transparent;
-  border: none;
-  box-shadow: none;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.pvp-postgame-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.pvp-postgame-status {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.72);
-}
-
-.pvp-postgame-badge {
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: rgba(201, 88, 79, 0.24);
-  border: 1px solid rgba(201, 88, 79, 0.5);
-  color: #f8fafc;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.pvp-postgame-meta {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.pvp-postgame-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.pvp-postgame-presets {
-  width: 100%;
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
-  padding-top: 4px;
-}
-
-.pvp-preset-chip.compact {
-  background: rgba(24, 26, 32, 0.52);
-  border-color: rgba(255, 255, 255, 0.16);
-  color: var(--text-primary);
-}
-
-.pvp-preset-chip.compact:hover {
-  background: rgba(34, 38, 48, 0.72);
-  border-color: rgba(255, 255, 255, 0.32);
-}
-
-.pvp-preset-chip.compact.active {
-  background: #b8372a;
-  border-color: #9b2c20;
-  color: #ffffff;
-}
-
-.solid-btn {
-  height: 34px;
-  padding: 0 14px;
-  border-radius: 6px;
-  border: none;
-  background: var(--solid-bg);
-  color: var(--solid-text);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.solid-btn.compact {
-  height: 30px;
-  padding: 0 12px;
-  font-size: 12px;
-}
-
-.solid-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
-.ghost-btn {
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: transparent;
-  color: var(--text-primary);
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.ghost-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-}
-
-.ghost-btn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
 }
 
 .pvp-request-stack {
@@ -946,19 +734,6 @@ function formatTimeControlLabel(totalMs: number, stepMs: number): string {
   .pvp-ready-card {
     width: min(92%, 340px);
     padding: 20px 18px 18px;
-  }
-
-  .pvp-postgame-presets {
-    gap: 3px;
-  }
-
-  .pvp-preset-chip {
-    padding: 4px 1px;
-    font-size: 10px;
-  }
-
-  .pvp-preset-chip small {
-    font-size: 8px;
   }
 }
 </style>

@@ -39,11 +39,11 @@ const emit = defineEmits<{
       :class="`mode-${mode}`"
       role="dialog"
       aria-modal="false"
-      :aria-label="mode === 'create' ? '创建好友房间' : '加入好友房间'"
+      :aria-label="mode === 'create' ? '创建房间' : '加入房间'"
     >
       <div class="room-popover-header">
         <span class="room-popover-title">
-          {{ mode === 'create' ? '创建好友房间' : '加入好友房间' }}
+          {{ mode === 'create' ? '创建房间' : '加入房间' }}
         </span>
         <button
           class="drawer-close"
