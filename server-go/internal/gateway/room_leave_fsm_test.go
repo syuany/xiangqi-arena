@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -293,5 +294,147 @@ func TestGatewayPlayingPVPBothOnlineGameOverEntersPostGame(t *testing.T) {
 	b := gw.getRoomBinding(roomID)
 	if b == nil || b.phase != RoomPhasePostGame {
 		t.Fatalf("expected room binding in RoomPhasePostGame, got %+v", b)
+	}
+}
+
+func TestJoinDestroyedOrOrphanedBattleRoomReturnsNotFound(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, guestConn, hostLogin, guestLogin, roomID, matchID := setupPlayingFriendPVPRoom(t, wsURL, "ZombieA", "ZombieB")
+	defer func() { _ = hostConn.Close() }()
+	defer func() { _ = guestConn.Close() }()
+
+	// Destroy room in Gateway, then re-seed a stale room directly in the battle backend
+	// to simulate gRPC where RemoveRoom is a no-op and C++ still holds the old room.
+	gw.destroyRoom(roomID)
+	_, err := backend.CreateRoom(context.Background(), rpc.CreateRoomParams{
+		RoomID:        roomID,
+		MatchID:       matchID,
+		Mode:          rpc.GameModeJieqi,
+		RedUID:        hostLogin.UID,
+		RedNickname:   hostLogin.Nickname,
+		BlackUID:      guestLogin.UID,
+		BlackNickname: guestLogin.Nickname,
+	})
+	if err != nil {
+		t.Fatalf("seed orphaned battle room failed: %v", err)
+	}
+
+	joinEnv := wsSendAndRead(t, hostConn, CmdRoomJoinReq, 10, RoomJoinReq{RoomID: roomID})
+	if joinEnv.Code != ErrRoomNotFound {
+		t.Fatalf("expected ErrRoomNotFound for orphaned battle room, got %+v", joinEnv)
+	}
+	if b := gw.getRoomBinding(roomID); b != nil {
+		t.Fatalf("expected no resurrected room binding, got %+v", b)
+	}
+	if got := gw.roomOfUID(hostLogin.UID); got != "" {
+		t.Fatalf("expected host unbound from uidRoom, got %q", got)
+	}
+}
+
+func TestLeaveBrokenOrFinishedRoomDoesNotRecordEscape(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, guestConn, hostLogin, guestLogin, roomID, _ := setupPlayingFriendPVPRoom(t, wsURL, "NoEscA", "NoEscB")
+	defer func() { _ = hostConn.Close() }()
+	defer func() { _ = guestConn.Close() }()
+
+	// Simulate battle backend losing the room (e.g. C++ restart or already removed)
+	// while Gateway still thinks the room is in RoomPhasePlaying.
+	if err := backend.RemoveRoom(context.Background(), roomID); err != nil {
+		t.Fatalf("remove battle room failed: %v", err)
+	}
+
+	leaveEnv := wsSendAndRead(t, hostConn, CmdLeaveRoomReq, 10, LeaveRoomReq{RoomID: roomID})
+	if leaveEnv.Cmd != CmdLeaveRoomResp || leaveEnv.Code != ErrOK {
+		t.Fatalf("expected LeaveRoomResp OK, got %+v", leaveEnv)
+	}
+
+	uA, ok := gw.users.GetByUID(hostLogin.UID)
+	if !ok {
+		t.Fatalf("expected user A to exist")
+	}
+	if uA.EscapeCount != 0 {
+		t.Fatalf("expected A EscapeCount=0 on broken/missing battle room, got %d", uA.EscapeCount)
+	}
+	if gw.getRoomBinding(roomID) != nil {
+		t.Fatalf("expected broken room %q cleaned up", roomID)
+	}
+	if gw.roomOfUID(hostLogin.UID) != "" || gw.roomOfUID(guestLogin.UID) != "" {
+		t.Fatalf("expected both players unbound from broken room %q", roomID)
+	}
+}
+
+func TestPostGameReplayRejoinAndRematchFlow(t *testing.T) {
+	backend := newMockBattleBackend()
+	defer func() { _ = backend.Close() }()
+
+	gw := NewServer(NewHub(), NewRouter(), backend)
+	defer gw.Shutdown()
+
+	ts := httptest.NewServer(http.HandlerFunc(gw.ServeWS))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	hostConn, guestConn, hostLogin, guestLogin, roomID, _ := setupPlayingFriendPVPRoom(t, wsURL, "ReplayA", "StayInRoomB")
+	defer func() { _ = hostConn.Close() }()
+	defer func() { _ = guestConn.Close() }()
+
+	// 1. Round 1 finishes via resign -> both enter postgame.
+	_ = wsSendAndRead(t, guestConn, CmdResignReq, 4, ResignReq{RoomID: roomID})
+	_ = wsReadEnv(t, guestConn) // GameOverNotify / RoomLobbyNotify(postgame)
+	_ = wsReadEnv(t, hostConn)  // GameOverNotify
+	_ = wsReadEnv(t, hostConn)  // RoomLobbyNotify(postgame)
+
+	// 2. A leaves room to watch replay -> B stays as host in WAITING phase.
+	leaveA := wsSendAndRead(t, hostConn, CmdLeaveRoomReq, 5, LeaveRoomReq{RoomID: roomID})
+	if leaveA.Cmd != CmdLeaveRoomResp || leaveA.Code != ErrOK {
+		t.Fatalf("expected A leave OK, got %+v", leaveA)
+	}
+	_ = wsReadEnv(t, guestConn) // rebuilt waiting Snapshot
+	_ = wsReadEnv(t, guestConn) // pregame RoomLobbyNotify
+
+	// Even if the underlying C++ waiting room was dropped transiently, A's rejoin should self-heal.
+	_ = backend.RemoveRoom(context.Background(), roomID)
+
+	// 3. A rejoins B's room cleanly -> no "room not found".
+	rejoinA := wsSendAndRead(t, hostConn, CmdRoomJoinReq, 6, RoomJoinReq{RoomID: roomID})
+	if rejoinA.Cmd != CmdRoomSnapshotNotify || rejoinA.Code != ErrOK {
+		t.Fatalf("expected A rejoin OK, got %+v", rejoinA)
+	}
+	_ = wsReadEnv(t, hostConn)  // RoomLobbyNotify(pregame)
+	_ = wsReadEnv(t, guestConn) // Snapshot
+	_ = wsReadEnv(t, guestConn) // RoomLobbyNotify(pregame)
+
+	// 4. Both players ready -> Round 2 starts cleanly.
+	_ = wsSendAndRead(t, guestConn, CmdRoomReadyReq, 7, RoomReadyReq{RoomID: roomID, Ready: true})
+	_ = wsReadEnv(t, hostConn) // RoomLobbyNotify
+	startEnv := wsSendAndRead(t, hostConn, CmdRoomReadyReq, 7, RoomReadyReq{RoomID: roomID, Ready: true})
+	if startEnv.Cmd != CmdRoomSnapshotNotify || startEnv.Code != ErrOK {
+		t.Fatalf("expected Round 2 start snapshot OK, got %+v", startEnv)
+	}
+	var startSnap rpc.RoomSnapshot
+	_ = json.Unmarshal(startEnv.Payload, &startSnap)
+	if startSnap.State != rpc.RoomStatePlaying {
+		t.Fatalf("expected Round 2 State=PLAYING, got %+v", startSnap.State)
+	}
+	if startSnap.RedPlayer.UID != guestLogin.UID || startSnap.BlackPlayer.UID != hostLogin.UID {
+		t.Fatalf("unexpected players in Round 2: red=%d black=%d", startSnap.RedPlayer.UID, startSnap.BlackPlayer.UID)
 	}
 }

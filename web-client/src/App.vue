@@ -1696,6 +1696,16 @@ function handleEnvelope(env: WsEnvelope): void {
       if (data.room_id) {
         joinRoomIdInput.value = data.room_id;
         void restoreActiveRoomOnLogin(data.room_id);
+      } else if (
+        !activeReplay.value &&
+        (pvpLobbyState.value !== null || snapshot.value !== null)
+      ) {
+        const wasInGameView = currentView.value === 'game';
+        resetBoardAndMatchState();
+        if (wasInGameView) {
+          currentView.value = 'home';
+          showToast('房间已过期或已关闭');
+        }
       }
       break;
     }
@@ -1946,7 +1956,20 @@ function handleEnvelope(env: WsEnvelope): void {
           showToast('已悔棋（本局结算积分将减半）');
         }
       }
-      if (snap.state !== RoomState.PLAYING) {
+      if (snap.state === RoomState.PLAYING) {
+        if (pvpLobbyState.value) {
+          if (pvpLobbyState.value.room_id === snap.room_id) {
+            if (pvpLobbyState.value.phase !== 'playing') {
+              pvpLobbyState.value = {
+                ...pvpLobbyState.value,
+                phase: 'playing',
+              };
+            }
+          } else {
+            pvpLobbyState.value = null;
+          }
+        }
+      } else {
         isCheck.value = false;
       }
       if (isRestoringThisRoom) {

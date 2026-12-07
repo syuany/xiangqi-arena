@@ -341,9 +341,29 @@ func (s *Server) rebuildWaitingRoomForHost(ctx context.Context, roomID string, u
 }
 
 // leavePlayingPvPRoom 处理 PVP 对局进行中（RoomPhasePlaying）的主动退出房间：
+//   - 若战斗服已无该房间、房间已结束/处于等待态或席位不完整，不计逃跑次数，直接清理房间绑定；
 //   - Case A（对手尚未主动离开）：标记本方已离开、解除 uidRoom 绑定、累加逃跑次数，并复用断线通知逻辑（对手看到离线，超时判负）；
 //   - Case B（对手先前已主动离开）：不计逃跑次数，立即判本方因对手掉线超时获胜并销毁房间。
 func (s *Server) leavePlayingPvPRoom(ctx context.Context, roomID string, uid int64) bool {
+	preBinding := s.getRoomBinding(roomID)
+	if preBinding == nil || preBinding.isPvE || preBinding.phase != RoomPhasePlaying {
+		return false
+	}
+	if uid != preBinding.redUID && uid != preBinding.blackUID {
+		return false
+	}
+	if preBinding.redUID == 0 || preBinding.blackUID == 0 {
+		s.destroyRoom(roomID)
+		return true
+	}
+	if s.battle != nil {
+		snap, snapErr := s.battle.GetSnapshot(ctx, roomID, uid)
+		if snapErr != nil || snap == nil || snap.State != rpc.RoomStatePlaying {
+			s.destroyRoom(roomID)
+			return true
+		}
+	}
+
 	var (
 		alreadyLeft bool
 		oppLeft     bool
@@ -357,6 +377,11 @@ func (s *Server) leavePlayingPvPRoom(ctx context.Context, roomID string, uid int
 	if !ok || cur == nil || cur.isPvE || cur.phase != RoomPhasePlaying {
 		s.roomMu.Unlock()
 		return false
+	}
+	if cur.redUID == 0 || cur.blackUID == 0 {
+		s.roomMu.Unlock()
+		s.destroyRoom(roomID)
+		return true
 	}
 	switch uid {
 	case cur.redUID:

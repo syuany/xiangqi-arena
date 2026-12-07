@@ -1,6 +1,7 @@
 #ifndef XIANGQI_BATTLE_ROOM_MANAGER_H_
 #define XIANGQI_BATTLE_ROOM_MANAGER_H_
 
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <shared_mutex>
@@ -35,6 +36,8 @@ class RoomManager {
 
   std::shared_ptr<Room> FindRoom(const std::string& room_id) const;
   void RemoveRoom(const std::string& room_id);
+  size_t SweepFinishedRooms(
+      std::chrono::milliseconds max_age = std::chrono::minutes(5));
   size_t ActiveRoomCount() const;
 
  private:

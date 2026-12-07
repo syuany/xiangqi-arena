@@ -225,6 +225,41 @@ func (s *Server) handleRoomCreate(ctx context.Context, sess Session, seq uint64,
 	return nil
 }
 
+// ensureWaitingBattleSnapshot fetches the battle snapshot for a WAITING interactive room,
+// recreating a clean waiting room in the battle backend if the underlying C++ room is missing.
+func (s *Server) ensureWaitingBattleSnapshot(ctx context.Context, roomID string, binding *roomBinding, viewerUID int64) (*rpc.RoomSnapshot, error) {
+	if s.battle == nil || binding == nil {
+		return nil, errors.New("battle backend unavailable")
+	}
+	snap, err := s.battle.GetSnapshot(ctx, roomID, viewerUID)
+	if err == nil && snap != nil {
+		return snap, nil
+	}
+	newMatchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
+	created, createErr := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
+		RoomID:         roomID,
+		MatchID:        newMatchID,
+		Mode:           binding.mode,
+		RedUID:         binding.redUID,
+		RedNickname:    binding.redNickname,
+		BlackUID:       0,
+		StepTimeoutMs:  binding.stepTimeoutMs,
+		TotalTimeoutMs: binding.totalTimeoutMs,
+	})
+	if createErr != nil || created == nil {
+		if createErr != nil {
+			return nil, fmt.Errorf("recreate waiting battle room: %w", createErr)
+		}
+		return nil, errors.New("recreate waiting battle room returned nil snapshot")
+	}
+	s.roomMu.Lock()
+	if cur, ok := s.rooms[roomID]; ok && cur != nil && cur.phase == RoomPhaseWaiting {
+		cur.matchID = created.MatchID
+	}
+	s.roomMu.Unlock()
+	return created, nil
+}
+
 func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, payload []byte) error {
 	if sess.UID() == 0 {
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrUnauthorized, "please login first")
@@ -242,22 +277,29 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 	}
 	roomID := strings.TrimSpace(req.RoomID)
 
+	// Gateway 房间表是权威注册表：已销毁或不存在的房间绝不穿透到 C++ 战斗服，
+	// 防止因 gRPC 侧残留旧房间导致复活僵尸局或错建 requireReady=false 绑定。
+	existingBinding := s.getRoomBinding(roomID)
+	if existingBinding == nil {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "房间不存在或已关闭")
+		return nil
+	}
+
 	// 若玩家在当前进行中对局内已主动退出房间，禁止在对局结束前重连回该局；
 	// 待对局结算并腾空席位后，方可重新加入。
-	existingBinding := s.getRoomBinding(roomID)
-	if existingBinding != nil && existingBinding.phase == RoomPhasePlaying && existingBinding.hasPlayerLeft(sess.UID()) {
+	if existingBinding.phase == RoomPhasePlaying && existingBinding.hasPlayerLeft(sess.UID()) {
 		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "已离开当前对局，对局结束后方可重新进入")
 		return nil
 	}
 
 	// 若该房间启用了赛前/赛后准备流程（好友建房 PVP），入座逻辑在 Gateway 准备态管理，
 	// 直到双方均点击「准备」后才向 C++ 战斗服开局计时。
-	if existingBinding != nil && existingBinding.requireReady {
+	if existingBinding.requireReady {
 		if existingBinding.phase == RoomPhaseWaiting {
 			if sess.UID() == existingBinding.redUID || sess.UID() == existingBinding.blackUID {
-				snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+				snap, snapErr := s.ensureWaitingBattleSnapshot(ctx, roomID, existingBinding, sess.UID())
 				if snapErr != nil || snap == nil {
-					s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+					s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "房间不存在或已关闭")
 					return nil
 				}
 				s.applyLobbyGuestToSnapshot(snap, existingBinding)
@@ -281,7 +323,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 			cur, ok := s.rooms[roomID]
 			if !ok || cur == nil || cur.phase != RoomPhaseWaiting {
 				s.roomMu.Unlock()
-				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "房间不存在或已关闭")
 				return nil
 			}
 			if cur.blackUID != 0 && cur.blackUID != sess.UID() {
@@ -299,9 +341,20 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 			s.roomMu.Unlock()
 
 			s.matchPool.Cancel(sess.UID())
-			snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID())
+			snap, snapErr := s.ensureWaitingBattleSnapshot(ctx, roomID, updated, sess.UID())
 			if snapErr != nil || snap == nil {
-				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+				s.roomMu.Lock()
+				if cur, ok := s.rooms[roomID]; ok && cur != nil && cur.blackUID == sess.UID() {
+					cur.blackUID = 0
+					cur.blackNickname = ""
+					cur.blackELO = 0
+					cur.blackReady = false
+				}
+				if s.uidRoom[sess.UID()] == roomID {
+					delete(s.uidRoom, sess.UID())
+				}
+				s.roomMu.Unlock()
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "房间不存在或已关闭")
 				return nil
 			}
 			s.applyLobbyGuestToSnapshot(snap, updated)
@@ -322,7 +375,7 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 				snapErr = nil
 			}
 			if snapErr != nil || snap == nil {
-				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "room not found")
+				s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrRoomNotFound, "房间不存在或已关闭")
 				return nil
 			}
 			s.attachSnapshotSkins(ctx, snap)

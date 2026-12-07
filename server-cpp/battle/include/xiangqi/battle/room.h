@@ -103,6 +103,7 @@ class Room : public std::enable_shared_from_this<Room> {
     return config_.step_timeout_ms == 0 && config_.total_timeout_ms == 0;
   }
   RoomState State() const;
+  bool IsFinishedOlderThan(std::chrono::milliseconds max_age) const;
   GameOverInfo GetGameOverInfo() const;
 
   MoveResult SubmitMove(int64_t uid, const Move& move);
@@ -148,6 +149,7 @@ class Room : public std::enable_shared_from_this<Room> {
   GameOverReason game_over_reason_ = GameOverReason::kNone;
 
   Clock::time_point turn_started_at_{};
+  Clock::time_point finished_at_{};
   TimerScheduler::TimerId step_timer_id_ = 0;
   uint64_t step_timer_gen_ = 0;
 };

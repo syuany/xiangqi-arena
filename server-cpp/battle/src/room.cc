@@ -145,6 +145,14 @@ RoomState Room::State() const {
   return state_;
 }
 
+bool Room::IsFinishedOlderThan(std::chrono::milliseconds max_age) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (state_ != RoomState::kFinished || finished_at_ == Clock::time_point{}) {
+    return false;
+  }
+  return (Clock::now() - finished_at_) >= max_age;
+}
+
 GameOverInfo Room::GetGameOverInfo() const {
   std::lock_guard<std::mutex> lock(mu_);
   return GameOverInfo{
@@ -200,6 +208,7 @@ MoveResult Room::SubmitMove(int64_t uid, const Move& move) {
 
     if (res.game_over) {
       state_ = RoomState::kFinished;
+      finished_at_ = Clock::now();
       winner_ = res.winner;
       game_over_reason_ = res.game_over_reason;
       CancelAllTimersLocked();
@@ -288,6 +297,7 @@ bool Room::Resign(int64_t uid, GameOverInfo* out, std::string* reason) {
     }
 
     state_ = RoomState::kFinished;
+    finished_at_ = Clock::now();
     winner_ = OpponentOf(side);
     game_over_reason_ = GameOverReason::kResign;
     CancelAllTimersLocked();
@@ -481,6 +491,7 @@ void Room::OnStepTimeout(uint64_t expected_gen, bool is_total_timeout) {
     }
 
     state_ = RoomState::kFinished;
+    finished_at_ = Clock::now();
     winner_ = OpponentOf(loser);
     game_over_reason_ = is_total_timeout ? GameOverReason::kTotalTimeout
                                          : GameOverReason::kStepTimeout;
@@ -527,11 +538,13 @@ void Room::OnDisconnectTimeout(int64_t uid, uint64_t expected_gen) {
     if (!IsUnlimitedTime()) {
       const int64_t elapsed = ElapsedTurnMsLocked();
       RoomPlayer& active = PlayerBySideLocked(logic_->CurrentTurn());
-      active.total_left_ms = std::max<int64_t>(0, active.total_left_ms - elapsed);
+      active.total_left_ms =
+          std::max<int64_t>(0, active.total_left_ms - elapsed);
       active.step_left_ms = std::max<int64_t>(0, active.step_left_ms - elapsed);
     }
 
     state_ = RoomState::kFinished;
+    finished_at_ = Clock::now();
     winner_ = OpponentOf(player->side);
     game_over_reason_ = GameOverReason::kDisconnectTimeout;
     player->disconnect_timer_id = 0;

@@ -1,13 +1,21 @@
 #include "xiangqi/battle/room_manager.h"
 
 #include <cassert>
+#include <chrono>
 #include <utility>
+#include <vector>
 
 #include "xiangqi/engine/banqi_logic.h"
 #include "xiangqi/engine/jieqi_logic.h"
 #include "xiangqi/engine/xiangqi_logic.h"
 
 namespace xiangqi {
+
+namespace {
+
+constexpr std::chrono::milliseconds kFinishedRoomTtl = std::chrono::minutes(5);
+
+}  // namespace
 
 RoomManager::RoomManager(TimerScheduler* scheduler, RoomEventCallback event_cb)
     : scheduler_(scheduler), event_cb_(std::move(event_cb)) {
@@ -52,9 +60,19 @@ std::shared_ptr<Room> RoomManager::CreateRoom(
 
   RoomEventCallback cb_copy;
   std::shared_ptr<Room> replaced_room;
+  std::vector<std::shared_ptr<Room>> expired_rooms;
   std::shared_ptr<Room> room;
   {
     std::unique_lock<std::shared_mutex> lock(mu_);
+    for (auto it = rooms_.begin(); it != rooms_.end();) {
+      if (it->first != room_id && it->second &&
+          it->second->IsFinishedOlderThan(kFinishedRoomTtl)) {
+        expired_rooms.push_back(std::move(it->second));
+        it = rooms_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     cb_copy = event_cb_;
     room = std::make_shared<Room>(room_id, match_id, std::move(logic),
                                   scheduler_, red, black, config, cb_copy);
@@ -69,6 +87,11 @@ std::shared_ptr<Room> RoomManager::CreateRoom(
 
   if (replaced_room) {
     replaced_room->CancelAllTimers();
+  }
+  for (auto& expired : expired_rooms) {
+    if (expired) {
+      expired->CancelAllTimers();
+    }
   }
 
   // 在 shared_ptr 构造完成后启动对局，保证 weak_from_this() 有效
@@ -95,6 +118,27 @@ void RoomManager::RemoveRoom(const std::string& room_id) {
   if (removed) {
     removed->CancelAllTimers();
   }
+}
+
+size_t RoomManager::SweepFinishedRooms(std::chrono::milliseconds max_age) {
+  std::vector<std::shared_ptr<Room>> expired_rooms;
+  {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    for (auto it = rooms_.begin(); it != rooms_.end();) {
+      if (it->second && it->second->IsFinishedOlderThan(max_age)) {
+        expired_rooms.push_back(std::move(it->second));
+        it = rooms_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& expired : expired_rooms) {
+    if (expired) {
+      expired->CancelAllTimers();
+    }
+  }
+  return expired_rooms.size();
 }
 
 size_t RoomManager::ActiveRoomCount() const {
