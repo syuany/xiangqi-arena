@@ -41,7 +41,7 @@ function formatStepSeconds(stepMs: number): number {
 </script>
 
 <template>
-  <!-- Classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) -->
+  <!-- Dark-obsidian glass PvE Pre-Game Ready Overlay + cinnabar "已准备" stamp -->
     <Transition name="ready-fade">
       <div
         v-if="pveReadyStage && pveReadyStage !== 'none' && !hasSnapshot && !hasActiveReplay"
@@ -55,22 +55,26 @@ function formatStepSeconds(stepMs: number): number {
           </div>
         </div>
 
-        <div class="pve-ready-card">
-          <div class="pve-ready-title-wrap">
-            <span class="pve-ready-title-diamond" aria-hidden="true" />
-            <span class="pve-ready-title">揭棋</span>
-            <span class="pve-ready-title-diamond" aria-hidden="true" />
-          </div>
-          <div class="pve-ready-info">
-            <div class="pve-ready-line">
-              模式：人机对弈 · {{ aiDifficultyLabel }}
+        <div class="pvp-ready-card">
+          <h3 class="pvp-ready-title">揭棋</h3>
+
+          <div class="pvp-card-divider" aria-hidden="true" />
+
+          <div class="pvp-time-rows">
+            <div class="pvp-time-row">
+              <span class="pvp-time-key">模式</span>
+              <span class="pvp-time-val">人机对弈 · {{ aiDifficultyLabel }}</span>
             </div>
-            <div class="pve-ready-line">
-              执子：{{
-                preferredPvESide === Side.RED ? '执红先手' : '执黑后手'
-              }}
+            <div class="pvp-time-row">
+              <span class="pvp-time-key">执子</span>
+              <span class="pvp-time-val">
+                {{ preferredPvESide === Side.BLACK ? '执黑后手' : '执红先手' }}
+              </span>
             </div>
-            <div class="pve-ready-line">局时：不限 · 步时：不限</div>
+            <div class="pvp-time-row">
+              <span class="pvp-time-key">局时</span>
+              <span class="pvp-time-val">不限</span>
+            </div>
           </div>
         </div>
 
@@ -89,7 +93,7 @@ function formatStepSeconds(stepMs: number): number {
             :disabled="pveReadyStage === 'stamped'"
             @click="emit('cancel-pve-ready')"
           >
-            返回大厅
+            退出房间
           </button>
         </div>
 
@@ -107,11 +111,11 @@ function formatStepSeconds(stepMs: number): number {
       </div>
     </Transition>
 
-    <!-- Tiantian-Xiangqi style PVP Pre-Game Ready Overlay -->
+    <!-- Dark-obsidian glass PVP Pre-Game Ready Overlay -->
     <Transition name="ready-fade">
       <div
         v-if="pvpLobbyState && pvpLobbyState.phase === 'pregame' && !hasActiveReplay"
-        class="pve-ready-overlay pvp-ready-overlay"
+        class="pve-ready-overlay"
         role="dialog"
         aria-label="好友对战准备"
       >
@@ -313,7 +317,7 @@ function formatStepSeconds(stepMs: number): number {
   pointer-events: none;
 }
 
-/* Board-center classical rice-paper ready panel + cinnabar "已准备" stamp (ref/4.jpg) */
+/* Board-center pre-game ready overlay + cinnabar "已准备" stamp */
 .pve-ready-overlay {
   position: absolute;
   inset: 0;
@@ -328,78 +332,13 @@ function formatStepSeconds(stepMs: number): number {
   background: rgba(24, 18, 12, 0.18);
 }
 
-.pve-ready-card {
-  width: min(82%, 410px);
-  padding: 18px 20px 20px 20px;
-  box-sizing: border-box;
-  border-radius: 10px;
-  background: linear-gradient(180deg, #f8f3e9 0%, #f1e9da 100%);
-  border: 1.5px solid #c9b99d;
-  box-shadow:
-    inset 0 0 0 3px #f6f0e4,
-    inset 0 0 0 4px rgba(186, 168, 138, 0.55),
-    0 14px 34px rgba(24, 16, 8, 0.34);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 14px;
-  color: #3a2d21;
-}
-
-.pve-ready-title-wrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 4px 22px;
-  border-top: 1px solid #cdbda2;
-  border-bottom: 1px solid #cdbda2;
-  background: rgba(235, 224, 204, 0.42);
-}
-
-.pve-ready-title-diamond {
-  width: 6px;
-  height: 6px;
-  background: #b7a280;
-  transform: rotate(45deg);
-}
-
-.pve-ready-title {
-  font-family: 'XiangqiNotoSerif', 'Songti SC', 'SimSun', serif;
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: 0.2em;
-  text-indent: 0.2em;
-  color: #3b2d20;
-}
-
 .pve-ready-btn,
 .pvp-board-primary-btn {
   font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
 }
 
-.pve-ready-info {
-  width: 100%;
-  padding: 14px 16px;
-  box-sizing: border-box;
-  border-radius: 6px;
-  background: rgba(226, 215, 195, 0.52);
-  border: 1px solid rgba(196, 180, 152, 0.45);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-}
-
-.pve-ready-line {
-  font-size: 14px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  color: #463728;
-}
-
 .pve-ready-actions {
-  width: min(82%, 410px);
+  width: min(86%, 340px);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
@@ -417,19 +356,19 @@ function formatStepSeconds(stepMs: number): number {
 }
 
 .pve-ready-btn.start {
-  border: 1.5px solid #262930;
-  background: #1d1f24;
-  color: #ffffff;
-  box-shadow: 0 6px 16px rgba(18, 19, 22, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: #f2efe9;
+  color: #14161b;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
 }
 
 .pve-ready-btn.back {
-  border: 1.5px solid #afa495;
-  background: linear-gradient(180deg, #efeae0 0%, #d4cab8 100%);
-  color: #42362a;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.72),
-    0 6px 16px rgba(32, 20, 8, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(18, 20, 26, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #dcdfe6;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
 }
 
 .pve-ready-btn:hover:not(:disabled) {
@@ -497,7 +436,7 @@ function formatStepSeconds(stepMs: number): number {
   opacity: 0;
 }
 
-/* Minimalist dark-obsidian glass PVP Pre-Game Ready Overlay */
+/* Minimalist dark-obsidian glass Pre-Game Ready Card (PvE & PVP) */
 .pvp-ready-card {
   width: min(86%, 340px);
   padding: 24px 26px 22px;
@@ -519,8 +458,9 @@ function formatStepSeconds(stepMs: number): number {
 
 .pvp-ready-title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 500;
+  font-family: 'XiangqiNotoSerif', 'Songti SC', 'SimSun', serif;
+  font-size: 16px;
+  font-weight: 600;
   letter-spacing: 0.24em;
   text-indent: 0.24em;
   color: #e8e4dc;
@@ -614,26 +554,6 @@ function formatStepSeconds(stepMs: number): number {
   color: #8b909c;
   text-align: center;
   margin-top: 2px;
-}
-
-.pvp-ready-overlay .pve-ready-actions {
-  width: min(86%, 340px);
-}
-
-.pvp-ready-overlay .pve-ready-btn.start {
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  background: #f2efe9;
-  color: #14161b;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
-}
-
-.pvp-ready-overlay .pve-ready-btn.back {
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(18, 20, 26, 0.78);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  color: #dcdfe6;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
 }
 
 .pvp-postgame-board-actions {
@@ -733,16 +653,13 @@ function formatStepSeconds(stepMs: number): number {
   background: rgba(255, 255, 255, 0.2);
 }
 
-@media (max-width: 780px) {
-  .pve-ready-card,
-  .pve-ready-actions {
-    width: min(90%, 360px);
-  }
-}
-
 @media (max-width: 480px) {
-  .pvp-ready-card {
+  .pvp-ready-card,
+  .pve-ready-actions {
     width: min(92%, 340px);
+  }
+
+  .pvp-ready-card {
     padding: 20px 18px 18px;
   }
 }
