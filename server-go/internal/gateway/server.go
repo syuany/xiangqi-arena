@@ -31,7 +31,7 @@ var (
 )
 
 const (
-	defaultReadTimeout       = 45 * time.Second
+	defaultReadTimeout       = 90 * time.Second
 	defaultWriteTimeout      = 10 * time.Second
 	defaultUndoOfferTimeout  = 10 * time.Second
 	maxMessageBytes          = 128 * 1024
