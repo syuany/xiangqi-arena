@@ -541,6 +541,13 @@ button:active:not(:disabled) {
   border-color: var(--border-strong);
 }
 
+.field-input::-ms-reveal,
+.field-input::-ms-clear,
+input[type='password']::-ms-reveal,
+input[type='password']::-ms-clear {
+  display: none;
+}
+
 .solid-btn {
   height: 34px;
   padding: 0 14px;

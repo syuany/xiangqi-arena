@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import type { DifficultyRecord, PvEStats } from '../game/types';
 
 type AccountSubPanel = null | 'ai-stats' | 'pvp-stats' | 'rename';
@@ -39,10 +39,13 @@ const emit = defineEmits<{
 }>();
 
 const accountWrapRef = ref<HTMLElement | null>(null);
+const popoverShellRef = ref<HTMLElement | null>(null);
+const settingsBtnRef = ref<HTMLButtonElement | null>(null);
 const avatarFileInputRef = ref<HTMLInputElement | null>(null);
 const accountPopoverOpen = ref(false);
 const accountSubPanel = ref<AccountSubPanel>(null);
 const settingsPanelOpen = ref(false);
+const settingsFlyoutTop = ref(0);
 const isPickingAvatarFile = ref(false);
 let accountHoverCloseTimer: number | null = null;
 
@@ -147,9 +150,33 @@ function toggleAccountSubPanel(panel: Exclude<AccountSubPanel, null>): void {
   accountSubPanel.value = accountSubPanel.value === panel ? null : panel;
 }
 
+function updateSettingsFlyoutTop(): void {
+  const shell = popoverShellRef.value;
+  const btn = settingsBtnRef.value;
+  if (!shell || !btn) {
+    settingsFlyoutTop.value = 0;
+    return;
+  }
+  const shellRect = shell.getBoundingClientRect();
+  const btnRect = btn.getBoundingClientRect();
+  settingsFlyoutTop.value = Math.max(0, Math.round(btnRect.top - shellRect.top));
+}
+
 function toggleSettingsPanel(): void {
+  if (!settingsPanelOpen.value) {
+    updateSettingsFlyoutTop();
+  }
   settingsPanelOpen.value = !settingsPanelOpen.value;
 }
+
+watch(
+  [accountSubPanel, () => props.loggedIn, () => props.isGuest],
+  () => {
+    if (settingsPanelOpen.value) {
+      void nextTick(updateSettingsFlyoutTop);
+    }
+  },
+);
 
 function handleRenameInput(ev: Event): void {
   const input = ev.target as HTMLInputElement | null;
@@ -317,6 +344,7 @@ defineExpose({
     <Transition name="account-pop">
       <div
         v-if="accountPopoverOpen"
+        ref="popoverShellRef"
         class="account-popover-shell"
         :class="{ 'settings-open': settingsPanelOpen }"
       >
@@ -324,6 +352,7 @@ defineExpose({
           class="account-popover"
           role="dialog"
           aria-label="个人账号卡片"
+          @scroll="settingsPanelOpen && updateSettingsFlyoutTop()"
         >
         <template v-if="loggedIn">
           <div class="account-header">
@@ -574,6 +603,7 @@ defineExpose({
             <div class="account-menu-divider" />
 
             <button
+              ref="settingsBtnRef"
               class="account-menu-row"
               type="button"
               :class="{ 'settings-active': settingsPanelOpen }"
@@ -673,6 +703,7 @@ defineExpose({
           <div class="account-menu account-guest-settings-menu">
             <div class="account-menu-divider" />
             <button
+              ref="settingsBtnRef"
               class="account-menu-row"
               type="button"
               :class="{ 'settings-active': settingsPanelOpen }"
@@ -705,6 +736,7 @@ defineExpose({
         <div
           v-if="settingsPanelOpen"
           class="account-settings-flyout"
+          :style="{ '--settings-top': `${settingsFlyoutTop}px` }"
           role="dialog"
           aria-label="偏好设置"
         >
@@ -721,10 +753,7 @@ defineExpose({
           </div>
           <div class="settings-flyout-list">
             <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <span class="settings-toggle-title">对局时接收对方消息</span>
-                <span class="settings-toggle-desc">关闭后立即隐藏对手聊天消息</span>
-              </div>
+              <span class="settings-toggle-title">对局时接收对方消息</span>
               <button
                 class="settings-switch"
                 :class="{ checked: receiveOpponentChat }"
@@ -739,10 +768,7 @@ defineExpose({
             </div>
 
             <div class="settings-toggle-row">
-              <div class="settings-toggle-copy">
-                <span class="settings-toggle-title">下棋音效</span>
-                <span class="settings-toggle-desc">落子、吃子、将军与倒计时提示音</span>
-              </div>
+              <span class="settings-toggle-title">下棋音效</span>
               <button
                 class="settings-switch"
                 :class="{ checked: soundEnabled }"
@@ -887,7 +913,7 @@ defineExpose({
 
 .account-settings-flyout {
   position: absolute;
-  top: 0;
+  top: var(--settings-top, 0px);
   left: calc(100% + var(--settings-gap));
   width: var(--settings-w);
   padding: 12px 14px 14px 14px;
@@ -899,6 +925,7 @@ defineExpose({
     0 18px 46px rgba(0, 0, 0, 0.42),
     0 2px 10px rgba(0, 0, 0, 0.22);
   z-index: 61;
+  transition: top 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .settings-fly-enter-active,
@@ -960,24 +987,11 @@ defineExpose({
   gap: 10px;
 }
 
-.settings-toggle-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
 .settings-toggle-title {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-primary);
   line-height: 1.3;
-}
-
-.settings-toggle-desc {
-  font-size: 11px;
-  color: var(--text-muted);
-  line-height: 1.35;
 }
 
 .settings-switch {

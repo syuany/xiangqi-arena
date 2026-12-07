@@ -365,7 +365,6 @@ function formatStepSeconds(stepMs: number): number {
 }
 
 .pve-ready-title,
-.pvp-ready-title,
 .pve-ready-btn,
 .pvp-board-primary-btn,
 .pve-ready-stamp {
@@ -519,8 +518,8 @@ function formatStepSeconds(stepMs: number): number {
 
 .pvp-ready-title {
   margin: 0;
-  font-size: 19px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 500;
   letter-spacing: 0.24em;
   text-indent: 0.24em;
   color: #e8e4dc;

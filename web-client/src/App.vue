@@ -188,9 +188,10 @@ const SIX_DIGIT_ROOM_ID_RE = /^\d{6}$/;
 
 function readStoredReceiveOpponentChat(): boolean {
   try {
-    return localStorage.getItem(STORAGE_RECEIVE_OPPONENT_CHAT_KEY) === '1';
+    const raw = localStorage.getItem(STORAGE_RECEIVE_OPPONENT_CHAT_KEY);
+    return raw === null ? true : raw === '1';
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -4402,7 +4403,6 @@ onBeforeUnmount(() => {
               :black-uid="snapshot?.black_player.uid ?? 0"
               :black-avatar-id="snapshot?.black_player.avatar_id || pvpLobbyState?.black_avatar || ''"
               :messages="visibleRoomMessages"
-              :receive-opponent-chat="receiveOpponentChat"
               :has-battle-wallpaper="showBattleWallpaper"
               @toggle="toggleChatPopover"
               @send="handleSendChat"
