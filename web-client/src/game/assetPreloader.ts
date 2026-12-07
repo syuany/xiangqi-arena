@@ -42,6 +42,15 @@ interface AssetEntry {
   label: string;
 }
 
+interface FontEntry {
+  descriptor: string;
+  label: string;
+}
+
+type PreloadTask =
+  | { kind: 'font'; descriptor: string; label: string }
+  | { kind: 'image'; url: string; label: string };
+
 /** Versioned static URL for the AI opponent avatar image. */
 export const AI_AVATAR_URL = withAssetVersion('/assets/ai-avatar.png');
 
@@ -49,7 +58,14 @@ const PRELOAD_CONCURRENCY = 4;
 const SINGLE_IMAGE_TIMEOUT_MS = 15_000;
 const SINGLE_IMAGE_MAX_RETRIES = 1;
 const IMAGE_RETRY_DELAY_MS = 500;
+const SINGLE_FONT_TIMEOUT_MS = 10_000;
 const PERCENT_MAX = 100;
+
+const PRELOAD_FONTS: readonly FontEntry[] = [
+  { descriptor: '16px XiangqiNotoSerif', label: '字体 · 思源宋体' },
+  { descriptor: '16px XiangqiZhuokai', label: '字体 · 江西拙楷' },
+  { descriptor: '16px XiangqiZhiMangXing', label: '字体 · 钟齐志莽行书' },
+];
 
 const PRELOAD_SIDES: readonly SideValue[] = [Side.RED, Side.BLACK];
 const PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
@@ -66,6 +82,7 @@ const PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
 let assetsPreloaded = false;
 let inflightPreload: Promise<PreloadResult> | null = null;
 const loadedImageUrls = new Set<string>();
+const loadedFontDescriptors = new Set<string>();
 let latestProgress: PreloadProgress = {
   loaded: 0,
   total: 0,
@@ -208,6 +225,37 @@ async function loadSingleImageWithRetry(url: string): Promise<boolean> {
   return false;
 }
 
+async function loadSingleFont(descriptor: string): Promise<void> {
+  if (loadedFontDescriptors.has(descriptor)) {
+    return;
+  }
+  if (
+    typeof document === 'undefined' ||
+    !('fonts' in document) ||
+    typeof document.fonts?.load !== 'function'
+  ) {
+    loadedFontDescriptors.add(descriptor);
+    return;
+  }
+  let timer: number | null = null;
+  try {
+    await Promise.race([
+      document.fonts.load(descriptor),
+      new Promise<void>((resolve) => {
+        timer = window.setTimeout(resolve, SINGLE_FONT_TIMEOUT_MS);
+      }),
+    ]);
+    loadedFontDescriptors.add(descriptor);
+  } catch {
+    // Gracefully degrade to CSS fallback fonts if WebFont loading fails.
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+  }
+}
+
 function emitProgress(next: PreloadProgress): void {
   latestProgress = next;
   for (const listener of progressListeners) {
@@ -216,11 +264,13 @@ function emitProgress(next: PreloadProgress): void {
 }
 
 /**
- * Concurrently preloads all active game image assets (with bounded concurrency and
- * automatic retry) and kicks off Web Audio sample preloading.
+ * Concurrently preloads all custom WebFonts and active game image assets (with
+ * bounded concurrency and automatic retry) and kicks off Web Audio sample
+ * preloading.
  *
- * Returns a {@link PreloadResult} indicating whether every asset loaded cleanly.
- * Never marks {@link isAssetsPreloaded} true if any asset fails.
+ * Returns a {@link PreloadResult} indicating whether every required asset
+ * loaded cleanly. Never marks {@link isAssetsPreloaded} true if any image
+ * asset fails.
  */
 export function preloadAllGameAssets(
   onProgress?: (progress: PreloadProgress) => void,
@@ -230,9 +280,10 @@ export function preloadAllGameAssets(
 
   if (assetsPreloaded) {
     const entries = collectGameAssetEntries(priority);
+    const total = PRELOAD_FONTS.length + entries.length;
     const done: PreloadProgress = {
-      loaded: entries.length,
-      total: entries.length,
+      loaded: total,
+      total,
       percent: PERCENT_MAX,
       currentLabel: '资源已就绪',
     };
@@ -253,8 +304,24 @@ export function preloadAllGameAssets(
     });
   }
 
-  const entries = collectGameAssetEntries(priority);
-  const total = entries.length;
+  const imageEntries = collectGameAssetEntries(priority);
+  const tasks: PreloadTask[] = [
+    ...PRELOAD_FONTS.map(
+      (font): PreloadTask => ({
+        kind: 'font',
+        descriptor: font.descriptor,
+        label: font.label,
+      }),
+    ),
+    ...imageEntries.map(
+      (entry): PreloadTask => ({
+        kind: 'image',
+        url: entry.url,
+        label: entry.label,
+      }),
+    ),
+  ];
+  const total = tasks.length;
   if (total === 0) {
     assetsPreloaded = true;
     emitProgress({
@@ -277,17 +344,21 @@ export function preloadAllGameAssets(
     loaded: 0,
     total,
     percent: 0,
-    currentLabel: `正在加载 ${entries[0].label}`,
+    currentLabel: `正在加载 ${tasks[0].label}`,
   });
 
   const worker = async (): Promise<void> => {
     while (cursor < total) {
       const idx = cursor;
       cursor += 1;
-      const entry = entries[idx];
-      const ok = await loadSingleImageWithRetry(entry.url);
-      if (!ok) {
-        failedUrls.push(entry.url);
+      const task = tasks[idx];
+      if (task.kind === 'font') {
+        await loadSingleFont(task.descriptor);
+      } else {
+        const ok = await loadSingleImageWithRetry(task.url);
+        if (!ok) {
+          failedUrls.push(task.url);
+        }
       }
       completed += 1;
       const percent = Math.min(
@@ -303,7 +374,7 @@ export function preloadAllGameAssets(
             ? failedUrls.length === 0
               ? '资源加载完成，即将入局…'
               : '部分资源加载失败'
-            : `正在加载 ${entry.label}`,
+            : `正在加载 ${task.label}`,
       });
     }
   };

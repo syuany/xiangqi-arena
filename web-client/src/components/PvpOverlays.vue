@@ -375,7 +375,7 @@ function formatStepSeconds(stepMs: number): number {
 
 .pve-ready-btn,
 .pvp-board-primary-btn {
-  font-family: 'XiangqiWenKai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
 }
 
 .pve-ready-info {
@@ -458,7 +458,7 @@ function formatStepSeconds(stepMs: number): number {
     0 4px 12px rgba(120, 20, 14, 0.22);
   background: rgba(206, 56, 44, 0.84);
   color: #fdf6ec;
-  font-family: 'XiangqiZhiMangXing', 'XiangqiWenKai', 'STKaiti', 'KaiTi', cursive, serif;
+  font-family: 'XiangqiZhiMangXing', 'XiangqiZhuokai', 'STKaiti', 'KaiTi', cursive, serif;
   font-size: 25px;
   font-weight: 400;
   line-height: 1.15;

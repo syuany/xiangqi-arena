@@ -26,7 +26,7 @@
 | **[lichess-org/lila](https://github.com/lichess-org/lila/tree/master/public/sound)** | AGPL-3.0 | 走子、吃子、将军、胜负等对弈音效素材 |
 | **Bing 每日壁纸 / Wallhaven** | 公开 API | 对局室壁纸库远端数据源（通过 Go Gateway SSRF 防护代理 + 必应每日元数据归档访问） |
 | **[Noto Serif SC / 思源宋体](https://github.com/adobe-fonts/source-han-serif)** | SIL OFL 1.1 | 首页棋类卡片、敬请期待页与人机准备卡标题子集化 WebFont（`NotoSerifSC-Subset.woff2`） |
-| **[LXGW WenKai / 霞鹜文楷](https://github.com/lxgw/LxgwWenKai)** | SIL OFL 1.1 | 棋盘内主操作按钮（开始、取消准备、再来一局、退出房间、返回大厅等）子集化 WebFont（`LXGWWenKai-Subset.woff2`） |
+| **[Jiangxi Zhuokai / 江西拙楷](https://www.zcool.com.cn/work/ZNDg3MTQzMDg=.html)** | 免费商用 | 棋盘内主操作按钮（开始、取消准备、再来一局、退出房间、返回大厅等）子集化 WebFont（`JiangxiZhuokai-Subset.woff2`） |
 | **[Zhi Mang Xing / 钟齐志莽行书](https://github.com/google/fonts/tree/main/ofl/zhimangxing)** | SIL OFL 1.1 | 棋盘内朱砂「已准备」等印章子集化 WebFont（`ZhiMangXing-Subset.woff2`） |
 
 ### 2. C++20 服务端依赖（`server-cpp/`）
