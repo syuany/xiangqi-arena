@@ -1012,3 +1012,35 @@ func TestUsernameAndPasswordPolicyWithLegacyLoginCompat(t *testing.T) {
 		t.Fatalf("legacy AuthenticateWithPassword = (%+v, %v), want UID=10001", got, err)
 	}
 }
+
+func TestUserStoreIncrementEscapeCountPersists(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "users.json")
+	store := NewUserStore(WithStateFile(statePath))
+
+	u := store.EnsureUser(10001, "逃跑测试")
+	if u.EscapeCount != 0 {
+		t.Fatalf("initial EscapeCount = %d, want 0", u.EscapeCount)
+	}
+
+	if count, ok := store.IncrementEscapeCount(0); ok || count != 0 {
+		t.Fatalf("IncrementEscapeCount(0) = (%d, %v), want (0, false)", count, ok)
+	}
+	if count, ok := store.IncrementEscapeCount(999999); ok || count != 0 {
+		t.Fatalf("IncrementEscapeCount(missing) = (%d, %v), want (0, false)", count, ok)
+	}
+
+	count1, ok1 := store.IncrementEscapeCount(u.UID)
+	if !ok1 || count1 != 1 {
+		t.Fatalf("IncrementEscapeCount #1 = (%d, %v), want (1, true)", count1, ok1)
+	}
+	count2, ok2 := store.IncrementEscapeCount(u.UID)
+	if !ok2 || count2 != 2 {
+		t.Fatalf("IncrementEscapeCount #2 = (%d, %v), want (2, true)", count2, ok2)
+	}
+
+	reloaded := NewUserStore(WithStateFile(statePath))
+	persisted, found := reloaded.GetByUID(u.UID)
+	if !found || persisted.EscapeCount != 2 {
+		t.Fatalf("reloaded user = (%+v, %v), want EscapeCount=2", persisted, found)
+	}
+}

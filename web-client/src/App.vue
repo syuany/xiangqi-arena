@@ -380,6 +380,7 @@ const roomDialogMode = ref<'create' | 'join' | null>(null);
 const LOW_TIME_WARN_SEC = 10;
 const LOW_TIME_URGENT_SEC = 5;
 const CLOCK_ZERO_WATCHDOG_MS = 2_500;
+const CLOCK_ZERO_CLAMP_THRESHOLD_MS = 1_000;
 let lastCountdownTickKey = '';
 let lastClockTickAtMs = 0;
 let clockZeroSinceMs = 0;
@@ -2181,6 +2182,13 @@ function handleEnvelope(env: WsEnvelope): void {
 
     case CmdId.GAME_OVER_NOTIFY: {
       const over = env.payload as GameOverNotify;
+      const activeRoomId =
+        snapshot.value?.room_id || pvpLobbyState.value?.room_id || '';
+      if (!activeRoomId || (over.room_id && over.room_id !== activeRoomId)) {
+        // 忽略已主动离开的旧房间终局推送，避免打断当前大厅或新房间界面。
+        requestLeaderboard();
+        break;
+      }
       pendingOptimisticMove.value = null;
       hintMove.value = null;
       isRequestingHint.value = false;
@@ -2193,6 +2201,34 @@ function handleEnvelope(env: WsEnvelope): void {
       incomingUndoOffer.value = null;
       stopUndoOfferCountdown();
       isCheck.value = false;
+      if (
+        over.reason === GameOverReason.STEP_TIMEOUT ||
+        over.reason === GameOverReason.TOTAL_TIMEOUT
+      ) {
+        if (over.winner === Side.RED) {
+          blackStepLeftMs.value = 0;
+          if (over.reason === GameOverReason.TOTAL_TIMEOUT) {
+            blackTotalLeftMs.value = 0;
+          }
+        } else if (over.winner === Side.BLACK) {
+          redStepLeftMs.value = 0;
+          if (over.reason === GameOverReason.TOTAL_TIMEOUT) {
+            redTotalLeftMs.value = 0;
+          }
+        }
+      } else if (over.reason === GameOverReason.DISCONNECT_TIMEOUT) {
+        if (
+          over.winner === Side.RED &&
+          blackStepLeftMs.value <= CLOCK_ZERO_CLAMP_THRESHOLD_MS
+        ) {
+          blackStepLeftMs.value = 0;
+        } else if (
+          over.winner === Side.BLACK &&
+          redStepLeftMs.value <= CLOCK_ZERO_CLAMP_THRESHOLD_MS
+        ) {
+          redStepLeftMs.value = 0;
+        }
+      }
       lastSettlement.value = over;
       if (over.match_id) {
         lastMatchId.value = over.match_id;
@@ -2204,6 +2240,16 @@ function handleEnvelope(env: WsEnvelope): void {
           state: RoomState.FINISHED,
           winner: over.winner,
           game_over_reason: over.reason,
+          red_player: {
+            ...snapshot.value.red_player,
+            step_left_ms: redStepLeftMs.value,
+            total_left_ms: redTotalLeftMs.value,
+          },
+          black_player: {
+            ...snapshot.value.black_player,
+            step_left_ms: blackStepLeftMs.value,
+            total_left_ms: blackTotalLeftMs.value,
+          },
         };
       }
       if (myUid.value === over.red_uid) {
@@ -3238,11 +3284,7 @@ function executeLeaveRoom(): void {
 
 function handleLeaveRoomClick(): void {
   if (snapshot.value && snapshot.value.state === RoomState.PLAYING) {
-    if (isPvERoom.value) {
-      leaveRoomConfirmOpen.value = true;
-      return;
-    }
-    showToast('在线对战进行中，请先认输或等待对局结束');
+    leaveRoomConfirmOpen.value = true;
     return;
   }
   executeLeaveRoom();
@@ -4355,7 +4397,11 @@ onBeforeUnmount(() => {
         <div class="leave-confirm-dialog">
           <h3 class="leave-confirm-title">退出房间</h3>
           <p class="leave-confirm-text">
-            人机对局进行中，退出将放弃本局且不计入战绩，确定退出房间？
+            {{
+              isPvERoom
+                ? '人机对局进行中，退出将放弃本局且不计入战绩，确定退出房间？'
+                : '对局进行中，退出将视为掉线并记录逃跑，确定退出？'
+            }}
           </p>
           <div class="leave-confirm-actions">
             <button

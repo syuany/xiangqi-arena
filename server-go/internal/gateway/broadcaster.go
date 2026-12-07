@@ -204,42 +204,91 @@ func (s *Server) emitGameOver(info rpc.GameOverInfo) {
 	frame, err := MarshalEnvelope(CmdGameOverNotify, 0, ErrOK, "", notify)
 	if err == nil {
 		sent := make(map[int64]struct{}, 2)
-		if info.RedUID > 0 {
-			s.hub.SendTo(info.RedUID, frame)
-			sent[info.RedUID] = struct{}{}
-		}
-		if info.BlackUID > 0 {
-			if _, dup := sent[info.BlackUID]; !dup {
-				s.hub.SendTo(info.BlackUID, frame)
-				sent[info.BlackUID] = struct{}{}
+		sendIfActive := func(uid int64) {
+			if uid <= 0 {
+				return
 			}
+			if meta != nil && meta.hasPlayerLeft(uid) {
+				return
+			}
+			if _, dup := sent[uid]; dup {
+				return
+			}
+			s.hub.SendTo(uid, frame)
+			sent[uid] = struct{}{}
 		}
+		sendIfActive(info.RedUID)
+		sendIfActive(info.BlackUID)
 		redUID, blackUID := s.playersOfRoom(info.RoomID)
-		if redUID > 0 {
-			if _, dup := sent[redUID]; !dup {
-				s.hub.SendTo(redUID, frame)
-			}
-		}
-		if blackUID > 0 {
-			if _, dup := sent[blackUID]; !dup {
-				s.hub.SendTo(blackUID, frame)
-			}
-		}
+		sendIfActive(redUID)
+		sendIfActive(blackUID)
 	}
 
 	s.finishReplayForRoom(info, redDelta, blackDelta)
 	s.stopBotForRoom(info.RoomID)
-	var postGameBinding *roomBinding
+
+	var (
+		postGameBinding *roomBinding
+		waitingBinding  *roomBinding
+		shouldDestroy   bool
+	)
 	s.roomMu.Lock()
 	if cur, ok := s.rooms[info.RoomID]; ok && cur != nil && cur.requireReady && !cur.isPvE {
-		cur.transitionToPostGame()
-		cp := *cur
-		postGameBinding = &cp
+		_, redOnline := s.hub.Get(cur.redUID)
+		_, blackOnline := s.hub.Get(cur.blackUID)
+		redPresent := cur.redUID > 0 && !cur.redLeft && redOnline
+		blackPresent := cur.blackUID > 0 && !cur.blackLeft && blackOnline
+
+		switch {
+		case redPresent && blackPresent:
+			cur.transitionToPostGame()
+			cp := *cur
+			postGameBinding = &cp
+		case redPresent || blackPresent:
+			var keepUID, evictUID int64
+			var keepNick string
+			var keepELO int32
+			if redPresent {
+				keepUID, keepNick, keepELO = cur.redUID, cur.redNickname, cur.redELO
+				evictUID = cur.blackUID
+			} else {
+				keepUID, keepNick, keepELO = cur.blackUID, cur.blackNickname, cur.blackELO
+				evictUID = cur.redUID
+			}
+			if evictUID > 0 && s.uidRoom[evictUID] == info.RoomID {
+				delete(s.uidRoom, evictUID)
+			}
+			cur.hostUID = keepUID
+			cur.redUID = keepUID
+			cur.redNickname = keepNick
+			cur.redELO = keepELO
+			cur.blackUID = 0
+			cur.blackNickname = ""
+			cur.blackELO = 0
+			cur.transitionToWaiting()
+			s.uidRoom[keepUID] = info.RoomID
+			cp := *cur
+			waitingBinding = &cp
+		default:
+			shouldDestroy = true
+		}
 	}
 	s.roomMu.Unlock()
+
 	if postGameBinding != nil {
-		// 好友 PVP 房间终局后保留 6 位房间与聊天记录，进入赛后复盘/再来一局阶段。
+		// 好友 PVP 房间双方均在线：保留 6 位房间与聊天记录，进入赛后复盘/再来一局阶段。
 		s.broadcastRoomLobbyNotify(info.RoomID, postGameBinding, false, "")
+		return
+	}
+	if waitingBinding != nil {
+		// 好友 PVP 房间终局时仅一方留房：自动踢出已掉线/已离开方，留房方接任房主并切回等待入座态。
+		rebuildCtx, rebuildCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		s.rebuildWaitingRoomForHost(rebuildCtx, info.RoomID, waitingBinding, "对手已离开房间")
+		rebuildCancel()
+		return
+	}
+	if shouldDestroy {
+		s.destroyRoom(info.RoomID)
 		return
 	}
 	s.unbindRoom(info.RoomID)
@@ -268,6 +317,7 @@ func (s *Server) isDevAccount(nickname string) bool {
 }
 
 func (s *Server) humanRecipientsOfRoom(roomID string, snap *rpc.RoomSnapshot) []int64 {
+	meta := s.getRoomBinding(roomID)
 	redUID, blackUID := s.playersOfRoom(roomID)
 	if snap != nil {
 		if redUID == 0 {
@@ -278,10 +328,10 @@ func (s *Server) humanRecipientsOfRoom(roomID string, snap *rpc.RoomSnapshot) []
 		}
 	}
 	recipients := make([]int64, 0, 2)
-	if redUID > 0 {
+	if redUID > 0 && (meta == nil || !meta.hasPlayerLeft(redUID)) {
 		recipients = append(recipients, redUID)
 	}
-	if blackUID > 0 && blackUID != redUID {
+	if blackUID > 0 && blackUID != redUID && (meta == nil || !meta.hasPlayerLeft(blackUID)) {
 		recipients = append(recipients, blackUID)
 	}
 	return recipients
@@ -426,11 +476,12 @@ func (s *Server) broadcastMoveOutcome(ctx context.Context, roomID string, actorU
 }
 
 func (s *Server) broadcastToRoom(roomID string, frame []byte) {
+	meta := s.getRoomBinding(roomID)
 	redUID, blackUID := s.playersOfRoom(roomID)
-	if redUID > 0 {
+	if redUID > 0 && (meta == nil || !meta.hasPlayerLeft(redUID)) {
 		s.hub.SendTo(redUID, frame)
 	}
-	if blackUID > 0 && blackUID != redUID {
+	if blackUID > 0 && blackUID != redUID && (meta == nil || !meta.hasPlayerLeft(blackUID)) {
 		s.hub.SendTo(blackUID, frame)
 	}
 }

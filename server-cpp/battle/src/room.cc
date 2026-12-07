@@ -524,6 +524,13 @@ void Room::OnDisconnectTimeout(int64_t uid, uint64_t expected_gen) {
       return;
     }
 
+    if (!IsUnlimitedTime()) {
+      const int64_t elapsed = ElapsedTurnMsLocked();
+      RoomPlayer& active = PlayerBySideLocked(logic_->CurrentTurn());
+      active.total_left_ms = std::max<int64_t>(0, active.total_left_ms - elapsed);
+      active.step_left_ms = std::max<int64_t>(0, active.step_left_ms - elapsed);
+    }
+
     state_ = RoomState::kFinished;
     winner_ = OpponentOf(player->side);
     game_over_reason_ = GameOverReason::kDisconnectTimeout;

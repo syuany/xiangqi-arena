@@ -285,50 +285,128 @@ func (s *Server) leaveInteractiveRoom(ctx context.Context, roomID string, uid in
 	s.roomMu.Unlock()
 
 	if otherUID > 0 && updated != nil {
-		// 为留房玩家重建干净的 C++ 等待态房间（执红、空黑席），避免残留终局快照或旧红黑映射。
-		var hostSnap *rpc.RoomSnapshot
-		if s.battle != nil {
-			s.removeBattleRoom(roomID)
-			newMatchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
-			createdSnap, createErr := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
-				RoomID:         roomID,
-				MatchID:        newMatchID,
-				Mode:           updated.mode,
-				RedUID:         updated.redUID,
-				RedNickname:    updated.redNickname,
-				BlackUID:       0,
-				StepTimeoutMs:  updated.stepTimeoutMs,
-				TotalTimeoutMs: updated.totalTimeoutMs,
-			})
-			if createErr == nil && createdSnap != nil {
-				var roomGone bool
-				s.roomMu.Lock()
-				if cur, exists := s.rooms[roomID]; exists && cur != nil {
-					cur.matchID = createdSnap.MatchID
-					cp := *cur
-					updated = &cp
-					hostSnap = createdSnap
-				} else {
-					roomGone = true
-				}
-				s.roomMu.Unlock()
-				if roomGone {
-					s.removeBattleRoom(roomID)
-					return true
-				}
-			}
-		}
-		if hostSnap != nil {
-			s.attachSnapshotSkins(ctx, hostSnap)
-			if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitizeSnapshotForViewer(hostSnap, updated.redUID)); mErr == nil {
-				s.hub.SendTo(updated.redUID, snapFrame)
-			}
-		}
-		s.broadcastRoomLobbyNotify(roomID, updated, false, "对手已离开房间")
+		s.rebuildWaitingRoomForHost(ctx, roomID, updated, "对手已离开房间")
 		return true
 	}
 	// 双方均已离开或均已断线，彻底销毁房间及 C++ 实例，防止旧房号被重新拉起僵尸局。
 	s.destroyRoom(roomID)
+	return true
+}
+
+// rebuildWaitingRoomForHost 为留房玩家重建干净的 C++ 等待态房间（执红、空黑席），
+// 推送最新快照与 pregame 大厅通知，避免残留终局快照或旧红黑映射。
+func (s *Server) rebuildWaitingRoomForHost(ctx context.Context, roomID string, updated *roomBinding, notice string) {
+	if updated == nil || updated.redUID <= 0 {
+		return
+	}
+	var hostSnap *rpc.RoomSnapshot
+	if s.battle != nil {
+		s.removeBattleRoom(roomID)
+		newMatchID := fmt.Sprintf("M-%s-%d", roomID, time.Now().UnixNano())
+		createdSnap, createErr := s.battle.CreateRoom(ctx, rpc.CreateRoomParams{
+			RoomID:         roomID,
+			MatchID:        newMatchID,
+			Mode:           updated.mode,
+			RedUID:         updated.redUID,
+			RedNickname:    updated.redNickname,
+			BlackUID:       0,
+			StepTimeoutMs:  updated.stepTimeoutMs,
+			TotalTimeoutMs: updated.totalTimeoutMs,
+		})
+		if createErr == nil && createdSnap != nil {
+			var roomGone bool
+			s.roomMu.Lock()
+			if cur, exists := s.rooms[roomID]; exists && cur != nil {
+				cur.matchID = createdSnap.MatchID
+				cp := *cur
+				updated = &cp
+				hostSnap = createdSnap
+			} else {
+				roomGone = true
+			}
+			s.roomMu.Unlock()
+			if roomGone {
+				s.removeBattleRoom(roomID)
+				return
+			}
+		}
+	}
+	if hostSnap != nil {
+		s.attachSnapshotSkins(ctx, hostSnap)
+		if snapFrame, mErr := MarshalEnvelope(CmdRoomSnapshotNotify, 0, ErrOK, "", sanitizeSnapshotForViewer(hostSnap, updated.redUID)); mErr == nil {
+			s.hub.SendTo(updated.redUID, snapFrame)
+		}
+	}
+	s.broadcastRoomLobbyNotify(roomID, updated, false, notice)
+}
+
+// leavePlayingPvPRoom 处理 PVP 对局进行中（RoomPhasePlaying）的主动退出房间：
+//   - Case A（对手尚未主动离开）：标记本方已离开、解除 uidRoom 绑定、累加逃跑次数，并复用断线通知逻辑（对手看到离线，超时判负）；
+//   - Case B（对手先前已主动离开）：不计逃跑次数，立即判本方因对手掉线超时获胜并销毁房间。
+func (s *Server) leavePlayingPvPRoom(ctx context.Context, roomID string, uid int64) bool {
+	var (
+		alreadyLeft bool
+		oppLeft     bool
+		leaverSide  rpc.Side
+		matchID     string
+		redUID      int64
+		blackUID    int64
+	)
+	s.roomMu.Lock()
+	cur, ok := s.rooms[roomID]
+	if !ok || cur == nil || cur.isPvE || cur.phase != RoomPhasePlaying {
+		s.roomMu.Unlock()
+		return false
+	}
+	switch uid {
+	case cur.redUID:
+		leaverSide = rpc.SideRed
+	case cur.blackUID:
+		leaverSide = rpc.SideBlack
+	default:
+		s.roomMu.Unlock()
+		return false
+	}
+	if cur.hasPlayerLeft(uid) {
+		alreadyLeft = true
+	} else {
+		oppLeft = cur.opponentHasLeft(uid)
+		cur.markPlayerLeft(uid)
+	}
+	if s.uidRoom[uid] == roomID {
+		delete(s.uidRoom, uid)
+	}
+	matchID = cur.matchID
+	redUID = cur.redUID
+	blackUID = cur.blackUID
+	s.roomMu.Unlock()
+
+	if alreadyLeft {
+		return true
+	}
+
+	if oppLeft {
+		// 对手已先逃跑离开，本方在对局结束前也退出：算本方胜利，不计逃跑，立即结算并销毁房间。
+		s.removeBattleRoom(roomID)
+		s.emitGameOver(rpc.GameOverInfo{
+			RoomID:   roomID,
+			MatchID:  matchID,
+			RedUID:   redUID,
+			BlackUID: blackUID,
+			Winner:   leaverSide,
+			Reason:   rpc.GameOverDisconnectTimeout,
+		})
+		s.destroyRoom(roomID)
+		return true
+	}
+
+	// 本方率先主动离开进行中的 PVP 对局：记录逃跑并按掉线流处理（对手视角视为掉线）。
+	s.users.IncrementEscapeCount(uid)
+	if s.battle != nil {
+		_ = s.battle.UpdatePresence(ctx, roomID, uid, false)
+	}
+	s.clearPendingPvPRequestsOnDisconnect(roomID, uid)
+	s.notifyPeerPresence(roomID, uid, false)
 	return true
 }
 
@@ -396,27 +474,23 @@ func (s *Server) handleLeaveRoom(ctx context.Context, sess Session, seq uint64, 
 		s.abandonPvERoom(roomID)
 	} else if binding.requireReady {
 		if !s.leaveInteractiveRoom(ctx, roomID, sess.UID(), false) {
-			if s.isUserInPlayingMatch(ctx, sess.UID()) {
-				s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
-				return nil
+			if !s.leavePlayingPvPRoom(ctx, roomID, sess.UID()) {
+				s.roomMu.Lock()
+				if s.uidRoom[sess.UID()] == roomID {
+					delete(s.uidRoom, sess.UID())
+				}
+				s.roomMu.Unlock()
 			}
+		}
+	} else {
+		if !s.leavePlayingPvPRoom(ctx, roomID, sess.UID()) {
 			s.roomMu.Lock()
 			if s.uidRoom[sess.UID()] == roomID {
 				delete(s.uidRoom, sess.UID())
 			}
 			s.roomMu.Unlock()
+			s.destroyRoom(roomID)
 		}
-	} else {
-		if s.isUserInPlayingMatch(ctx, sess.UID()) {
-			s.sendError(sess, CmdLeaveRoomResp, seq, ErrInvalidParam, "在线对战进行中暂不支持直接退出房间")
-			return nil
-		}
-		s.roomMu.Lock()
-		if s.uidRoom[sess.UID()] == roomID {
-			delete(s.uidRoom, sess.UID())
-		}
-		s.roomMu.Unlock()
-		s.destroyRoom(roomID)
 	}
 
 	frame, err := MarshalEnvelope(CmdLeaveRoomResp, seq, ErrOK, "", LeaveRoomResp{

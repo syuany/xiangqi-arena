@@ -71,6 +71,8 @@ type roomBinding struct {
 	phase                 RoomPhase
 	redReady              bool
 	blackReady            bool
+	redLeft               bool
+	blackLeft             bool
 	totalTimeoutMs        int64
 	stepTimeoutMs         int64
 	roundNum              int32
@@ -118,6 +120,43 @@ func (b *roomBinding) isInteractiveLobbyPhase() bool {
 	return b != nil && (b.phase == RoomPhaseWaiting || b.phase == RoomPhasePostGame)
 }
 
+func (b *roomBinding) hasPlayerLeft(uid int64) bool {
+	if b == nil || uid == 0 {
+		return false
+	}
+	if uid == b.redUID {
+		return b.redLeft
+	}
+	if uid == b.blackUID {
+		return b.blackLeft
+	}
+	return false
+}
+
+func (b *roomBinding) markPlayerLeft(uid int64) {
+	if b == nil || uid == 0 {
+		return
+	}
+	if uid == b.redUID {
+		b.redLeft = true
+	} else if uid == b.blackUID {
+		b.blackLeft = true
+	}
+}
+
+func (b *roomBinding) opponentHasLeft(uid int64) bool {
+	if b == nil || uid == 0 {
+		return false
+	}
+	if uid == b.redUID {
+		return b.blackLeft
+	}
+	if uid == b.blackUID {
+		return b.redLeft
+	}
+	return false
+}
+
 func (b *roomBinding) transitionToWaiting() {
 	if b == nil {
 		return
@@ -125,6 +164,8 @@ func (b *roomBinding) transitionToWaiting() {
 	b.phase = RoomPhaseWaiting
 	b.redReady = false
 	b.blackReady = false
+	b.redLeft = false
+	b.blackLeft = false
 	b.replayStarted = false
 	b.postGameSnap = nil
 	b.resetTurnOfferUsageLocked()
@@ -137,6 +178,8 @@ func (b *roomBinding) transitionToPlaying() {
 	b.phase = RoomPhasePlaying
 	b.redReady = false
 	b.blackReady = false
+	b.redLeft = false
+	b.blackLeft = false
 	b.replayStarted = false
 	b.postGameSnap = nil
 	b.resetTurnOfferUsageLocked()
@@ -160,6 +203,8 @@ func (b *roomBinding) transitionToClosed() {
 	b.phase = RoomPhaseClosed
 	b.redReady = false
 	b.blackReady = false
+	b.redLeft = false
+	b.blackLeft = false
 	b.replayStarted = false
 	b.postGameSnap = nil
 	b.resetTurnOfferUsageLocked()
@@ -196,10 +241,10 @@ func (s *Server) bindRoom(roomID string, binding *roomBinding) {
 	var needSubscribe bool
 	s.roomMu.Lock()
 	s.rooms[roomID] = binding
-	if binding.redUID > 0 {
+	if binding.redUID > 0 && !binding.redLeft {
 		s.uidRoom[binding.redUID] = roomID
 	}
-	if binding.blackUID > 0 {
+	if binding.blackUID > 0 && !binding.blackLeft {
 		s.uidRoom[binding.blackUID] = roomID
 	}
 	if _, subscribed := s.roomChatCancels[roomID]; !subscribed {

@@ -242,9 +242,17 @@ func (s *Server) handleRoomJoin(ctx context.Context, sess Session, seq uint64, p
 	}
 	roomID := strings.TrimSpace(req.RoomID)
 
+	// 若玩家在当前进行中对局内已主动退出房间，禁止在对局结束前重连回该局；
+	// 待对局结算并腾空席位后，方可重新加入。
+	existingBinding := s.getRoomBinding(roomID)
+	if existingBinding != nil && existingBinding.phase == RoomPhasePlaying && existingBinding.hasPlayerLeft(sess.UID()) {
+		s.sendError(sess, CmdRoomSnapshotNotify, seq, ErrInvalidParam, "已离开当前对局，对局结束后方可重新进入")
+		return nil
+	}
+
 	// 若该房间启用了赛前/赛后准备流程（好友建房 PVP），入座逻辑在 Gateway 准备态管理，
 	// 直到双方均点击「准备」后才向 C++ 战斗服开局计时。
-	if existingBinding := s.getRoomBinding(roomID); existingBinding != nil && existingBinding.requireReady {
+	if existingBinding != nil && existingBinding.requireReady {
 		if existingBinding.phase == RoomPhaseWaiting {
 			if sess.UID() == existingBinding.redUID || sess.UID() == existingBinding.blackUID {
 				snap, snapErr := s.battle.GetSnapshot(ctx, roomID, sess.UID())

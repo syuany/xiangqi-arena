@@ -289,6 +289,7 @@ type User struct {
 	RenameWeek         string           `json:"rename_week,omitempty"`
 	RenameUsedThisWeek bool             `json:"rename_used_this_week,omitempty"`
 	ExtraRenameCredits int              `json:"extra_rename_credits,omitempty"`
+	EscapeCount        int              `json:"escape_count,omitempty"`
 }
 
 // DeletedGuestRecord 表示过期游客被清理前写入归档日志（JSONL）的完整用户快照。
@@ -1415,6 +1416,24 @@ func (s *UserStore) RecordPvPResult(uid int64, outcome int32) (DifficultyRecord,
 	u.LastActiveAt = s.nowFunc().UnixMilli()
 	_ = s.persistLocked()
 	return u.PvPStats, true
+}
+
+// IncrementEscapeCount 为指定玩家累加一次对局逃跑次数并持久化（仅后端记录，不对外暴露）。
+func (s *UserStore) IncrementEscapeCount(uid int64) (int, bool) {
+	if uid <= 0 {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	u, ok := s.byUID[uid]
+	if !ok {
+		return 0, false
+	}
+	u.EscapeCount++
+	u.LastActiveAt = s.nowFunc().UnixMilli()
+	_ = s.persistLocked()
+	return u.EscapeCount, true
 }
 
 var renameResetZone = time.FixedZone("CST", 8*3600)
