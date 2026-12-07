@@ -941,3 +941,142 @@ func TestWallpaperImageProxyConcurrentDedupAndClientCancelCachePopulation(t *tes
 		t.Fatalf("expected detached fetch to populate cache with 1 total upstream hit, got %d", hits)
 	}
 }
+
+func TestWallpaperHandlerWallhavenCoalescingAndStaleFallback(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var upstreamStatus atomic.Int32
+	upstreamStatus.Store(http.StatusOK)
+
+	upstreamStarted := make(chan struct{}, 1)
+	releaseUpstream := make(chan struct{})
+	var gateActive atomic.Bool
+	gateActive.Store(true)
+
+	whServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if gateActive.Load() {
+			select {
+			case upstreamStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseUpstream:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		status := int(upstreamStatus.Load())
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"data": [
+				{
+					"id": "xy98zw",
+					"path": "https://w.wallhaven.cc/full/xy/wallhaven-xy98zw.jpg",
+					"resolution": "2560x1440",
+					"category": "general",
+					"thumbs": {
+						"large": "https://th.wallhaven.cc/lg/xy/xy98zw.jpg"
+					}
+				}
+			]
+		}`)
+	}))
+	defer whServer.Close()
+
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	h := NewWallpaperHandler(
+		WithWallhavenBaseURL(whServer.URL),
+		WithWallpaperHTTPClient(whServer.Client()),
+	)
+	h.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	// 1. Concurrent uncached requests for the same Wallhaven query must coalesce into 1 upstream call.
+	const concurrency = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency)
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=wallhaven&page=1", nil)
+			h.ServeWallpapers(rec, req)
+			if rec.Code != http.StatusOK {
+				errs <- fmt.Errorf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+				return
+			}
+			var payload struct {
+				Wallpapers []WallpaperItem `json:"wallpapers"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				errs <- fmt.Errorf("decode response: %w", err)
+				return
+			}
+			if len(payload.Wallpapers) != 1 || payload.Wallpapers[0].ID != "wh-xy98zw" {
+				errs <- fmt.Errorf("unexpected wallpapers: %+v", payload.Wallpapers)
+			}
+		}()
+	}
+
+	<-upstreamStarted
+	time.Sleep(25 * time.Millisecond)
+	close(releaseUpstream)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Error(err)
+	}
+	if hits := upstreamHits.Load(); hits != 1 {
+		t.Fatalf("expected concurrent Wallhaven requests to coalesce into 1 upstream hit, got %d", hits)
+	}
+
+	// 2. Advance clock past fresh TTL (30m) while staying inside stale TTL (24h).
+	// When upstream returns 429 or 500, ServeWallpapers must serve stale items with 200 OK.
+	gateActive.Store(false)
+	mu.Lock()
+	now = now.Add(45 * time.Minute)
+	mu.Unlock()
+
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+		upstreamStatus.Store(int32(status))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=wallhaven&page=1", nil)
+		h.ServeWallpapers(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("upstream %d with stale cache: expected 200, got %d (%s)", status, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "public, max-age=60" {
+			t.Errorf("upstream %d stale Cache-Control = %q, want public, max-age=60", status, got)
+		}
+		var payload struct {
+			Wallpapers []WallpaperItem `json:"wallpapers"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode stale response: %v", err)
+		}
+		if len(payload.Wallpapers) != 1 || payload.Wallpapers[0].ID != "wh-xy98zw" {
+			t.Fatalf("unexpected stale wallpapers: %+v", payload.Wallpapers)
+		}
+	}
+
+	// 3. Uncached error response must set Cache-Control: no-store.
+	upstreamStatus.Store(http.StatusTooManyRequests)
+	recErr := httptest.NewRecorder()
+	h.ServeWallpapers(recErr, httptest.NewRequest(http.MethodGet, "/api/wallpapers?source=wallhaven&page=9", nil))
+	if recErr.Code != http.StatusBadGateway {
+		t.Fatalf("uncached 429: expected 502, got %d", recErr.Code)
+	}
+	if got := recErr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("error Cache-Control = %q, want no-store", got)
+	}
+}

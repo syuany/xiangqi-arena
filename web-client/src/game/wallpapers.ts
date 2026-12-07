@@ -74,7 +74,10 @@ const STORAGE_WALLPAPER_LIST_CACHE_KEY = 'xiangqi_wallpaper_list_cache_v1';
 /** Browser cache TTL for fetched wallpaper gallery lists (30 minutes). */
 export const WALLPAPER_LIST_CACHE_TTL_MS = 30 * 60 * 1000;
 
+const WALLPAPER_LIST_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const WALLPAPER_LIST_CACHE_MAX_ENTRIES = 24;
+const WALLPAPER_FETCH_RETRY_DELAY_MS = 400;
+const WALLPAPER_NETWORK_ERROR_MESSAGE = '网络连接异常，请点击重新加载重试';
 
 /** Maximum page index supported by the Wallhaven gateway proxy. */
 export const WALLHAVEN_MAX_PAGE = 20;
@@ -426,6 +429,7 @@ function buildWallpaperListCacheKey(
 function readWallpaperListCache(
   cacheKey: string,
   expectedSource: 'bing' | 'wallhaven',
+  allowStale = false,
 ): WallpaperPageResult | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_WALLPAPER_LIST_CACHE_KEY);
@@ -437,10 +441,13 @@ function readWallpaperListCache(
     if (!entry || typeof entry !== 'object') return null;
     const record = entry as Record<string, unknown>;
     const now = Date.now();
+    const maxAgeMs = allowStale
+      ? WALLPAPER_LIST_STALE_MAX_AGE_MS
+      : WALLPAPER_LIST_CACHE_TTL_MS;
     if (
       typeof record.cachedAt !== 'number' ||
       record.cachedAt > now ||
-      now - record.cachedAt > WALLPAPER_LIST_CACHE_TTL_MS ||
+      now - record.cachedAt > maxAgeMs ||
       !Array.isArray(record.items)
     ) {
       return null;
@@ -500,7 +507,7 @@ function writeWallpaperListCache(
           if (
             typeof rec.cachedAt === 'number' &&
             rec.cachedAt <= now &&
-            now - rec.cachedAt <= WALLPAPER_LIST_CACHE_TTL_MS &&
+            now - rec.cachedAt <= WALLPAPER_LIST_STALE_MAX_AGE_MS &&
             Array.isArray(rec.items)
           ) {
             store[k] = {
@@ -542,20 +549,68 @@ function writeWallpaperListCache(
   }
 }
 
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  return (
+    Boolean(signal?.aborted) ||
+    (err instanceof DOMException && err.name === 'AbortError')
+  );
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error) {
+    return /failed to fetch|load failed|networkerror|network request failed/i.test(
+      err.message,
+    );
+  }
+  return false;
+}
+
+function normalizeWallpaperFetchError(err: unknown): Error {
+  if (isTransientNetworkError(err)) {
+    return new Error(WALLPAPER_NETWORK_ERROR_MESSAGE);
+  }
+  if (err instanceof Error && err.message) {
+    return err;
+  }
+  return new Error(WALLPAPER_NETWORK_ERROR_MESSAGE);
+}
+
+function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+      return;
+    }
+    const onAbort = (): void => {
+      window.clearTimeout(timer);
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Fetches a page of normalized remote wallpapers (`bing` or `wallhaven`) along
  * with pagination metadata (`hasMore`, `total`) through the Go gateway proxy,
- * backed by a bounded 30-minute localStorage cache.
+ * backed by a bounded 30-minute localStorage cache with stale-on-error fallback.
  */
 export async function fetchRemoteWallpapersPage(
   source: 'bing' | 'wallhaven',
   query: RemoteWallpaperQuery = {},
   signal?: AbortSignal,
+  forceRefresh = false,
 ): Promise<WallpaperPageResult> {
   const cacheKey = buildWallpaperListCacheKey(source, query);
-  const cached = readWallpaperListCache(cacheKey, source);
-  if (cached) {
-    return cached;
+  if (!forceRefresh) {
+    const cached = readWallpaperListCache(cacheKey, source, false);
+    if (cached) {
+      return cached;
+    }
   }
 
   const params = new URLSearchParams({ source });
@@ -567,53 +622,80 @@ export async function fetchRemoteWallpapersPage(
     params.set('page', String(query.page));
   }
 
-  const resp = await fetch(`/api/wallpapers?${params.toString()}`, {
+  const endpoint = `/api/wallpapers?${params.toString()}`;
+  const fetchInit: RequestInit = {
     method: 'GET',
     headers: { Accept: 'application/json' },
     signal,
-  });
-  if (!resp.ok) {
-    throw new Error(`壁纸服务响应异常 (${resp.status})`);
-  }
-
-  const data = (await resp.json()) as Partial<WallpaperListResponse>;
-  const list = Array.isArray(data.wallpapers) ? data.wallpapers : [];
-  const normalized: WallpaperItem[] = list
-    .filter(
-      (item): item is WallpaperWireItem =>
-        Boolean(item) &&
-        typeof item.id === 'string' &&
-        typeof item.full_url === 'string' &&
-        isSafeWallpaperUrl(item.full_url),
-    )
-    .map((item) => ({
-      id: item.id,
-      title: item.title || '精选壁纸',
-      source,
-      thumbUrl:
-        typeof item.thumb_url === 'string' && isSafeWallpaperUrl(item.thumb_url)
-          ? item.thumb_url
-          : item.full_url,
-      fullUrl: item.full_url,
-      cssBackground: '',
-    }));
-
-  const hasMore =
-    typeof data.has_more === 'boolean'
-      ? data.has_more
-      : source === 'wallhaven'
-        ? normalized.length > 0 &&
-          (query.page ?? WALLHAVEN_MIN_PAGE) < WALLHAVEN_MAX_PAGE
-        : normalized.length >= BING_PAGE_SIZE;
-  const total = typeof data.total === 'number' ? data.total : null;
-  const pageResult: WallpaperPageResult = {
-    items: normalized,
-    hasMore,
-    total,
+    ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
   };
 
-  writeWallpaperListCache(cacheKey, pageResult);
-  return pageResult;
+  try {
+    let resp: Response;
+    try {
+      resp = await fetch(endpoint, fetchInit);
+    } catch (firstErr) {
+      if (isAbortError(firstErr, signal) || !isTransientNetworkError(firstErr)) {
+        throw firstErr;
+      }
+      await delayWithAbort(WALLPAPER_FETCH_RETRY_DELAY_MS, signal);
+      resp = await fetch(endpoint, fetchInit);
+    }
+
+    if (!resp.ok) {
+      throw new Error(`壁纸服务响应异常 (${resp.status})`);
+    }
+
+    const data = (await resp.json()) as Partial<WallpaperListResponse>;
+    const list = Array.isArray(data.wallpapers) ? data.wallpapers : [];
+    const normalized: WallpaperItem[] = list
+      .filter(
+        (item): item is WallpaperWireItem =>
+          Boolean(item) &&
+          typeof item.id === 'string' &&
+          typeof item.full_url === 'string' &&
+          isSafeWallpaperUrl(item.full_url),
+      )
+      .map((item) => ({
+        id: item.id,
+        title: item.title || '精选壁纸',
+        source,
+        thumbUrl:
+          typeof item.thumb_url === 'string' && isSafeWallpaperUrl(item.thumb_url)
+            ? item.thumb_url
+            : item.full_url,
+        fullUrl: item.full_url,
+        cssBackground: '',
+      }));
+
+    const hasMore =
+      typeof data.has_more === 'boolean'
+        ? data.has_more
+        : source === 'wallhaven'
+          ? normalized.length > 0 &&
+            (query.page ?? WALLHAVEN_MIN_PAGE) < WALLHAVEN_MAX_PAGE
+          : normalized.length >= BING_PAGE_SIZE;
+    const total = typeof data.total === 'number' ? data.total : null;
+    const pageResult: WallpaperPageResult = {
+      items: normalized,
+      hasMore,
+      total,
+    };
+
+    writeWallpaperListCache(cacheKey, pageResult);
+    return pageResult;
+  } catch (err) {
+    if (isAbortError(err, signal)) {
+      throw err;
+    }
+    if (!forceRefresh) {
+      const stale = readWallpaperListCache(cacheKey, source, true);
+      if (stale) {
+        return stale;
+      }
+    }
+    throw normalizeWallpaperFetchError(err);
+  }
 }
 
 /**

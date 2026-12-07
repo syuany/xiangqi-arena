@@ -274,8 +274,20 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     }
   }
 
+  function clearStaleWallpaperErrorIfTabReady(): void {
+    if (
+      wallpaperTab.value === 'solid' ||
+      wallpaperTab.value === 'favorites' ||
+      (wallpaperTab.value === 'wallhaven' && wallhavenItems.value.length > 0) ||
+      (wallpaperTab.value === 'bing' && bingItems.value.length > 0)
+    ) {
+      wallpaperError.value = '';
+    }
+  }
+
   async function startBattleWallpaperWindow(): Promise<void> {
     if (!isBattleView.value || unmounted) return;
+    clearStaleWallpaperErrorIfTabReady();
     const existingPool = getCombinedWallpaperPool();
     if (existingPool.length >= 2) {
       wallpaperWindow.start(existingPool, activeWallpaper.value?.id ?? null);
@@ -311,6 +323,7 @@ export function useWallpaper(deps: UseWallpaperDeps) {
         if (wallhavenItems.value.length === 0) {
           wallhavenItems.value = items;
         }
+        clearStaleWallpaperErrorIfTabReady();
       } else {
         const bingPageResult = await fetchRemoteWallpapersPage(
           'bing',
@@ -325,6 +338,7 @@ export function useWallpaper(deps: UseWallpaperDeps) {
           bingItems.value = items;
           bingHasMore.value = bingPageResult.hasMore;
         }
+        clearStaleWallpaperErrorIfTabReady();
       }
       const pool = getCombinedWallpaperPool();
       const effectivePool = pool.length > 0 ? pool : items;
@@ -447,7 +461,11 @@ export function useWallpaper(deps: UseWallpaperDeps) {
               page: bingPage.value,
             },
         controller.signal,
+        forceRefresh,
       );
+      if (controller.signal.aborted || unmounted) {
+        return { items: [], aborted: true };
+      }
       const { items } = pageResult;
       if (source === 'wallhaven') {
         wallhavenItems.value = items;
@@ -458,16 +476,23 @@ export function useWallpaper(deps: UseWallpaperDeps) {
         bingHasMore.value = pageResult.hasMore && items.length > 0;
       }
       syncWallpaperWindowPool();
-      if (items.length === 0) {
-        wallpaperError.value = '暂无可用壁纸，请稍后重试或切换分类';
+      if (wallpaperTab.value === source) {
+        wallpaperError.value =
+          items.length === 0 ? '暂无可用壁纸，请稍后重试或切换分类' : '';
       }
       return { items, aborted: false };
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (
+        controller.signal.aborted ||
+        unmounted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
         return { items: [], aborted: true };
       }
-      wallpaperError.value =
-        err instanceof Error ? err.message : '加载壁纸失败，请稍后重试';
+      if (wallpaperTab.value === source) {
+        wallpaperError.value =
+          err instanceof Error ? err.message : '加载壁纸失败，请稍后重试';
+      }
       return { items: [], aborted: false };
     } finally {
       if (wallpaperFetchController === controller) {
@@ -608,6 +633,7 @@ export function useWallpaper(deps: UseWallpaperDeps) {
   function openWallpaperGallery(): void {
     wallpaperContextMenu.value.open = false;
     wallpaperGalleryOpen.value = true;
+    clearStaleWallpaperErrorIfTabReady();
     if (
       wallpaperTab.value === 'wallhaven' &&
       wallhavenItems.value.length === 0
@@ -619,6 +645,11 @@ export function useWallpaper(deps: UseWallpaperDeps) {
   }
 
   function closeWallpaperGallery(): void {
+    if (wallpaperFetchController) {
+      wallpaperFetchController.abort();
+      wallpaperFetchController = null;
+      wallpaperLoading.value = false;
+    }
     if (wallpaperAppendController) {
       wallpaperAppendController.abort();
       wallpaperAppendController = null;
@@ -628,6 +659,11 @@ export function useWallpaper(deps: UseWallpaperDeps) {
   }
 
   function selectWallpaperTab(tab: WallpaperGalleryTab): void {
+    if (wallpaperFetchController) {
+      wallpaperFetchController.abort();
+      wallpaperFetchController = null;
+      wallpaperLoading.value = false;
+    }
     if (wallpaperAppendController) {
       wallpaperAppendController.abort();
       wallpaperAppendController = null;

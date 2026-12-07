@@ -30,9 +30,14 @@ const (
 	defaultBingBaseURL          = "https://cn.bing.com"
 	defaultWallhavenBaseURL     = "https://wallhaven.cc"
 	defaultWallpaperTTL         = 15 * time.Minute
+	defaultWallhavenTTL         = 30 * time.Minute
+	defaultWallpaperStaleTTL    = 24 * time.Hour
 	defaultBingRefreshInterval  = 6 * time.Hour
-	defaultUpstreamTimeout      = 8 * time.Second
+	defaultUpstreamTimeout      = 15 * time.Second
 	defaultImageFetchTimeout    = 20 * time.Second
+	wallhavenRetryBackoff       = 400 * time.Millisecond
+	freshCacheMaxAgeSec         = 900
+	staleCacheMaxAgeSec         = 60
 	maxUpstreamJSONBytes        = 2 << 20  // 2 MiB
 	maxDownloadImageBytes       = 15 << 20 // 15 MiB
 	maxWallhavenPage            = 20
@@ -124,6 +129,7 @@ func WithWallpaperCacheTTL(ttl time.Duration) WallpaperOption {
 	return func(h *WallpaperHandler) {
 		if ttl > 0 {
 			h.cacheTTL = ttl
+			h.wallhavenCacheTTL = ttl
 		}
 	}
 }
@@ -159,8 +165,27 @@ func WithBingArchiveFile(path string) WallpaperOption {
 }
 
 type wallpaperCacheEntry struct {
-	items     []WallpaperItem
-	expiresAt time.Time
+	items          []WallpaperItem
+	expiresAt      time.Time
+	staleExpiresAt time.Time
+}
+
+type listFetchResult struct {
+	items []WallpaperItem
+	err   error
+}
+
+type inflightListFetch struct {
+	done chan struct{}
+	res  listFetchResult
+}
+
+type upstreamStatusError struct {
+	statusCode int
+}
+
+func (e upstreamStatusError) Error() string {
+	return fmt.Sprintf("upstream returned status %d", e.statusCode)
 }
 
 type cachedWallpaperImage struct {
@@ -258,13 +283,14 @@ func (c *wallpaperImageLRU) put(key, contentType string, data []byte) {
 // (GET /api/wallpapers/image), and SSRF-hardened streaming download endpoint
 // (GET /api/wallpapers/download).
 type WallpaperHandler struct {
-	bingBaseURL      string
-	wallhavenBaseURL string
-	cacheTTL         time.Duration
-	jsonClient       *http.Client
-	downloadClient   *http.Client
-	logger           *zap.Logger
-	nowFn            func() time.Time
+	bingBaseURL       string
+	wallhavenBaseURL  string
+	cacheTTL          time.Duration
+	wallhavenCacheTTL time.Duration
+	jsonClient        *http.Client
+	downloadClient    *http.Client
+	logger            *zap.Logger
+	nowFn             func() time.Time
 
 	bingArchiveFile string
 	bingArchiveMu   sync.RWMutex
@@ -276,14 +302,17 @@ type WallpaperHandler struct {
 	imageCache     *wallpaperImageLRU
 	inflightMu     sync.Mutex
 	inflightImages map[string]*inflightImageFetch
+	listFlightMu   sync.Mutex
+	inflightLists  map[string]*inflightListFetch
 }
 
 // NewWallpaperHandler creates a WallpaperHandler with safe production defaults.
 func NewWallpaperHandler(opts ...WallpaperOption) *WallpaperHandler {
 	h := &WallpaperHandler{
-		bingBaseURL:      defaultBingBaseURL,
-		wallhavenBaseURL: defaultWallhavenBaseURL,
-		cacheTTL:         defaultWallpaperTTL,
+		bingBaseURL:       defaultBingBaseURL,
+		wallhavenBaseURL:  defaultWallhavenBaseURL,
+		cacheTTL:          defaultWallpaperTTL,
+		wallhavenCacheTTL: defaultWallhavenTTL,
 		jsonClient: &http.Client{
 			Timeout: defaultUpstreamTimeout,
 		},
@@ -293,6 +322,7 @@ func NewWallpaperHandler(opts ...WallpaperOption) *WallpaperHandler {
 		cache:          make(map[string]wallpaperCacheEntry),
 		imageCache:     newWallpaperImageLRU(defaultImageCacheMaxEntries, defaultImageCacheMaxBytes),
 		inflightImages: make(map[string]*inflightImageFetch),
+		inflightLists:  make(map[string]*inflightListFetch),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -345,7 +375,7 @@ func (h *WallpaperHandler) refreshBingArchiveOnce(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	h.setCached("bing", items)
+	h.setCached("bing", items, h.cacheTTL)
 }
 
 func newSafeDownloadClient() *http.Client {
@@ -478,6 +508,7 @@ func (h *WallpaperHandler) ServeWallpapers(w http.ResponseWriter, r *http.Reques
 	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
 	var (
 		cacheKey string
+		freshTTL time.Duration
 		fetcher  func(context.Context) ([]WallpaperItem, error)
 		bingPage int
 	)
@@ -491,6 +522,7 @@ func (h *WallpaperHandler) ServeWallpapers(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		cacheKey = "bing"
+		freshTTL = h.cacheTTL
 		fetcher = h.fetchBingWallpapers
 	case "wallhaven":
 		category, err := parseWallhavenCategory(r.URL.Query().Get("category"))
@@ -509,6 +541,7 @@ func (h *WallpaperHandler) ServeWallpapers(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		cacheKey = fmt.Sprintf("wallhaven:%s:%s:%d", category, sortBy, page)
+		freshTTL = h.wallhavenCacheTTL
 		fetcher = func(ctx context.Context) ([]WallpaperItem, error) {
 			return h.fetchWallhavenWallpapers(ctx, category, sortBy, page)
 		}
@@ -517,28 +550,85 @@ func (h *WallpaperHandler) ServeWallpapers(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	maxAgeSec := freshCacheMaxAgeSec
 	items, ok := h.getCached(cacheKey)
 	if !ok {
 		var err error
-		items, err = fetcher(r.Context())
+		items, err = h.fetchWallpaperListCoalesced(r.Context(), cacheKey, freshTTL, fetcher)
 		if err != nil {
-			h.logger.Warn("wallpaper upstream fetch failed",
-				zap.String("source", source),
-				zap.String("cache_key", cacheKey),
-				zap.Error(err),
-			)
-			writeWallpaperError(w, http.StatusBadGateway, "upstream wallpaper service unavailable")
-			return
+			if r.Context().Err() != nil {
+				return
+			}
+			if staleItems, hasStale := h.getStaleCached(cacheKey); hasStale {
+				h.logger.Warn("wallpaper upstream fetch failed; serving stale cache",
+					zap.String("source", source),
+					zap.String("cache_key", cacheKey),
+					zap.Error(err),
+				)
+				items = staleItems
+				maxAgeSec = staleCacheMaxAgeSec
+			} else {
+				h.logger.Warn("wallpaper upstream fetch failed",
+					zap.String("source", source),
+					zap.String("cache_key", cacheKey),
+					zap.Error(err),
+				)
+				writeWallpaperError(w, http.StatusBadGateway, "upstream wallpaper service unavailable")
+				return
+			}
 		}
-		h.setCached(cacheKey, items)
 	}
 
 	if source == "bing" {
 		pageItems, hasMore := paginateWallpapers(items, bingPage, bingPageSize)
-		writeBingWallpaperJSON(w, pageItems, hasMore, len(items))
+		writeBingWallpaperJSON(w, pageItems, hasMore, len(items), maxAgeSec)
 		return
 	}
-	writeWallpaperJSON(w, items)
+	writeWallpaperJSON(w, items, maxAgeSec)
+}
+
+func (h *WallpaperHandler) fetchWallpaperListCoalesced(
+	reqCtx context.Context,
+	cacheKey string,
+	freshTTL time.Duration,
+	fetcher func(context.Context) ([]WallpaperItem, error),
+) ([]WallpaperItem, error) {
+	h.listFlightMu.Lock()
+	if items, ok := h.getCached(cacheKey); ok {
+		h.listFlightMu.Unlock()
+		return items, nil
+	}
+	flight, joining := h.inflightLists[cacheKey]
+	if !joining {
+		flight = &inflightListFetch{done: make(chan struct{})}
+		h.inflightLists[cacheKey] = flight
+	}
+	h.listFlightMu.Unlock()
+
+	if !joining {
+		go func() {
+			defer func() {
+				h.listFlightMu.Lock()
+				delete(h.inflightLists, cacheKey)
+				h.listFlightMu.Unlock()
+				close(flight.done)
+			}()
+			fetchCtx, cancel := context.WithTimeout(context.Background(), defaultUpstreamTimeout)
+			defer cancel()
+			items, err := fetcher(fetchCtx)
+			if err == nil && len(items) > 0 {
+				h.setCached(cacheKey, items, freshTTL)
+			}
+			flight.res = listFetchResult{items: items, err: err}
+		}()
+	}
+
+	select {
+	case <-flight.done:
+		return flight.res.items, flight.res.err
+	case <-reqCtx.Done():
+		return nil, reqCtx.Err()
+	}
 }
 
 // ServeWallpaperDownload streams a remote wallpaper image from an allow-listed
@@ -737,7 +827,7 @@ func (h *WallpaperHandler) getCached(key string) ([]WallpaperItem, bool) {
 	h.mu.RLock()
 	entry, ok := h.cache[key]
 	h.mu.RUnlock()
-	if !ok || now.After(entry.expiresAt) {
+	if !ok || len(entry.items) == 0 || now.After(entry.expiresAt) {
 		return nil, false
 	}
 	out := make([]WallpaperItem, len(entry.items))
@@ -745,19 +835,43 @@ func (h *WallpaperHandler) getCached(key string) ([]WallpaperItem, bool) {
 	return out, true
 }
 
-func (h *WallpaperHandler) setCached(key string, items []WallpaperItem) {
+func (h *WallpaperHandler) getStaleCached(key string) ([]WallpaperItem, bool) {
+	now := h.nowFn()
+	h.mu.RLock()
+	entry, ok := h.cache[key]
+	h.mu.RUnlock()
+	if !ok || len(entry.items) == 0 || now.After(entry.staleExpiresAt) {
+		return nil, false
+	}
+	out := make([]WallpaperItem, len(entry.items))
+	copy(out, entry.items)
+	return out, true
+}
+
+func (h *WallpaperHandler) setCached(key string, items []WallpaperItem, ttl time.Duration) {
+	if len(items) == 0 {
+		return
+	}
+	if ttl <= 0 {
+		ttl = h.cacheTTL
+	}
+	staleTTL := defaultWallpaperStaleTTL
+	if ttl > staleTTL {
+		staleTTL = ttl
+	}
 	cloned := make([]WallpaperItem, len(items))
 	copy(cloned, items)
 	now := h.nowFn()
 	h.mu.Lock()
 	for k, entry := range h.cache {
-		if now.After(entry.expiresAt) {
+		if now.After(entry.staleExpiresAt) {
 			delete(h.cache, k)
 		}
 	}
 	h.cache[key] = wallpaperCacheEntry{
-		items:     cloned,
-		expiresAt: now.Add(h.cacheTTL),
+		items:          cloned,
+		expiresAt:      now.Add(ttl),
+		staleExpiresAt: now.Add(staleTTL),
 	}
 	h.mu.Unlock()
 }
@@ -1050,7 +1164,27 @@ func (h *WallpaperHandler) fetchWallhavenWallpapers(
 	}
 
 	endpoint := h.wallhavenBaseURL + "/api/v1/search?" + q.Encode()
-	body, err := h.fetchLimitedJSON(ctx, endpoint)
+	var (
+		body []byte
+		err  error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		body, err = h.fetchLimitedJSON(ctx, endpoint)
+		if err == nil {
+			break
+		}
+		if attempt == 0 && shouldRetryWallhavenError(ctx, err) {
+			timer := time.NewTimer(wallhavenRetryBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, fmt.Errorf("fetch wallhaven wallpapers: %w", ctx.Err())
+			case <-timer.C:
+			}
+			continue
+		}
+		break
+	}
 	if err != nil {
 		return nil, fmt.Errorf("fetch wallhaven wallpapers: %w", err)
 	}
@@ -1088,6 +1222,17 @@ func (h *WallpaperHandler) fetchWallhavenWallpapers(
 	return items, nil
 }
 
+func shouldRetryWallhavenError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var statusErr upstreamStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.statusCode >= http.StatusInternalServerError
+	}
+	return true
+}
+
 func (h *WallpaperHandler) fetchLimitedJSON(ctx context.Context, endpoint string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -1103,7 +1248,7 @@ func (h *WallpaperHandler) fetchLimitedJSON(ctx context.Context, endpoint string
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
+		return nil, upstreamStatusError{statusCode: resp.StatusCode}
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamJSONBytes+1))
@@ -1221,23 +1366,23 @@ func sanitizeDownloadFilename(rawName, ext string) string {
 	return base + ext
 }
 
-func writeWallpaperJSON(w http.ResponseWriter, items []WallpaperItem) {
+func writeWallpaperJSON(w http.ResponseWriter, items []WallpaperItem, maxAgeSec int) {
 	if items == nil {
 		items = []WallpaperItem{}
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=900")
+	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", maxAgeSec))
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"wallpapers": items,
 	})
 }
 
-func writeBingWallpaperJSON(w http.ResponseWriter, items []WallpaperItem, hasMore bool, total int) {
+func writeBingWallpaperJSON(w http.ResponseWriter, items []WallpaperItem, hasMore bool, total int, maxAgeSec int) {
 	if items == nil {
 		items = []WallpaperItem{}
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=900")
+	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", maxAgeSec))
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"wallpapers": items,
 		"has_more":   hasMore,
@@ -1247,6 +1392,7 @@ func writeBingWallpaperJSON(w http.ResponseWriter, items []WallpaperItem, hasMor
 
 func writeWallpaperError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"error": msg,
