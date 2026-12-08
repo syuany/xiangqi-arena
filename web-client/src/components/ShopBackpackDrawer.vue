@@ -409,7 +409,10 @@ button:active:not(:disabled) {
 .solid-btn.compact {
   height: 30px;
   padding: 0 12px;
-  font-size: 12px;
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-size: 15px;
+  letter-spacing: 0.1em;
+  text-indent: 0.1em;
 }
 
 .solid-btn:disabled {
@@ -612,6 +615,13 @@ button:active:not(:disabled) {
   align-items: center;
   justify-content: center;
   text-align: center;
+}
+
+.shop-action .ghost-btn {
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-size: 14.5px;
+  letter-spacing: 0.1em;
+  text-indent: 0.1em;
 }
 
 .equipped-text {
