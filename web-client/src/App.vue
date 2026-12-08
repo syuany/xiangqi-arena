@@ -4620,6 +4620,8 @@ onBeforeUnmount(() => {
         :backpack-category="backpackCategory"
         :visible-shop-items="visibleShopItems"
         :visible-backpack-items="visibleBackpackItems"
+        :equipped-board-skin-id="mySkins.board_skin_id"
+        :equipped-piece-skin-id="mySkins.piece_skin_id"
         @refresh="requestShopList"
         @update:shop-category="shopCategory = $event"
         @update:backpack-category="backpackCategory = $event"

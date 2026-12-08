@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
   getBoardAssetUrl,
   getPieceAssetUrl,
@@ -15,56 +15,95 @@ import {
   type SkinItem,
 } from '../game/types';
 
-interface SampleBoardPiece {
+interface InitialBoardPiece {
   readonly id: string;
   readonly side: SideValue;
   readonly pieceType: PieceTypeValue;
-  readonly isHidden: boolean;
-  readonly leftPct: number;
-  readonly topPct: number;
+  readonly row: number;
+  readonly col: number;
 }
 
-const PREVIEW_PIECE_TYPES: readonly {
-  readonly type: PieceTypeValue;
-  readonly hidden: boolean;
-  readonly redLabel: string;
-  readonly blackLabel: string;
-}[] = [
-  { type: PieceType.HIDDEN, hidden: true, redLabel: '红暗', blackLabel: '黑暗' },
-  { type: PieceType.GENERAL, hidden: false, redLabel: '帅', blackLabel: '将' },
-  { type: PieceType.ADVISOR, hidden: false, redLabel: '仕', blackLabel: '士' },
-  { type: PieceType.ELEPHANT, hidden: false, redLabel: '相', blackLabel: '象' },
-  { type: PieceType.HORSE, hidden: false, redLabel: '马', blackLabel: '马' },
-  { type: PieceType.CHARIOT, hidden: false, redLabel: '车', blackLabel: '车' },
-  { type: PieceType.CANNON, hidden: false, redLabel: '炮', blackLabel: '炮' },
-  { type: PieceType.SOLDIER, hidden: false, redLabel: '兵', blackLabel: '卒' },
+// Exact grid intersection coordinates matching boardRenderer.ts (540x600 with 48px padding).
+const BOARD_BASE_W = 540;
+const BOARD_BASE_H = 600;
+const BOARD_PAD = 48;
+const CELL_STEP_X = (BOARD_BASE_W - BOARD_PAD * 2) / 8;
+const CELL_STEP_Y = (BOARD_BASE_H - BOARD_PAD * 2) / 9;
+
+function colToLeftPct(col: number): number {
+  return ((BOARD_PAD + col * CELL_STEP_X) / BOARD_BASE_W) * 100;
+}
+
+function rowToTopPct(row: number): number {
+  return ((BOARD_PAD + row * CELL_STEP_Y) / BOARD_BASE_H) * 100;
+}
+
+const BACK_RANK_TYPES: readonly PieceTypeValue[] = [
+  PieceType.CHARIOT,
+  PieceType.HORSE,
+  PieceType.ELEPHANT,
+  PieceType.ADVISOR,
+  PieceType.GENERAL,
+  PieceType.ADVISOR,
+  PieceType.ELEPHANT,
+  PieceType.HORSE,
+  PieceType.CHARIOT,
 ];
 
-// Representative board-grid intersections so board previews show real piece contrast.
-const BOARD_SAMPLE_PIECES: readonly SampleBoardPiece[] = [
-  { id: 'b-gen', side: Side.BLACK, pieceType: PieceType.GENERAL, isHidden: false, leftPct: 50, topPct: 10 },
-  { id: 'b-ch', side: Side.BLACK, pieceType: PieceType.CHARIOT, isHidden: false, leftPct: 19, topPct: 20 },
-  { id: 'b-can', side: Side.BLACK, pieceType: PieceType.CANNON, isHidden: false, leftPct: 79, topPct: 29 },
-  { id: 'b-hid', side: Side.BLACK, pieceType: PieceType.HIDDEN, isHidden: true, leftPct: 39, topPct: 38 },
-  { id: 'r-hid', side: Side.RED, pieceType: PieceType.HIDDEN, isHidden: true, leftPct: 60, topPct: 62 },
-  { id: 'r-can', side: Side.RED, pieceType: PieceType.CANNON, isHidden: false, leftPct: 21, topPct: 71 },
-  { id: 'r-ch', side: Side.RED, pieceType: PieceType.CHARIOT, isHidden: false, leftPct: 81, topPct: 80 },
-  { id: 'r-gen', side: Side.RED, pieceType: PieceType.GENERAL, isHidden: false, leftPct: 50, topPct: 90 },
-];
+const SOLDIER_COLS: readonly number[] = [0, 2, 4, 6, 8];
+const CANNON_COLS: readonly number[] = [1, 7];
+
+function buildInitialPieces(): InitialBoardPiece[] {
+  const list: InitialBoardPiece[] = [];
+  BACK_RANK_TYPES.forEach((pieceType, col) => {
+    list.push({ id: `b-0-${col}`, side: Side.BLACK, pieceType, row: 0, col });
+    list.push({ id: `r-9-${col}`, side: Side.RED, pieceType, row: 9, col });
+  });
+  CANNON_COLS.forEach((col) => {
+    list.push({ id: `b-2-${col}`, side: Side.BLACK, pieceType: PieceType.CANNON, row: 2, col });
+    list.push({ id: `r-7-${col}`, side: Side.RED, pieceType: PieceType.CANNON, row: 7, col });
+  });
+  SOLDIER_COLS.forEach((col) => {
+    list.push({ id: `b-3-${col}`, side: Side.BLACK, pieceType: PieceType.SOLDIER, row: 3, col });
+    list.push({ id: `r-6-${col}`, side: Side.RED, pieceType: PieceType.SOLDIER, row: 6, col });
+  });
+  return list;
+}
+
+const INITIAL_BOARD_PIECES: readonly InitialBoardPiece[] = buildInitialPieces();
 
 const props = defineProps<{
   item: SkinItem | null;
   mode: 'shop' | 'backpack';
   myPoints: number;
   isUsingItem: boolean;
+  equippedBoardSkinId: number;
+  equippedPieceSkinId: number;
+  canCycle: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'prev'): void;
+  (e: 'next'): void;
   (e: 'buy-skin', skinId: number): void;
   (e: 'equip-skin', skinId: number): void;
   (e: 'use-item', skinId: number): void;
 }>();
+
+// Piece preview mode: 'revealed' = standard Xiangqi initial setup, 'hidden' = Jieqi initial setup.
+const pieceDisplayMode = ref<'revealed' | 'hidden'>('revealed');
+
+const isBoardOrPiece = computed(
+  () =>
+    props.item !== null &&
+    (props.item.category === SkinCategory.BOARD ||
+      props.item.category === SkinCategory.PIECE),
+);
+
+const isPiecePreview = computed(
+  () => props.item !== null && props.item.category === SkinCategory.PIECE,
+);
 
 const categoryLabel = computed(() => {
   if (!props.item) return '';
@@ -73,25 +112,64 @@ const categoryLabel = computed(() => {
   return '道具';
 });
 
-const boardPreviewUrl = computed(() => {
-  if (!props.item) return '';
-  const boardId =
-    props.item.category === SkinCategory.BOARD
-      ? props.item.skin_id
-      : DEFAULT_BOARD_SKIN_ID;
-  return getBoardAssetUrl(boardId);
+const effectiveBoardSkinId = computed(() => {
+  if (!props.item) return DEFAULT_BOARD_SKIN_ID;
+  if (props.item.category === SkinCategory.BOARD) {
+    return props.item.skin_id;
+  }
+  return props.equippedBoardSkinId || DEFAULT_BOARD_SKIN_ID;
 });
 
+const effectivePieceSkinId = computed(() => {
+  if (!props.item) return DEFAULT_PIECE_SKIN_ID;
+  if (props.item.category === SkinCategory.PIECE) {
+    return props.item.skin_id;
+  }
+  return props.equippedPieceSkinId || DEFAULT_PIECE_SKIN_ID;
+});
+
+const boardPreviewUrl = computed(() =>
+  getBoardAssetUrl(effectiveBoardSkinId.value),
+);
+
+function getPieceSpriteUrl(piece: InitialBoardPiece): string {
+  const showHidden =
+    isPiecePreview.value &&
+    pieceDisplayMode.value === 'hidden' &&
+    piece.pieceType !== PieceType.GENERAL;
+  return getPieceAssetUrl(
+    effectivePieceSkinId.value,
+    piece.side,
+    showHidden ? PieceType.HIDDEN : piece.pieceType,
+    showHidden,
+  );
+}
+
+function togglePieceDisplayMode(): void {
+  pieceDisplayMode.value =
+    pieceDisplayMode.value === 'revealed' ? 'hidden' : 'revealed';
+}
+
 function handleKeydown(ev: KeyboardEvent): void {
-  if (ev.key === 'Escape' && props.item) {
+  if (!props.item) return;
+  if (ev.key === 'Escape') {
     emit('close');
+  } else if (ev.key === 'ArrowLeft' && props.canCycle) {
+    ev.preventDefault();
+    emit('prev');
+  } else if (ev.key === 'ArrowRight' && props.canCycle) {
+    ev.preventDefault();
+    emit('next');
   }
 }
 
 watch(
   () => props.item !== null,
-  (open) => {
+  (open, wasOpen) => {
     if (open) {
+      if (!wasOpen) {
+        pieceDisplayMode.value = 'revealed';
+      }
       window.addEventListener('keydown', handleKeydown);
     } else {
       window.removeEventListener('keydown', handleKeydown);
@@ -122,19 +200,38 @@ onBeforeUnmount(() => {
               <h3 class="skin-preview-title">{{ item.name }}</h3>
               <span class="skin-preview-tag">{{ categoryLabel }}</span>
             </div>
-            <button
-              class="skin-preview-close"
-              type="button"
-              aria-label="关闭预览"
-              @click="emit('close')"
-            >
-              ×
-            </button>
+
+            <div class="skin-preview-header-right">
+              <button
+                v-if="isPiecePreview"
+                type="button"
+                class="piece-mode-toggle"
+                :title="
+                  pieceDisplayMode === 'revealed'
+                    ? '当前：象棋初始明子，点击切换揭棋初始暗子'
+                    : '当前：揭棋初始暗子，点击切换象棋初始明子'
+                "
+                @click="togglePieceDisplayMode"
+              >
+                <span :class="{ active: pieceDisplayMode === 'revealed' }">明</span>
+                <span class="piece-mode-sep">/</span>
+                <span :class="{ active: pieceDisplayMode === 'hidden' }">暗</span>
+              </button>
+
+              <button
+                class="skin-preview-close"
+                type="button"
+                aria-label="关闭预览"
+                @click="emit('close')"
+              >
+                ×
+              </button>
+            </div>
           </header>
 
-          <!-- Board skin preview with sample pieces overlaid -->
+          <!-- Unified full 32-piece board stage for both board & piece skins -->
           <div
-            v-if="item.category === SkinCategory.BOARD"
+            v-if="isBoardOrPiece"
             class="skin-preview-stage board-stage"
           >
             <div class="board-preview-frame">
@@ -145,85 +242,17 @@ onBeforeUnmount(() => {
                 draggable="false"
               />
               <img
-                v-for="sample in BOARD_SAMPLE_PIECES"
-                :key="sample.id"
-                :src="
-                  getPieceAssetUrl(
-                    DEFAULT_PIECE_SKIN_ID,
-                    sample.side,
-                    sample.pieceType,
-                    sample.isHidden,
-                  )
-                "
+                v-for="piece in INITIAL_BOARD_PIECES"
+                :key="piece.id"
+                :src="getPieceSpriteUrl(piece)"
                 alt=""
                 class="board-sample-piece"
                 :style="{
-                  left: `${sample.leftPct}%`,
-                  top: `${sample.topPct}%`,
+                  left: `${colToLeftPct(piece.col)}%`,
+                  top: `${rowToTopPct(piece.row)}%`,
                 }"
                 draggable="false"
               />
-            </div>
-          </div>
-
-          <!-- Piece skin preview: full 16-piece Red & Black showcase on board texture -->
-          <div
-            v-else-if="item.category === SkinCategory.PIECE"
-            class="skin-preview-stage piece-stage"
-            :style="{ backgroundImage: `url(${boardPreviewUrl})` }"
-          >
-            <div class="piece-stage-scrim">
-              <div class="piece-side-group">
-                <div class="piece-side-label red">红方棋子</div>
-                <div class="piece-grid">
-                  <div
-                    v-for="entry in PREVIEW_PIECE_TYPES"
-                    :key="`r-${entry.type}`"
-                    class="piece-cell"
-                    :title="entry.redLabel"
-                  >
-                    <img
-                      :src="
-                        getPieceAssetUrl(
-                          item.skin_id,
-                          Side.RED,
-                          entry.type,
-                          entry.hidden,
-                        )
-                      "
-                      :alt="entry.redLabel"
-                      class="piece-sprite"
-                      draggable="false"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div class="piece-side-group">
-                <div class="piece-side-label black">黑方棋子</div>
-                <div class="piece-grid">
-                  <div
-                    v-for="entry in PREVIEW_PIECE_TYPES"
-                    :key="`b-${entry.type}`"
-                    class="piece-cell"
-                    :title="entry.blackLabel"
-                  >
-                    <img
-                      :src="
-                        getPieceAssetUrl(
-                          item.skin_id,
-                          Side.BLACK,
-                          entry.type,
-                          entry.hidden,
-                        )
-                      "
-                      :alt="entry.blackLabel"
-                      class="piece-sprite"
-                      draggable="false"
-                    />
-                  </div>
-                </div>
-              </div>
             </div>
           </div>
 
@@ -259,9 +288,32 @@ onBeforeUnmount(() => {
               <template v-else-if="item.consumable">
                 <span class="skin-preview-price">持有 ×{{ item.owned_count }}</span>
               </template>
-              <p v-if="item.description && item.category !== SkinCategory.ITEM" class="skin-preview-sub">
-                {{ item.description }}
-              </p>
+              <span v-else class="skin-preview-price">已拥有</span>
+            </div>
+
+            <div v-if="canCycle" class="skin-preview-nav">
+              <button
+                type="button"
+                class="skin-nav-tri-btn"
+                title="上一个（←）"
+                aria-label="上一个同品类物品"
+                @click="emit('prev')"
+              >
+                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <polygon points="11,2.5 3.5,8 11,13.5" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="skin-nav-tri-btn"
+                title="下一个（→）"
+                aria-label="下一个同品类物品"
+                @click="emit('next')"
+              >
+                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <polygon points="5,2.5 12.5,8 5,13.5" />
+                </svg>
+              </button>
             </div>
 
             <div class="skin-preview-actions">
@@ -328,7 +380,7 @@ onBeforeUnmount(() => {
 
 .skin-preview-dialog {
   width: min(460px, 94vw);
-  max-height: 90vh;
+  max-height: 92vh;
   overflow-y: auto;
   border-radius: 16px;
   background: rgba(18, 20, 26, 0.96);
@@ -343,7 +395,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 18px 12px;
+  gap: 10px;
+  padding: 14px 16px 12px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -360,6 +413,9 @@ onBeforeUnmount(() => {
   font-weight: 600;
   letter-spacing: 0.04em;
   color: #f6f4ef;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .skin-preview-tag {
@@ -369,6 +425,44 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.08);
   color: #b4b9c4;
   white-space: nowrap;
+}
+
+.skin-preview-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.piece-mode-toggle {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: #8b909c;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.piece-mode-toggle:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.piece-mode-toggle .active {
+  color: #f6f4ef;
+  font-weight: 600;
+}
+
+.piece-mode-sep {
+  opacity: 0.45;
+  font-size: 11px;
 }
 
 .skin-preview-close {
@@ -393,22 +487,22 @@ onBeforeUnmount(() => {
 }
 
 .skin-preview-stage {
-  padding: 18px;
+  padding: 16px;
 }
 
 .board-stage {
   display: flex;
   justify-content: center;
-  background: rgba(10, 12, 16, 0.5);
+  background: rgba(10, 12, 16, 0.52);
 }
 
 .board-preview-frame {
   position: relative;
-  width: min(300px, 76vw);
+  width: min(336px, 82vw);
   aspect-ratio: 9 / 10;
   border-radius: 10px;
   overflow: hidden;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
 }
 
 .board-preview-img {
@@ -420,70 +514,11 @@ onBeforeUnmount(() => {
 
 .board-sample-piece {
   position: absolute;
-  width: 11.2%;
+  width: 9.7%;
   aspect-ratio: 1 / 1;
   transform: translate(-50%, -50%);
-  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.42));
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.38));
   pointer-events: none;
-}
-
-.piece-stage {
-  padding: 0;
-  background-size: cover;
-  background-position: center;
-}
-
-.piece-stage-scrim {
-  padding: 18px;
-  background: rgba(14, 16, 22, 0.42);
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.piece-side-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.piece-side-label {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
-}
-
-.piece-side-label.red {
-  color: #ffd7cf;
-}
-
-.piece-side-label.black {
-  color: #dce4f0;
-}
-
-.piece-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.piece-cell {
-  aspect-ratio: 1 / 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 4px;
-  border-radius: 10px;
-  background: rgba(12, 14, 18, 0.28);
-}
-
-.piece-sprite {
-  width: 88%;
-  height: 88%;
-  object-fit: contain;
-  display: block;
-  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.45));
 }
 
 .item-stage {
@@ -521,41 +556,75 @@ onBeforeUnmount(() => {
 }
 
 .skin-preview-footer {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 18px 16px;
+  gap: 10px;
+  padding: 13px 16px 15px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .skin-preview-meta {
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
 }
 
 .skin-preview-price {
   font-size: 14px;
   font-weight: 600;
   color: #f3f1ec;
+  white-space: nowrap;
 }
 
-.skin-preview-sub {
-  margin: 0;
-  font-size: 12px;
-  color: #9a9ea8;
-  line-height: 1.4;
+.skin-preview-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.skin-nav-tri-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e4e5e7;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease, color 0.14s ease;
+}
+
+.skin-nav-tri-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
+.skin-nav-tri-btn:active {
+  transform: scale(0.92);
+}
+
+.skin-nav-tri-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 
 .skin-preview-actions {
+  grid-column: 3;
+  display: flex;
+  justify-content: flex-end;
   flex-shrink: 0;
 }
 
 .skin-preview-cta {
-  height: 36px;
-  min-width: 84px;
+  height: 34px;
+  min-width: 80px;
   padding: 0 18px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.2);

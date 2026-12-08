@@ -17,6 +17,8 @@ const props = defineProps<{
   backpackCategory: SkinCategoryValue;
   visibleShopItems: readonly SkinItem[];
   visibleBackpackItems: readonly SkinItem[];
+  equippedBoardSkinId: number;
+  equippedPieceSkinId: number;
 }>();
 
 const emit = defineEmits<{
@@ -30,11 +32,22 @@ const emit = defineEmits<{
 
 const previewSkinId = ref<number | null>(null);
 
+const activeList = computed<readonly SkinItem[]>(() =>
+  props.mode === 'shop' ? props.visibleShopItems : props.visibleBackpackItems,
+);
+
 const previewItem = computed<SkinItem | null>(() => {
   if (previewSkinId.value === null) return null;
-  const list =
-    props.mode === 'shop' ? props.visibleShopItems : props.visibleBackpackItems;
-  return list.find((entry) => entry.skin_id === previewSkinId.value) ?? null;
+  return (
+    activeList.value.find((entry) => entry.skin_id === previewSkinId.value) ??
+    null
+  );
+});
+
+const previewSameCategoryItems = computed<readonly SkinItem[]>(() => {
+  if (!previewItem.value) return [];
+  const cat = previewItem.value.category;
+  return activeList.value.filter((entry) => entry.category === cat);
 });
 
 function openPreview(item: SkinItem): void {
@@ -43,6 +56,18 @@ function openPreview(item: SkinItem): void {
 
 function closePreview(): void {
   previewSkinId.value = null;
+}
+
+function cyclePreview(delta: -1 | 1): void {
+  const list = previewSameCategoryItems.value;
+  if (list.length <= 1 || previewSkinId.value === null) return;
+  const idx = list.findIndex((entry) => entry.skin_id === previewSkinId.value);
+  if (idx < 0) return;
+  const nextIdx = (idx + delta + list.length) % list.length;
+  const next = list[nextIdx];
+  if (next) {
+    previewSkinId.value = next.skin_id;
+  }
 }
 </script>
 
@@ -282,7 +307,12 @@ function closePreview(): void {
     :mode="mode"
     :my-points="myPoints"
     :is-using-item="isUsingItem"
+    :equipped-board-skin-id="equippedBoardSkinId"
+    :equipped-piece-skin-id="equippedPieceSkinId"
+    :can-cycle="previewSameCategoryItems.length > 1"
     @close="closePreview"
+    @prev="cyclePreview(-1)"
+    @next="cyclePreview(1)"
     @buy-skin="emit('buy-skin', $event)"
     @equip-skin="emit('equip-skin', $event)"
     @use-item="emit('use-item', $event)"
