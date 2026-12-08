@@ -96,7 +96,7 @@ function formatStepSeconds(stepMs: number): number {
           </button>
         </div>
 
-        <div class="pve-ready-stamp-slot">
+        <div class="pve-ready-stamp-slot pve-ready-stamp-slot-bottom">
           <Transition name="stamp-slam">
             <ReadyStamp
               v-if="pveReadyStage === 'stamped'"
@@ -178,7 +178,7 @@ function formatStepSeconds(stepMs: number): number {
           </button>
         </div>
 
-        <div class="pve-ready-stamp-slot">
+        <div class="pve-ready-stamp-slot pve-ready-stamp-slot-bottom">
           <Transition name="stamp-slam">
             <ReadyStamp
               v-if="myPvpReady"
@@ -369,6 +369,14 @@ function formatStepSeconds(stepMs: number): number {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.pve-ready-overlay .pve-ready-stamp-slot-top {
+  margin-bottom: 18px;
+}
+
+.pve-ready-overlay .pve-ready-stamp-slot-bottom {
+  margin-top: 18px;
 }
 
 .stamp-slam-enter-active {
@@ -625,6 +633,14 @@ function formatStepSeconds(stepMs: number): number {
 
   .pvp-ready-card {
     padding: 20px 18px 18px;
+  }
+
+  .pve-ready-overlay .pve-ready-stamp-slot-top {
+    margin-bottom: 10px;
+  }
+
+  .pve-ready-overlay .pve-ready-stamp-slot-bottom {
+    margin-top: 10px;
   }
 }
 </style>
