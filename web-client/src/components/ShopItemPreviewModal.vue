@@ -206,11 +206,7 @@ onBeforeUnmount(() => {
                 v-if="isPiecePreview"
                 type="button"
                 class="piece-mode-toggle"
-                :title="
-                  pieceDisplayMode === 'revealed'
-                    ? '当前：象棋初始明子，点击切换揭棋初始暗子'
-                    : '当前：揭棋初始暗子，点击切换象棋初始明子'
-                "
+                aria-label="切换明暗预览"
                 @click="togglePieceDisplayMode"
               >
                 <span :class="{ active: pieceDisplayMode === 'revealed' }">明</span>
@@ -295,7 +291,6 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="skin-nav-tri-btn"
-                title="上一个（←）"
                 aria-label="上一个同品类物品"
                 @click="emit('prev')"
               >
@@ -306,7 +301,6 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="skin-nav-tri-btn"
-                title="下一个（→）"
                 aria-label="下一个同品类物品"
                 @click="emit('next')"
               >
@@ -436,23 +430,21 @@ onBeforeUnmount(() => {
 
 .piece-mode-toggle {
   height: 28px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
+  padding: 0 6px;
+  border: none;
+  background: transparent;
   color: #8b909c;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: color 0.14s ease, opacity 0.14s ease;
 }
 
 .piece-mode-toggle:hover {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.28);
+  color: #dcdfe6;
 }
 
 .piece-mode-toggle .active {
@@ -585,23 +577,20 @@ onBeforeUnmount(() => {
 }
 
 .skin-nav-tri-btn {
-  width: 32px;
-  height: 32px;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: #e4e5e7;
+  border: none;
+  background: transparent;
+  color: #b4b9c4;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease, color 0.14s ease;
+  transition: transform 0.12s ease, color 0.14s ease;
 }
 
 .skin-nav-tri-btn:hover {
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.28);
   color: #ffffff;
 }
 
