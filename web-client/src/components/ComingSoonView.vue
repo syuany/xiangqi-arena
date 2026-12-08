@@ -128,9 +128,11 @@ button:active:not(:disabled) {
   border: 1px solid var(--border-strong);
   background: transparent;
   color: var(--text-primary);
-  font-size: 14px;
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-size: 17px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.12em;
+  text-indent: 0.12em;
   cursor: pointer;
   transition: background-color 0.15s ease, transform 0.15s ease, opacity 0.15s ease;
 }

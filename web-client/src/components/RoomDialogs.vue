@@ -335,6 +335,14 @@ button:active:not(:disabled) {
   gap: 8px;
 }
 
+.room-popover-actions .solid-btn,
+.room-popover-actions .ghost-btn {
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-size: 15px;
+  letter-spacing: 0.1em;
+  text-indent: 0.1em;
+}
+
 .popover-slide-enter-active,
 .popover-slide-leave-active {
   transition: opacity 0.14s ease, transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);

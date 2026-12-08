@@ -120,14 +120,17 @@ const emit = defineEmits<{
 
 .preload-btn {
   min-width: 88px;
-  height: 34px;
+  height: 36px;
   padding: 0 16px;
   border-radius: 8px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 13px;
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-size: 16px;
   font-weight: 500;
+  letter-spacing: 0.12em;
+  text-indent: 0.12em;
   cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
 }

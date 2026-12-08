@@ -44,11 +44,12 @@ interface AssetEntry {
 
 interface FontEntry {
   descriptor: string;
+  sampleText: string;
   label: string;
 }
 
 type PreloadTask =
-  | { kind: 'font'; descriptor: string; label: string }
+  | { kind: 'font'; descriptor: string; sampleText: string; label: string }
   | { kind: 'image'; url: string; label: string };
 
 /** Versioned static URL for the AI opponent avatar image. */
@@ -62,9 +63,9 @@ const SINGLE_FONT_TIMEOUT_MS = 10_000;
 const PERCENT_MAX = 100;
 
 const PRELOAD_FONTS: readonly FontEntry[] = [
-  { descriptor: '16px XiangqiNotoSerif', label: '字体 · 思源宋体' },
-  { descriptor: '16px XiangqiZhuokai', label: '字体 · 江西拙楷' },
-  { descriptor: '16px XiangqiZhiMangXing', label: '字体 · 钟齐志莽行书' },
+  { descriptor: '16px XiangqiNotoSerif', sampleText: '揭棋', label: '字体 · 思源宋体' },
+  { descriptor: '16px XiangqiZhuokai', sampleText: '开始登录', label: '字体 · 江西拙楷' },
+  { descriptor: '16px XiangqiMaShanZheng', sampleText: '已准备', label: '字体 · 马善政毛笔楷书' },
 ];
 
 const PRELOAD_SIDES: readonly SideValue[] = [Side.RED, Side.BLACK];
@@ -81,6 +82,7 @@ const PRELOAD_PIECE_TYPES: readonly PieceTypeValue[] = [
 
 let assetsPreloaded = false;
 let inflightPreload: Promise<PreloadResult> | null = null;
+let inflightFontPreload: Promise<void> | null = null;
 const loadedImageUrls = new Set<string>();
 const loadedFontDescriptors = new Set<string>();
 let latestProgress: PreloadProgress = {
@@ -225,7 +227,7 @@ async function loadSingleImageWithRetry(url: string): Promise<boolean> {
   return false;
 }
 
-async function loadSingleFont(descriptor: string): Promise<void> {
+async function loadSingleFont(descriptor: string, sampleText: string): Promise<void> {
   if (loadedFontDescriptors.has(descriptor)) {
     return;
   }
@@ -240,7 +242,7 @@ async function loadSingleFont(descriptor: string): Promise<void> {
   let timer: number | null = null;
   try {
     await Promise.race([
-      document.fonts.load(descriptor),
+      document.fonts.load(descriptor, sampleText),
       new Promise<void>((resolve) => {
         timer = window.setTimeout(resolve, SINGLE_FONT_TIMEOUT_MS);
       }),
@@ -254,6 +256,28 @@ async function loadSingleFont(descriptor: string): Promise<void> {
       timer = null;
     }
   }
+}
+
+/**
+ * Eagerly loads all bundled subsetted WebFonts in parallel on initial website
+ * entry. Idempotent and safe to call repeatedly; resolves once all font faces
+ * settle (or time out gracefully to CSS fallbacks).
+ */
+export function preloadWebFonts(): Promise<void> {
+  if (PRELOAD_FONTS.every((font) => loadedFontDescriptors.has(font.descriptor))) {
+    return Promise.resolve();
+  }
+  if (inflightFontPreload) {
+    return inflightFontPreload;
+  }
+  inflightFontPreload = Promise.all(
+    PRELOAD_FONTS.map((font) => loadSingleFont(font.descriptor, font.sampleText)),
+  )
+    .then(() => undefined)
+    .finally(() => {
+      inflightFontPreload = null;
+    });
+  return inflightFontPreload;
 }
 
 function emitProgress(next: PreloadProgress): void {
@@ -310,6 +334,7 @@ export function preloadAllGameAssets(
       (font): PreloadTask => ({
         kind: 'font',
         descriptor: font.descriptor,
+        sampleText: font.sampleText,
         label: font.label,
       }),
     ),
@@ -353,7 +378,7 @@ export function preloadAllGameAssets(
       cursor += 1;
       const task = tasks[idx];
       if (task.kind === 'font') {
-        await loadSingleFont(task.descriptor);
+        await loadSingleFont(task.descriptor, task.sampleText);
       } else {
         const ok = await loadSingleImageWithRetry(task.url);
         if (!ok) {

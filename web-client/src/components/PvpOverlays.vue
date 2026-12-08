@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { type RoomLobbyNotify, Side, type SideValue } from '../game/types';
+import ReadyStamp from './ReadyStamp.vue';
 
 const MS_PER_SECOND = 1000;
 const MS_PER_MINUTE = 60_000;
@@ -50,9 +51,7 @@ function formatStepSeconds(stepMs: number): number {
         aria-label="对局准备"
       >
         <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
-          <div class="pve-ready-stamp" aria-label="AI 已准备">
-            <span>已准备</span>
-          </div>
+          <ReadyStamp aria-label="AI 已准备" />
         </div>
 
         <div class="pvp-ready-card">
@@ -99,13 +98,10 @@ function formatStepSeconds(stepMs: number): number {
 
         <div class="pve-ready-stamp-slot">
           <Transition name="stamp-slam">
-            <div
+            <ReadyStamp
               v-if="pveReadyStage === 'stamped'"
-              class="pve-ready-stamp"
               aria-live="polite"
-            >
-              <span>已准备</span>
-            </div>
+            />
           </Transition>
         </div>
       </div>
@@ -121,13 +117,10 @@ function formatStepSeconds(stepMs: number): number {
       >
         <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
           <Transition name="stamp-slam">
-            <div
+            <ReadyStamp
               v-if="opponentPvpReady"
-              class="pve-ready-stamp"
               aria-label="对手已准备"
-            >
-              <span>已准备</span>
-            </div>
+            />
           </Transition>
         </div>
 
@@ -187,13 +180,10 @@ function formatStepSeconds(stepMs: number): number {
 
         <div class="pve-ready-stamp-slot">
           <Transition name="stamp-slam">
-            <div
+            <ReadyStamp
               v-if="myPvpReady"
-              class="pve-ready-stamp"
               aria-live="polite"
-            >
-              <span>已准备</span>
-            </div>
+            />
           </Transition>
         </div>
       </div>
@@ -212,24 +202,18 @@ function formatStepSeconds(stepMs: number): number {
     >
       <div class="pve-ready-stamp-slot pve-ready-stamp-slot-top">
         <Transition name="stamp-slam">
-          <div
+          <ReadyStamp
             v-if="topSeatReady"
-            class="pve-ready-stamp"
             aria-label="上方已准备"
-          >
-            <span>已准备</span>
-          </div>
+          />
         </Transition>
       </div>
       <div class="pve-ready-stamp-slot">
         <Transition name="stamp-slam">
-          <div
+          <ReadyStamp
             v-if="bottomSeatReady"
-            class="pve-ready-stamp"
             aria-label="下方已准备"
-          >
-            <span>已准备</span>
-          </div>
+          />
         </Transition>
       </div>
     </div>
@@ -381,30 +365,10 @@ function formatStepSeconds(stepMs: number): number {
 }
 
 .pve-ready-stamp-slot {
-  height: 52px;
+  height: 56px;
   display: flex;
   align-items: center;
   justify-content: center;
-}
-
-.pve-ready-stamp {
-  padding: 5px 22px;
-  border-radius: 5px;
-  border: 2.5px solid rgba(196, 52, 42, 0.88);
-  box-shadow:
-    inset 0 0 0 2px rgba(248, 241, 228, 0.45),
-    inset 0 0 0 3.5px rgba(196, 52, 42, 0.65),
-    0 4px 12px rgba(120, 20, 14, 0.22);
-  background: rgba(206, 56, 44, 0.84);
-  color: #fdf6ec;
-  font-family: 'XiangqiZhiMangXing', 'XiangqiZhuokai', 'STKaiti', 'KaiTi', cursive, serif;
-  font-size: 25px;
-  font-weight: 400;
-  line-height: 1.15;
-  letter-spacing: 0.22em;
-  text-indent: 0.22em;
-  transform: rotate(-8deg);
-  user-select: none;
 }
 
 .stamp-slam-enter-active {
@@ -417,12 +381,12 @@ function formatStepSeconds(stepMs: number): number {
     transform: rotate(-14deg) scale(1.75);
   }
   70% {
-    opacity: 1;
-    transform: rotate(-7deg) scale(0.94);
+    opacity: 0.9;
+    transform: rotate(-6.5deg) scale(0.94);
   }
   100% {
-    opacity: 1;
-    transform: rotate(-8deg) scale(1);
+    opacity: 0.84;
+    transform: rotate(-7.5deg) scale(1);
   }
 }
 

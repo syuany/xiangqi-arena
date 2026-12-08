@@ -5303,6 +5303,14 @@ button:active:not(:disabled) {
   margin-top: 4px;
 }
 
+.leave-confirm-actions .ghost-btn,
+.leave-confirm-actions .solid-btn {
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-size: 15px;
+  letter-spacing: 0.1em;
+  text-indent: 0.1em;
+}
+
 .kick-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -5352,8 +5360,11 @@ button:active:not(:disabled) {
   height: 38px;
   padding: 0 14px;
   border-radius: 9px;
-  font-size: 13.5px;
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-size: 16px;
   font-weight: 500;
+  letter-spacing: 0.12em;
+  text-indent: 0.12em;
   cursor: pointer;
   transition:
     background-color 0.15s ease,

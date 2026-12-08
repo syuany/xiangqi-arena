@@ -878,8 +878,11 @@ input[type='password']::-ms-clear {
 .auth-submit-btn {
   height: 42px;
   margin-top: 2px;
-  font-size: 14.5px;
+  font-family: 'XiangqiZhuokai', 'STKaiti', 'KaiTi', 'Kaiti SC', serif;
+  font-size: 18px;
   font-weight: 600;
+  letter-spacing: 0.16em;
+  text-indent: 0.16em;
 }
 
 @media (max-width: 480px) {
