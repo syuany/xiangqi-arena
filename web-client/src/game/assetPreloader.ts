@@ -1,3 +1,4 @@
+import readyStampUrl from '../assets/stamps/ready-stamp.webp';
 import {
   BOARD_SKINS,
   PIECE_SKINS,
@@ -65,7 +66,6 @@ const PERCENT_MAX = 100;
 const PRELOAD_FONTS: readonly FontEntry[] = [
   { descriptor: '16px XiangqiNotoSerif', sampleText: '揭棋', label: '字体 · 思源宋体' },
   { descriptor: '16px XiangqiZhuokai', sampleText: '开始登录', label: '字体 · 江西拙楷' },
-  { descriptor: '16px XiangqiMaShanZheng', sampleText: '已准备', label: '字体 · 马善政毛笔楷书' },
 ];
 
 const PRELOAD_SIDES: readonly SideValue[] = [Side.RED, Side.BLACK];
@@ -139,8 +139,9 @@ export function collectGameAssetEntries(priority?: PreloadPriority): AssetEntry[
     }
   };
 
-  // 1. Prioritize AI avatar at index 0, followed by active/default board & piece skins.
+  // 1. Prioritize AI avatar and ready stamp first, followed by active/default skins.
   add(AI_AVATAR_URL, 'AI 对手头像');
+  add(readyStampUrl, '对局印章');
 
   if (priority?.boardSkinId) {
     addBoardSkin(priority.boardSkinId);

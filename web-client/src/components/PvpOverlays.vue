@@ -381,11 +381,11 @@ function formatStepSeconds(stepMs: number): number {
     transform: rotate(-14deg) scale(1.75);
   }
   70% {
-    opacity: 0.9;
+    opacity: 1;
     transform: rotate(-6.5deg) scale(0.94);
   }
   100% {
-    opacity: 0.84;
+    opacity: 1;
     transform: rotate(-7.5deg) scale(1);
   }
 }

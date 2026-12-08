@@ -27,7 +27,7 @@
 | **Bing 每日壁纸 / Wallhaven** | 公开 API | 对局室壁纸库远端数据源（通过 Go Gateway SSRF 防护代理 + 必应每日元数据归档访问） |
 | **[Noto Serif SC / 思源宋体](https://github.com/adobe-fonts/source-han-serif)** | SIL OFL 1.1 | 首页棋类卡片、敬请期待页与人机准备卡标题子集化 WebFont（`NotoSerifSC-Subset.woff2`） |
 | **[Jiangxi Zhuokai / 江西拙楷](https://www.zcool.com.cn/work/ZNDg3MTQzMDg=.html)** | 免费商用 | 全站主操作大按钮（登录、注册、重新连接、进入房间、创建/加入房间、开始、取消准备、再来一局、退出房间等）子集化 WebFont（`JiangxiZhuokai-Subset.woff2`） |
-| **[Ma Shan Zheng / 马善政毛笔楷书](https://github.com/google/fonts/tree/main/ofl/mashanzheng)** | SIL OFL 1.1 | 棋盘内朱砂做旧仿真「已准备」印章子集化 WebFont（`MaShanZheng-Subset.woff2`） |
+| **[Ma Shan Zheng / 马善政毛笔楷书](https://github.com/google/fonts/tree/main/ofl/mashanzheng)** | SIL OFL 1.1 | 用于离线烘焙棋盘内朱砂做旧仿真「已准备」印章静态 WebP 素材（`ready-stamp.webp`） |
 
 ### 2. C++20 服务端依赖（`server-cpp/`）
 | 库名 | 用途 | 落地场景 |
