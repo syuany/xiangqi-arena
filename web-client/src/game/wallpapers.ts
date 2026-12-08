@@ -691,7 +691,9 @@ export async function fetchRemoteWallpapersPage(
     }
   }
 
-  const params = new URLSearchParams({ source });
+  const params = new URLSearchParams({
+    source: source === 'wallhaven' ? 'wh' : source,
+  });
   if (source === 'wallhaven') {
     if (query.category) params.set('category', query.category);
     if (query.sort) params.set('sort', query.sort);
@@ -790,13 +792,26 @@ export async function fetchRemoteWallpapers(
   return result.items;
 }
 
+function encodeBase64Url(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return window
+    .btoa(binary)
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
 /**
  * Builds the safe gateway memory-cached image proxy URL for a validated
  * remote wallpaper URL, or returns null if the URL is rejected.
  */
 export function buildWallpaperImageUrl(rawUrl: string): string | null {
   if (!isSafeWallpaperUrl(rawUrl)) return null;
-  const params = new URLSearchParams({ url: rawUrl });
+  const params = new URLSearchParams({ u: encodeBase64Url(rawUrl) });
   return `/api/wallpapers/image?${params.toString()}`;
 }
 
@@ -1186,7 +1201,7 @@ export class WallpaperSlidingWindow {
 export function buildWallpaperDownloadUrl(item: WallpaperItem | null): string | null {
   if (!item || !isSafeWallpaperUrl(item.fullUrl)) return null;
   const params = new URLSearchParams({
-    url: item.fullUrl,
+    u: encodeBase64Url(item.fullUrl),
     name: item.id,
   });
   return `/api/wallpapers/download?${params.toString()}`;

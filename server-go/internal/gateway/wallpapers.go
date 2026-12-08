@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,7 +45,7 @@ const (
 	freshCacheMaxAgeSec         = 900
 	staleCacheMaxAgeSec         = 60
 	maxUpstreamJSONBytes        = 2 << 20   // 2 MiB
-	maxDownloadImageBytes       = 15 << 20  // 15 MiB
+	maxDownloadImageBytes       = 25 << 20  // 25 MiB (downscaled before caching/serving)
 	optimizeMinImageBytes       = 450 << 10 // Compress/downscale proxied backgrounds larger than 450 KiB
 	optimizeMaxWidth            = 1920
 	optimizeMaxHeight           = 1200
@@ -515,6 +516,9 @@ func (h *WallpaperHandler) ServeWallpapers(w http.ResponseWriter, r *http.Reques
 	}
 
 	source := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("source")))
+	if source == "wh" {
+		source = "wallhaven"
+	}
 	var (
 		cacheKey string
 		freshTTL time.Duration
@@ -640,6 +644,18 @@ func (h *WallpaperHandler) fetchWallpaperListCoalesced(
 	}
 }
 
+func extractWallpaperTargetURL(r *http.Request) string {
+	if encoded := strings.TrimSpace(r.URL.Query().Get("u")); encoded != "" {
+		if decoded, err := base64.RawURLEncoding.DecodeString(encoded); err == nil {
+			return string(decoded)
+		}
+		if decoded, err := base64.URLEncoding.DecodeString(encoded); err == nil {
+			return string(decoded)
+		}
+	}
+	return r.URL.Query().Get("url")
+}
+
 // ServeWallpaperDownload streams a remote wallpaper image from an allow-listed
 // HTTPS host as a browser file download without writing anything to disk.
 func (h *WallpaperHandler) ServeWallpaperDownload(w http.ResponseWriter, r *http.Request) {
@@ -648,7 +664,7 @@ func (h *WallpaperHandler) ServeWallpaperDownload(w http.ResponseWriter, r *http
 		return
 	}
 
-	targetURL, err := validateDownloadURL(r.URL.Query().Get("url"))
+	targetURL, err := validateDownloadURL(extractWallpaperTargetURL(r))
 	if err != nil {
 		writeWallpaperError(w, http.StatusBadRequest, "disallowed wallpaper url")
 		return
@@ -713,7 +729,7 @@ func (h *WallpaperHandler) ServeWallpaperImage(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	targetURL, err := validateDownloadURL(r.URL.Query().Get("url"))
+	targetURL, err := validateDownloadURL(extractWallpaperTargetURL(r))
 	if err != nil {
 		writeWallpaperError(w, http.StatusBadRequest, "disallowed wallpaper url")
 		return
