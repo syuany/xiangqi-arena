@@ -1,12 +1,14 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue';
 import { getSkinPreviewImageUrl } from '../game/boardRenderer';
 import {
   SkinCategory,
   type SkinCategoryValue,
   type SkinItem,
 } from '../game/types';
+import ShopItemPreviewModal from './ShopItemPreviewModal.vue';
 
-defineProps<{
+const props = defineProps<{
   mode: 'shop' | 'backpack';
   loggedIn: boolean;
   myPoints: number;
@@ -25,6 +27,23 @@ const emit = defineEmits<{
   (e: 'equip-skin', skinId: number): void;
   (e: 'use-item', skinId: number): void;
 }>();
+
+const previewSkinId = ref<number | null>(null);
+
+const previewItem = computed<SkinItem | null>(() => {
+  if (previewSkinId.value === null) return null;
+  const list =
+    props.mode === 'shop' ? props.visibleShopItems : props.visibleBackpackItems;
+  return list.find((entry) => entry.skin_id === previewSkinId.value) ?? null;
+});
+
+function openPreview(item: SkinItem): void {
+  previewSkinId.value = item.skin_id;
+}
+
+function closePreview(): void {
+  previewSkinId.value = null;
+}
 </script>
 
 <template>
@@ -78,32 +97,41 @@ const emit = defineEmits<{
         :key="item.skin_id"
         class="shop-row"
       >
-        <div
-          v-if="item.category === SkinCategory.ITEM"
-          class="shop-thumb item-thumb"
-          aria-hidden="true"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <rect x="3" y="5" width="18" height="14" rx="2.5" />
-            <path d="M7 10h6" />
-            <path d="M7 14h4" />
-            <path d="M15.5 13.5l2-2 1.5 1.5-2 2-2 .5.5-2z" />
-          </svg>
-        </div>
-        <img
-          v-else
-          :src="getSkinPreviewImageUrl(item.skin_id)"
-          :alt="item.name"
-          class="shop-thumb"
+        <button
+          type="button"
+          class="shop-thumb-btn"
           :class="{ round: item.category === SkinCategory.PIECE }"
-        />
+          :title="`预览 ${item.name}`"
+          :aria-label="`预览 ${item.name}`"
+          @click="openPreview(item)"
+        >
+          <div
+            v-if="item.category === SkinCategory.ITEM"
+            class="shop-thumb item-thumb"
+            aria-hidden="true"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect x="3" y="5" width="18" height="14" rx="2.5" />
+              <path d="M7 10h6" />
+              <path d="M7 14h4" />
+              <path d="M15.5 13.5l2-2 1.5 1.5-2 2-2 .5.5-2z" />
+            </svg>
+          </div>
+          <img
+            v-else
+            :src="getSkinPreviewImageUrl(item.skin_id)"
+            :alt="item.name"
+            class="shop-thumb"
+            :class="{ round: item.category === SkinCategory.PIECE }"
+          />
+        </button>
         <div class="shop-info">
           <div class="shop-name-row">
             <span class="shop-name">{{ item.name }}</span>
@@ -181,32 +209,41 @@ const emit = defineEmits<{
         class="shop-row"
         :class="{ equipped: !item.consumable && item.equipped }"
       >
-        <div
-          v-if="item.category === SkinCategory.ITEM"
-          class="shop-thumb item-thumb"
-          aria-hidden="true"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <rect x="3" y="5" width="18" height="14" rx="2.5" />
-            <path d="M7 10h6" />
-            <path d="M7 14h4" />
-            <path d="M15.5 13.5l2-2 1.5 1.5-2 2-2 .5.5-2z" />
-          </svg>
-        </div>
-        <img
-          v-else
-          :src="getSkinPreviewImageUrl(item.skin_id)"
-          :alt="item.name"
-          class="shop-thumb"
+        <button
+          type="button"
+          class="shop-thumb-btn"
           :class="{ round: item.category === SkinCategory.PIECE }"
-        />
+          :title="`预览 ${item.name}`"
+          :aria-label="`预览 ${item.name}`"
+          @click="openPreview(item)"
+        >
+          <div
+            v-if="item.category === SkinCategory.ITEM"
+            class="shop-thumb item-thumb"
+            aria-hidden="true"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect x="3" y="5" width="18" height="14" rx="2.5" />
+              <path d="M7 10h6" />
+              <path d="M7 14h4" />
+              <path d="M15.5 13.5l2-2 1.5 1.5-2 2-2 .5.5-2z" />
+            </svg>
+          </div>
+          <img
+            v-else
+            :src="getSkinPreviewImageUrl(item.skin_id)"
+            :alt="item.name"
+            class="shop-thumb"
+            :class="{ round: item.category === SkinCategory.PIECE }"
+          />
+        </button>
         <div class="shop-info">
           <div class="shop-name-row">
             <span class="shop-name">{{ item.name }}</span>
@@ -239,6 +276,17 @@ const emit = defineEmits<{
       </div>
     </div>
   </div>
+
+  <ShopItemPreviewModal
+    :item="previewItem"
+    :mode="mode"
+    :my-points="myPoints"
+    :is-using-item="isUsingItem"
+    @close="closePreview"
+    @buy-skin="emit('buy-skin', $event)"
+    @equip-skin="emit('equip-skin', $event)"
+    @use-item="emit('use-item', $event)"
+  />
 </template>
 
 <style scoped>
@@ -412,11 +460,37 @@ button:active:not(:disabled) {
   border-color: var(--border-strong);
 }
 
+.shop-thumb-btn {
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.shop-thumb-btn.round {
+  border-radius: 50%;
+}
+
+.shop-thumb-btn:hover {
+  transform: scale(1.07);
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.28);
+}
+
 .shop-thumb {
   width: 40px;
   height: 44px;
   object-fit: cover;
   border-radius: 4px;
+  display: block;
   flex-shrink: 0;
 }
 

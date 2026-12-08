@@ -20,7 +20,7 @@ const HIT_RADIUS_RATIO = 0.48;
 const PIECE_DRAW_RATIO = 0.94;
 const LAST_MOVE_ORIGIN_RATIO = 0.22;
 const LAST_MOVE_ORIGIN_DOT_RATIO = 0.082;
-const LAST_MOVE_DEST_RATIO = 0.395;
+const LAST_MOVE_DEST_RATIO = 0.445;
 const LEGAL_DOT_RADIUS_RATIO = 0.16;
 const LEGAL_DOT_MIN_RADIUS_PX = 4.5;
 const LEGAL_CAPTURE_RING_RATIO = 0.43;
@@ -1694,10 +1694,10 @@ export class BoardRenderer {
     ctx.fill();
 
     // Tight white halo hugging the destination piece rim
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
-    ctx.lineWidth = 1.6;
-    ctx.shadowColor = 'rgba(255, 255, 255, 0.42)';
-    ctx.shadowBlur = 2.5;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = 2.0;
+    ctx.shadowColor = 'rgba(255, 255, 255, 0.48)';
+    ctx.shadowBlur = 3.5;
     ctx.beginPath();
     ctx.arc(toPt.x, toPt.y, cellSize * LAST_MOVE_DEST_RATIO, 0, Math.PI * 2);
     ctx.stroke();
