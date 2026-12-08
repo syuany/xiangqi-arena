@@ -92,7 +92,7 @@ export const BING_MIN_PAGE = 1;
 export const BING_PAGE_SIZE = 24;
 
 /** Number of upcoming wallpapers kept decoded ahead in the sliding window cache. */
-export const WALLPAPER_WINDOW_SIZE = 5;
+export const WALLPAPER_WINDOW_SIZE = 2;
 
 /** Remaining unshown threshold below which the client silently prefetches the next page. */
 export const WALLPAPER_LOW_WATERMARK = 5;
@@ -338,7 +338,7 @@ export function loadFavoriteWallpapers(): WallpaperItem[] {
   }
 }
 
-function saveFavoriteWallpapers(items: readonly WallpaperItem[]): void {
+export function saveFavoriteWallpapers(items: readonly WallpaperItem[]): void {
   try {
     window.localStorage.setItem(
       STORAGE_WALLPAPER_FAVORITES_KEY,
@@ -346,6 +346,84 @@ function saveFavoriteWallpapers(items: readonly WallpaperItem[]): void {
     );
   } catch {
     // Ignore storage quota or private-mode errors.
+  }
+}
+
+/** Merges server-persisted and local favorite wallpapers, deduplicated by ID. */
+export function mergeFavoriteWallpapers(
+  primary: readonly WallpaperItem[],
+  secondary: readonly WallpaperItem[],
+): WallpaperItem[] {
+  const seen = new Set<string>();
+  const merged: WallpaperItem[] = [];
+  for (const list of [primary, secondary]) {
+    for (const item of list) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      merged.push(item);
+      if (merged.length >= MAX_FAVORITE_WALLPAPERS) {
+        return merged;
+      }
+    }
+  }
+  return merged;
+}
+
+/** Fetches account-synced favorite wallpapers from `/api/wallpapers/favorites`. */
+export async function fetchRemoteFavoriteWallpapers(
+  token: string,
+  signal?: AbortSignal,
+): Promise<WallpaperItem[] | null> {
+  if (!token) return null;
+  try {
+    const resp = await fetch('/api/wallpapers/favorites', {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      cache: 'no-store',
+      signal,
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { items?: unknown };
+    if (!Array.isArray(data.items)) return [];
+    const seen = new Set<string>();
+    const result: WallpaperItem[] = [];
+    for (const entry of data.items) {
+      const normalized = normalizeStoredWallpaperItem(entry);
+      if (!normalized || seen.has(normalized.id)) continue;
+      seen.add(normalized.id);
+      result.push(normalized);
+      if (result.length >= MAX_FAVORITE_WALLPAPERS) break;
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+/** Persists account-synced favorite wallpapers metadata to `/api/wallpapers/favorites`. */
+export async function saveRemoteFavoriteWallpapers(
+  token: string,
+  items: readonly WallpaperItem[],
+): Promise<boolean> {
+  if (!token) return false;
+  try {
+    const resp = await fetch('/api/wallpapers/favorites', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        items: items.slice(0, MAX_FAVORITE_WALLPAPERS),
+      }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
   }
 }
 
@@ -793,6 +871,7 @@ export class WallpaperSlidingWindow {
   private pool: WallpaperItem[] = [];
   private activeId: string | null = null;
   private running = false;
+  private paused = false;
   private isPreloading = false;
   private inflightPromise: Promise<PreloadedWallpaperEntry | null> | null = null;
   private generation = 0;
@@ -806,15 +885,31 @@ export class WallpaperSlidingWindow {
     return this.running;
   }
 
+  /** Temporarily pauses scheduling new background prefetches (e.g., while gallery is open). */
+  pause(): void {
+    this.paused = true;
+  }
+
+  /** Resumes background prefetching without discarding already-decoded wallpapers. */
+  resume(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    if (this.running) {
+      this.scheduleFill();
+    }
+  }
+
   /** Starts background preloading for the given wallpaper pool and active ID. */
   start(pool: readonly WallpaperItem[], activeId: string | null): void {
     this.running = true;
+    this.paused = false;
     this.setPool(pool, activeId);
   }
 
   /** Stops background preloading and releases all cached decoded images. */
   stop(): void {
     this.running = false;
+    this.paused = false;
     this.generation += 1;
     this.isPreloading = false;
     this.inflightPromise = null;
@@ -1018,6 +1113,7 @@ export class WallpaperSlidingWindow {
   private scheduleFill(): void {
     if (
       !this.running ||
+      this.paused ||
       this.isPreloading ||
       this.readyQueue.length >= this.windowSize
     ) {

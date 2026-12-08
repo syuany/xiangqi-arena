@@ -572,6 +572,7 @@ const {
   handleStageContextMenu,
 } = useWallpaper({
   isBattleView,
+  authToken: myToken,
   showToast,
 });
 

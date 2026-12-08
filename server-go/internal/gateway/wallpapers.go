@@ -1,11 +1,16 @@
 package gateway
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	_ "image/png"
 	"io"
 	"mime"
 	"net"
@@ -34,18 +39,22 @@ const (
 	defaultWallpaperStaleTTL    = 24 * time.Hour
 	defaultBingRefreshInterval  = 6 * time.Hour
 	defaultUpstreamTimeout      = 15 * time.Second
-	defaultImageFetchTimeout    = 20 * time.Second
+	defaultImageFetchTimeout    = 35 * time.Second
 	wallhavenRetryBackoff       = 400 * time.Millisecond
 	freshCacheMaxAgeSec         = 900
 	staleCacheMaxAgeSec         = 60
-	maxUpstreamJSONBytes        = 2 << 20  // 2 MiB
-	maxDownloadImageBytes       = 15 << 20 // 15 MiB
+	maxUpstreamJSONBytes        = 2 << 20   // 2 MiB
+	maxDownloadImageBytes       = 15 << 20  // 15 MiB
+	optimizeMinImageBytes       = 450 << 10 // Compress/downscale proxied backgrounds larger than 450 KiB
+	optimizeMaxWidth            = 1920
+	optimizeMaxHeight           = 1200
+	optimizeJPEGQuality         = 82
 	maxWallhavenPage            = 20
 	bingPageSize                = 24
 	maxBingArchiveItems         = 3650 // ~10 years of daily Bing metadata
 	maxBingPage                 = (maxBingArchiveItems + bingPageSize - 1) / bingPageSize
 	maxDownloadRedirects        = 3
-	defaultImageCacheMaxEntries = 12
+	defaultImageCacheMaxEntries = 96
 	defaultImageCacheMaxBytes   = 32 << 20 // 32 MiB
 )
 
@@ -393,7 +402,7 @@ func newSafeDownloadClient() *http.Client {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return &http.Client{
-		Timeout:       20 * time.Second,
+		Timeout:       defaultImageFetchTimeout,
 		Transport:     transport,
 		CheckRedirect: validateDownloadRedirect,
 	}
@@ -805,12 +814,109 @@ func (h *WallpaperHandler) fetchAndCacheWallpaperImage(targetURL *url.URL) image
 		return imageFetchResult{statusCode: http.StatusRequestEntityTooLarge, errMsg: "wallpaper exceeds size limit"}
 	}
 
+	contentType, data = optimizeWallpaperImage(contentType, data)
 	h.imageCache.put(cacheKey, contentType, data)
 	return imageFetchResult{
 		statusCode:  http.StatusOK,
 		contentType: contentType,
 		data:        data,
 	}
+}
+
+// optimizeWallpaperImage downscales and JPEG-re-encodes oversized proxied
+// backgrounds (>450 KiB) to at most 1920x1200 so 10+ MiB 4K/6K Wallhaven files
+// transfer in ~250 KiB over cross-border links. Small thumbnails and already-
+// compact images pass through untouched; /api/wallpapers/download still serves
+// the original untouched file.
+func optimizeWallpaperImage(contentType string, raw []byte) (string, []byte) {
+	if len(raw) <= optimizeMinImageBytes {
+		return contentType, raw
+	}
+	if contentType != "image/jpeg" && contentType != "image/png" {
+		return contentType, raw
+	}
+
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return contentType, raw
+	}
+
+	bounds := src.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return contentType, raw
+	}
+
+	dstW, dstH := srcW, srcH
+	if dstW > optimizeMaxWidth || dstH > optimizeMaxHeight {
+		scaleW := float64(optimizeMaxWidth) / float64(srcW)
+		scaleH := float64(optimizeMaxHeight) / float64(srcH)
+		scale := scaleW
+		if scaleH < scale {
+			scale = scaleH
+		}
+		dstW = max(1, int(float64(srcW)*scale+0.5))
+		dstH = max(1, int(float64(srcH)*scale+0.5))
+	}
+
+	outImg := src
+	if dstW != srcW || dstH != srcH {
+		outImg = downscaleBilinear(src, dstW, dstH)
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(min(len(raw), 256<<10))
+	if err := jpeg.Encode(&buf, outImg, &jpeg.Options{Quality: optimizeJPEGQuality}); err != nil {
+		return contentType, raw
+	}
+	encoded := buf.Bytes()
+	if len(encoded) == 0 || len(encoded) >= len(raw) {
+		return contentType, raw
+	}
+	return "image/jpeg", encoded
+}
+
+// downscaleBilinear resizes src to (dstW, dstH) using bilinear interpolation
+// with pure Go stdlib types (zero extra module dependencies).
+func downscaleBilinear(src image.Image, dstW, dstH int) *image.RGBA {
+	sb := src.Bounds()
+	srcW := sb.Dx()
+	srcH := sb.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	xRatio := float64(srcW-1) / float64(max(1, dstW-1))
+	yRatio := float64(srcH-1) / float64(max(1, dstH-1))
+
+	for dy := 0; dy < dstH; dy++ {
+		sy := float64(dy) * yRatio
+		y0 := int(sy)
+		y1 := min(y0+1, srcH-1)
+		wy := sy - float64(y0)
+		wy0 := 1.0 - wy
+
+		for dx := 0; dx < dstW; dx++ {
+			sx := float64(dx) * xRatio
+			x0 := int(sx)
+			x1 := min(x0+1, srcW-1)
+			wx := sx - float64(x0)
+			wx0 := 1.0 - wx
+
+			r00, g00, b00, _ := src.At(sb.Min.X+x0, sb.Min.Y+y0).RGBA()
+			r10, g10, b10, _ := src.At(sb.Min.X+x1, sb.Min.Y+y0).RGBA()
+			r01, g01, b01, _ := src.At(sb.Min.X+x0, sb.Min.Y+y1).RGBA()
+			r11, g11, b11, _ := src.At(sb.Min.X+x1, sb.Min.Y+y1).RGBA()
+
+			w00 := wx0 * wy0
+			w10 := wx * wy0
+			w01 := wx0 * wy
+			w11 := wx * wy
+
+			r := uint8((float64(r00)*w00 + float64(r10)*w10 + float64(r01)*w01 + float64(r11)*w11) / 257.0)
+			g := uint8((float64(g00)*w00 + float64(g10)*w10 + float64(g01)*w01 + float64(g11)*w11) / 257.0)
+			b := uint8((float64(b00)*w00 + float64(b10)*w10 + float64(b01)*w01 + float64(b11)*w11) / 257.0)
+			dst.SetRGBA(dx, dy, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	return dst
 }
 
 func writeCachedWallpaperImage(w http.ResponseWriter, contentType string, data []byte) {

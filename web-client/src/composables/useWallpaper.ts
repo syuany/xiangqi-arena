@@ -14,13 +14,17 @@ import {
   buildWallpaperImageUrl,
   clearSavedWallpaper,
   decodeWallpaperImage,
+  fetchRemoteFavoriteWallpapers,
   fetchRemoteWallpapers,
   fetchRemoteWallpapersPage,
   formatProxiedCssImageUrl,
   isWallpaperFavorited,
   loadFavoriteWallpapers,
   loadSavedWallpaper,
+  mergeFavoriteWallpapers,
   pickRandomWallpaper,
+  saveFavoriteWallpapers,
+  saveRemoteFavoriteWallpapers,
   saveWallpaper,
   toggleFavoriteWallpaper,
 } from '../game/wallpapers';
@@ -52,6 +56,7 @@ export interface WallpaperContextMenuHandle {
 
 export interface UseWallpaperDeps {
   isBattleView: Ref<boolean>;
+  authToken?: Ref<string>;
   showToast: (msg: string) => void;
 }
 
@@ -90,7 +95,7 @@ function buildWallpaperCssStyle(
 }
 
 export function useWallpaper(deps: UseWallpaperDeps) {
-  const { isBattleView, showToast } = deps;
+  const { isBattleView, authToken, showToast } = deps;
 
   let unmounted = false;
 
@@ -181,6 +186,39 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     return false;
   });
 
+  let favoritesSyncController: AbortController | null = null;
+
+  async function syncFavoritesFromServer(token: string): Promise<void> {
+    if (!token) return;
+    if (favoritesSyncController) {
+      favoritesSyncController.abort();
+    }
+    const controller = new AbortController();
+    favoritesSyncController = controller;
+    try {
+      const remote = await fetchRemoteFavoriteWallpapers(token, controller.signal);
+      if (controller.signal.aborted || unmounted || remote === null) {
+        return;
+      }
+      if (remote.length > 0) {
+        favoriteWallpapers.value = remote;
+        saveFavoriteWallpapers(remote);
+      } else if (favoriteWallpapers.value.length > 0) {
+        // First-time account sync: upload existing browser-local favorites to the account.
+        const merged = mergeFavoriteWallpapers(remote, favoriteWallpapers.value);
+        favoriteWallpapers.value = merged;
+        saveFavoriteWallpapers(merged);
+        void saveRemoteFavoriteWallpapers(token, merged);
+      } else {
+        favoriteWallpapers.value = [];
+      }
+    } finally {
+      if (favoritesSyncController === controller) {
+        favoritesSyncController = null;
+      }
+    }
+  }
+
   function handleToggleFavoriteWallpaper(item: WallpaperItem | null): void {
     if (!item) {
       showToast('当前为默认背景，暂不支持收藏');
@@ -188,6 +226,9 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     }
     const result = toggleFavoriteWallpaper(item, favoriteWallpapers.value);
     favoriteWallpapers.value = result.items;
+    if (authToken?.value) {
+      void saveRemoteFavoriteWallpapers(authToken.value, result.items);
+    }
     showToast(result.favorited ? '已收藏壁纸' : '已取消收藏');
   }
 
@@ -839,6 +880,34 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     }
   });
 
+  // Pause background full-res prefetching while the gallery modal is open so
+  // thumbnails and Bing/Wallhaven list fetches never compete for HTTP/1.1 slots.
+  watch(wallpaperGalleryOpen, (open) => {
+    if (open) {
+      wallpaperWindow.pause();
+    } else {
+      wallpaperWindow.resume();
+    }
+  });
+
+  if (authToken) {
+    watch(
+      authToken,
+      (token, prevToken) => {
+        if (token && token !== prevToken) {
+          void syncFavoritesFromServer(token);
+        } else if (!token && prevToken) {
+          if (favoritesSyncController) {
+            favoritesSyncController.abort();
+            favoritesSyncController = null;
+          }
+          favoriteWallpapers.value = loadFavoriteWallpapers();
+        }
+      },
+      { immediate: true },
+    );
+  }
+
   onMounted(() => {
     if (activeWallpaper.value) {
       if (activeWallpaper.value.fullUrl) {
@@ -864,6 +933,10 @@ export function useWallpaper(deps: UseWallpaperDeps) {
     if (wallpaperAppendController) {
       wallpaperAppendController.abort();
       wallpaperAppendController = null;
+    }
+    if (favoritesSyncController) {
+      favoritesSyncController.abort();
+      favoritesSyncController = null;
     }
   });
 

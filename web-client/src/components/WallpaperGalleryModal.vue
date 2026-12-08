@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { onBeforeUnmount, reactive, ref } from 'vue';
 import {
   WALLHAVEN_CATEGORIES,
   WALLHAVEN_SORTS,
@@ -14,6 +14,8 @@ import {
 export type WallpaperGalleryTab = WallpaperSource | 'favorites';
 
 const WALLPAPER_SKELETON_COUNT = 8;
+const MAX_THUMB_RETRIES = 2;
+const THUMB_RETRY_DELAYS_MS = [600, 1800];
 
 defineProps<{
   visible: boolean;
@@ -48,6 +50,56 @@ const emit = defineEmits<{
 }>();
 
 const gridScrollEl = ref<HTMLElement | null>(null);
+const thumbRetryCount = reactive<Record<string, number>>({});
+const thumbFailed = reactive<Record<string, boolean>>({});
+const thumbLoaded = reactive<Record<string, boolean>>({});
+const thumbRetryTimers = new Map<string, number>();
+
+function getThumbSrc(item: WallpaperItem): string {
+  const base = buildWallpaperImageUrl(item.thumbUrl) ?? item.thumbUrl;
+  const attempt = thumbRetryCount[item.id] ?? 0;
+  if (attempt <= 0) return base;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}_r=${attempt}`;
+}
+
+function handleThumbLoad(id: string): void {
+  thumbLoaded[id] = true;
+  thumbFailed[id] = false;
+  const timer = thumbRetryTimers.get(id);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    thumbRetryTimers.delete(id);
+  }
+}
+
+function handleThumbError(id: string): void {
+  const current = thumbRetryCount[id] ?? 0;
+  if (current < MAX_THUMB_RETRIES) {
+    if (thumbRetryTimers.has(id)) return;
+    const delay = THUMB_RETRY_DELAYS_MS[current] ?? 1500;
+    const timer = window.setTimeout(() => {
+      thumbRetryTimers.delete(id);
+      thumbRetryCount[id] = current + 1;
+    }, delay);
+    thumbRetryTimers.set(id, timer);
+  } else {
+    thumbFailed[id] = true;
+  }
+}
+
+function retryThumbManually(id: string): void {
+  thumbFailed[id] = false;
+  thumbLoaded[id] = false;
+  thumbRetryCount[id] = (thumbRetryCount[id] ?? 0) + 1;
+}
+
+onBeforeUnmount(() => {
+  for (const timer of thumbRetryTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  thumbRetryTimers.clear();
+});
 
 function handleOpacityInput(ev: Event): void {
   const input = ev.target as HTMLInputElement | null;
@@ -270,14 +322,27 @@ defineExpose({ resetScrollTop });
                   @click="emit('apply', item)"
                   @keydown.enter.prevent="emit('apply', item)"
                 >
-                  <img
-                    v-if="item.thumbUrl"
-                    :src="buildWallpaperImageUrl(item.thumbUrl) ?? item.thumbUrl"
-                    :alt="item.title"
-                    class="wp-card-img"
-                    loading="lazy"
-                    decoding="async"
-                  />
+                  <template v-if="item.thumbUrl">
+                    <img
+                      v-if="!thumbFailed[item.id]"
+                      :src="getThumbSrc(item)"
+                      alt=""
+                      class="wp-card-img"
+                      :class="{ loaded: Boolean(thumbLoaded[item.id]) }"
+                      loading="lazy"
+                      decoding="async"
+                      @load="handleThumbLoad(item.id)"
+                      @error="handleThumbError(item.id)"
+                    />
+                    <button
+                      v-else
+                      type="button"
+                      class="wp-card-retry"
+                      @click.stop="retryThumbManually(item.id)"
+                    >
+                      点击重试
+                    </button>
+                  </template>
                   <div
                     v-else
                     class="wp-card-solid"
@@ -701,7 +766,32 @@ button:active:not(:disabled) {
   height: 100%;
   object-fit: cover;
   display: block;
-  transition: transform 0.25s ease;
+  transition: transform 0.25s ease, opacity 0.2s ease;
+}
+
+.wp-card-img {
+  opacity: 0;
+}
+
+.wp-card-img.loaded {
+  opacity: 1;
+}
+
+.wp-card-retry {
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.52);
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wp-card-retry:hover {
+  color: rgba(255, 255, 255, 0.85);
 }
 
 .wp-card:hover .wp-card-img,

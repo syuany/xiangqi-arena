@@ -136,6 +136,7 @@ func main() {
 	mux.HandleFunc("/api/wallpapers", wallpaperHandler.ServeWallpapers)
 	mux.HandleFunc("/api/wallpapers/image", wallpaperHandler.ServeWallpaperImage)
 	mux.HandleFunc("/api/wallpapers/download", wallpaperHandler.ServeWallpaperDownload)
+	mux.HandleFunc("/api/wallpapers/favorites", gwServer.ServeWallpaperFavorites)
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

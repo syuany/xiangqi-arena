@@ -239,6 +239,7 @@ func WithGiftCode(code string) ServerOption {
 func WithDataDir(dir string) ServerOption {
 	return func(s *Server) {
 		if trimmed := strings.TrimSpace(dir); trimmed != "" {
+			s.dataDir = trimmed
 			s.giftAuditFile = filepath.Join(trimmed, GiftCodeAuditFileName)
 		}
 	}
@@ -274,6 +275,7 @@ type Server struct {
 	devAccounts map[string]struct{}
 	giftCode    string
 
+	dataDir       string
 	giftAuditMu   sync.Mutex
 	giftAuditFile string
 	giftUseCounts map[int64]int
