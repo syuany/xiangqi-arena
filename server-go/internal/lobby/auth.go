@@ -2,6 +2,7 @@ package lobby
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -383,6 +384,7 @@ type persistedUserStore struct {
 // UserStore 提供线程安全的玩家登录/注册、按 UID 查询与按 match_id 幂等结算能力。
 type UserStore struct {
 	mu                 sync.RWMutex
+	db                 *sql.DB
 	stateFile          string
 	deletedArchiveFile string
 	loadErr            error
@@ -396,7 +398,8 @@ type UserStore struct {
 	settled            map[string]Settlement
 }
 
-// NewUserStore 创建一个用户存储实例；配置 WithStateFile 时启动自动加载历史档案。
+// NewUserStore 创建一个用户存储实例；配置 WithMySQL 时优先使用 MySQL 单行持久化，
+// 否则若配置 WithStateFile 时启动自动加载历史 JSON 档案。
 func NewUserStore(opts ...UserStoreOption) *UserStore {
 	s := &UserStore{
 		nowFunc:        time.Now,
@@ -416,7 +419,9 @@ func NewUserStore(opts ...UserStoreOption) *UserStore {
 	if s.stateFile != "" && s.deletedArchiveFile == "" {
 		s.deletedArchiveFile = filepath.Join(filepath.Dir(s.stateFile), "deleted_guests.jsonl")
 	}
-	if s.stateFile != "" {
+	if s.db != nil {
+		s.loadErr = s.loadFromMySQL()
+	} else if s.stateFile != "" {
 		s.loadErr = s.loadFromDisk()
 	}
 	return s
@@ -447,19 +452,35 @@ func IsGuestNickname(nickname string) bool {
 }
 
 func (s *UserStore) loadFromDisk() error {
+	needPersist, err := s.loadFromDiskInternal()
+	if err != nil {
+		return err
+	}
+	if needPersist {
+		_ = s.persistLocked()
+	}
+	return nil
+}
+
+func (s *UserStore) loadFromDiskNoPersist() error {
+	_, err := s.loadFromDiskInternal()
+	return err
+}
+
+func (s *UserStore) loadFromDiskInternal() (bool, error) {
 	raw, err := os.ReadFile(s.stateFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("read user state file %q: %w", s.stateFile, err)
+		return false, fmt.Errorf("read user state file %q: %w", s.stateFile, err)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
+		return false, nil
 	}
 	var st persistedUserStore
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return fmt.Errorf("parse user state file %q: %w", s.stateFile, err)
+		return false, fmt.Errorf("parse user state file %q: %w", s.stateFile, err)
 	}
 	if st.NextUID > s.nextUID {
 		s.nextUID = st.NextUID
@@ -527,10 +548,7 @@ func (s *UserStore) loadFromDisk() error {
 			s.settled[matchID] = settlement
 		}
 	}
-	if pruned || migratedV1 || migratedV2 {
-		_ = s.persistLocked()
-	}
-	return nil
+	return pruned || migratedV1 || migratedV2, nil
 }
 
 func (s *UserStore) isProtectedNickLocked(nickname string) bool {
@@ -593,10 +611,8 @@ func (s *UserStore) CleanupInactiveGuests() int {
 // CleanupInactiveGuestsExcluding 清理超过不活跃期限的游客账号，跳过 skip 返回 true 的在线用户。
 func (s *UserStore) CleanupInactiveGuestsExcluding(skip func(uid int64) bool) int {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	now := s.nowFunc()
-	removed := 0
+	var removedUIDs []int64
 	for uid, u := range s.byUID {
 		if skip != nil && skip(uid) {
 			continue
@@ -615,13 +631,18 @@ func (s *UserStore) CleanupInactiveGuestsExcluding(skip func(uid int64) bool) in
 					delete(s.byUsername, normUser)
 				}
 			}
-			removed++
+			removedUIDs = append(removedUIDs, uid)
 		}
 	}
-	if removed > 0 {
+	if len(removedUIDs) > 0 {
 		_ = s.persistLocked()
 	}
-	return removed
+	s.mu.Unlock()
+
+	for _, uid := range removedUIDs {
+		_ = s.deleteUserMySQL(uid)
+	}
+	return len(removedUIDs)
 }
 
 // RestoreDeletedGuest 从已删除游客归档日志中查找指定 UID 的最新快照并恢复至用户存储。
@@ -702,11 +723,14 @@ func (s *UserStore) RestoreDeletedGuest(uid int64) (User, error) {
 		s.nextUID = restored.UID + 1
 	}
 	_ = s.persistLocked()
+	// RestoreDeletedGuest uses defer s.mu.Unlock(); upsert happens right before return
+	// or we release lock explicitly below.
+	go func(u User) { _ = s.upsertUserMySQL(u) }(restored)
 	return restored, nil
 }
 
 func (s *UserStore) persistLocked() error {
-	if s.stateFile == "" {
+	if s.db != nil || s.stateFile == "" {
 		return nil
 	}
 	users := make([]User, 0, len(s.byUID))
@@ -774,29 +798,32 @@ func (s *UserStore) LoginOrRegister(nickname string) (User, error) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	nowMs := s.nowFunc().UnixMilli()
+	var result User
 	if uid, ok := s.byNickname[trimmed]; ok {
 		existing := s.byUID[uid]
 		existing.LastActiveAt = nowMs
 		_ = s.persistLocked()
-		return *existing, nil
+		result = *existing
+	} else {
+		uid := s.nextUID
+		s.nextUID++
+		u := &User{
+			UID:          uid,
+			Nickname:     trimmed,
+			IsGuest:      false,
+			ELO:          match.DefaultELO,
+			LastActiveAt: nowMs,
+		}
+		s.byUID[uid] = u
+		s.byNickname[trimmed] = uid
+		_ = s.persistLocked()
+		result = *u
 	}
+	s.mu.Unlock()
 
-	uid := s.nextUID
-	s.nextUID++
-	u := &User{
-		UID:          uid,
-		Nickname:     trimmed,
-		IsGuest:      false,
-		ELO:          match.DefaultELO,
-		LastActiveAt: nowMs,
-	}
-	s.byUID[uid] = u
-	s.byNickname[trimmed] = uid
-	_ = s.persistLocked()
-	return *u, nil
+	_ = s.upsertUserMySQL(result)
+	return result, nil
 }
 
 // LoginAsGuest 创建或返回指定游客昵称的临时游客账号（IsGuest=true）。
@@ -807,29 +834,32 @@ func (s *UserStore) LoginAsGuest(nickname string) (User, error) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	nowMs := s.nowFunc().UnixMilli()
+	var result User
 	if uid, ok := s.byNickname[trimmed]; ok {
 		existing := s.byUID[uid]
 		existing.LastActiveAt = nowMs
 		_ = s.persistLocked()
-		return *existing, nil
+		result = *existing
+	} else {
+		uid := s.nextUID
+		s.nextUID++
+		u := &User{
+			UID:          uid,
+			Nickname:     trimmed,
+			IsGuest:      true,
+			ELO:          match.DefaultELO,
+			LastActiveAt: nowMs,
+		}
+		s.byUID[uid] = u
+		s.byNickname[trimmed] = uid
+		_ = s.persistLocked()
+		result = *u
 	}
+	s.mu.Unlock()
 
-	uid := s.nextUID
-	s.nextUID++
-	u := &User{
-		UID:          uid,
-		Nickname:     trimmed,
-		IsGuest:      true,
-		ELO:          match.DefaultELO,
-		LastActiveAt: nowMs,
-	}
-	s.byUID[uid] = u
-	s.byNickname[trimmed] = uid
-	_ = s.persistLocked()
-	return *u, nil
+	_ = s.upsertUserMySQL(result)
+	return result, nil
 }
 
 // UpgradeGuest 将指定游客账号就地升级为正式账号，保留原 UID 与全部 ELO/战绩/积分/皮肤数据。
@@ -844,16 +874,17 @@ func (s *UserStore) UpgradeGuest(uid int64, newNickname string) (User, error) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	u, ok := s.byUID[uid]
 	if !ok {
+		s.mu.Unlock()
 		return User{}, ErrUserNotFound
 	}
 	if !u.IsGuest {
+		s.mu.Unlock()
 		return User{}, ErrNotGuestUser
 	}
 	if existingUID, taken := s.byNickname[trimmed]; taken && existingUID != uid {
+		s.mu.Unlock()
 		return User{}, ErrNicknameTaken
 	}
 
@@ -865,7 +896,11 @@ func (s *UserStore) UpgradeGuest(uid int64, newNickname string) (User, error) {
 	u.LastActiveAt = s.nowFunc().UnixMilli()
 	s.byNickname[trimmed] = uid
 	_ = s.persistLocked()
-	return *u, nil
+	result := *u
+	s.mu.Unlock()
+
+	_ = s.upsertUserMySQL(result)
+	return result, nil
 }
 
 func normalizeUsername(username string) string {
@@ -990,12 +1025,12 @@ func (s *UserStore) RegisterWithPassword(username, nickname, password string) (U
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if _, taken := s.byUsername[normUser]; taken {
+		s.mu.Unlock()
 		return User{}, ErrUsernameTaken
 	}
 	if _, taken := s.byNickname[validNick]; taken {
+		s.mu.Unlock()
 		return User{}, ErrNicknameTaken
 	}
 
@@ -1015,7 +1050,11 @@ func (s *UserStore) RegisterWithPassword(username, nickname, password string) (U
 	s.byUsername[normUser] = uid
 	s.byNickname[validNick] = uid
 	_ = s.persistLocked()
-	return *u, nil
+	result := *u
+	s.mu.Unlock()
+
+	_ = s.upsertUserMySQL(result)
+	return result, nil
 }
 
 // AuthenticateWithPassword 仅使用用户名（不区分大小写）与密码完成登录校验。
@@ -1049,14 +1088,17 @@ func (s *UserStore) AuthenticateWithPassword(username, password string) (User, e
 			return User{}, ErrInvalidCredentials
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		existing, ok := s.byUID[uid]
 		if !ok {
+			s.mu.Unlock()
 			return User{}, ErrInvalidCredentials
 		}
 		existing.LastActiveAt = s.nowFunc().UnixMilli()
 		_ = s.persistLocked()
-		return *existing, nil
+		result := *existing
+		s.mu.Unlock()
+		_ = s.upsertUserMySQL(result)
+		return result, nil
 	}
 
 	// 旧版无密码正式账号一次性迁移：仅允许非游客正式账号首次设置密码。
@@ -1085,12 +1127,15 @@ func (s *UserStore) AuthenticateWithPassword(username, password string) (User, e
 			return User{}, ErrInvalidCredentials
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		if cur, exists := s.byUID[uid]; exists {
 			cur.LastActiveAt = s.nowFunc().UnixMilli()
 			_ = s.persistLocked()
-			return *cur, nil
+			result := *cur
+			s.mu.Unlock()
+			_ = s.upsertUserMySQL(result)
+			return result, nil
 		}
+		s.mu.Unlock()
 		return User{}, ErrInvalidCredentials
 	}
 
@@ -1108,6 +1153,7 @@ func (s *UserStore) AuthenticateWithPassword(username, password string) (User, e
 	_ = s.persistLocked()
 	result := *existing
 	s.mu.Unlock()
+	_ = s.upsertUserMySQL(result)
 	return result, nil
 }
 
@@ -1156,19 +1202,21 @@ func (s *UserStore) UpgradeGuestWithPassword(uid int64, username, nickname, pass
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	u, ok = s.byUID[uid]
 	if !ok {
+		s.mu.Unlock()
 		return User{}, ErrUserNotFound
 	}
 	if !u.IsGuest {
+		s.mu.Unlock()
 		return User{}, ErrNotGuestUser
 	}
 	if existingUID, taken := s.byUsername[normUser]; taken && existingUID != uid {
+		s.mu.Unlock()
 		return User{}, ErrUsernameTaken
 	}
 	if existingUID, taken := s.byNickname[validNick]; taken && existingUID != uid {
+		s.mu.Unlock()
 		return User{}, ErrNicknameTaken
 	}
 
@@ -1189,7 +1237,11 @@ func (s *UserStore) UpgradeGuestWithPassword(uid int64, username, nickname, pass
 	s.byUsername[normUser] = uid
 	s.byNickname[validNick] = uid
 	_ = s.persistLocked()
-	return *u, nil
+	result := *u
+	s.mu.Unlock()
+
+	_ = s.upsertUserMySQL(result)
+	return result, nil
 }
 
 // HasPasswordByNickname 判断指定昵称或用户名对应的账号是否已设置密码保护。
@@ -1242,7 +1294,6 @@ func (s *UserStore) GetByUID(uid int64) (User, bool) {
 func (s *UserStore) EnsureUser(uid int64, nickname string) User {
 	trimmed := strings.TrimSpace(nickname)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	nowMs := s.nowFunc().UnixMilli()
 	if existing, ok := s.byUID[uid]; ok {
@@ -1258,7 +1309,12 @@ func (s *UserStore) EnsureUser(uid int64, nickname string) User {
 		if changed {
 			_ = s.persistLocked()
 		}
-		return *existing
+		result := *existing
+		s.mu.Unlock()
+		if changed {
+			_ = s.upsertUserMySQL(result)
+		}
+		return result
 	}
 
 	if trimmed == "" {
@@ -1279,7 +1335,11 @@ func (s *UserStore) EnsureUser(uid int64, nickname string) User {
 		s.nextUID = uid + 1
 	}
 	_ = s.persistLocked()
-	return *u
+	result := *u
+	s.mu.Unlock()
+
+	_ = s.upsertUserMySQL(result)
+	return result
 }
 
 // SettleMatch 按 matchID 幂等执行 ELO 与胜负战绩结算。
@@ -1298,9 +1358,8 @@ func (s *UserStore) SettleMatch(
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if prev, exists := s.settled[matchID]; exists {
+		s.mu.Unlock()
 		return prev, false, nil
 	}
 
@@ -1333,6 +1392,7 @@ func (s *UserStore) SettleMatch(
 
 	newRed, newBlack, deltaRed, deltaBlack := match.ApplyOutcome(redELO, blackELO, scoreRed)
 
+	var redSnap, blackSnap *User
 	if redUser != nil {
 		redUser.ELO = newRed
 		switch winnerSide {
@@ -1343,6 +1403,8 @@ func (s *UserStore) SettleMatch(
 		default:
 			redUser.Draws++
 		}
+		cp := *redUser
+		redSnap = &cp
 	}
 	if blackUser != nil {
 		blackUser.ELO = newBlack
@@ -1354,6 +1416,8 @@ func (s *UserStore) SettleMatch(
 		default:
 			blackUser.Draws++
 		}
+		cp := *blackUser
+		blackSnap = &cp
 	}
 
 	result = Settlement{
@@ -1368,6 +1432,15 @@ func (s *UserStore) SettleMatch(
 	}
 	s.settled[matchID] = result
 	_ = s.persistLocked()
+	s.mu.Unlock()
+
+	if redSnap != nil {
+		_ = s.upsertUserMySQL(*redSnap)
+	}
+	if blackSnap != nil {
+		_ = s.upsertUserMySQL(*blackSnap)
+	}
+	_ = s.upsertSettlementMySQL(result)
 	return result, true, nil
 }
 
@@ -1378,10 +1451,9 @@ func (s *UserStore) RecordPvEResult(uid int64, difficulty int32, outcome int32) 
 		return PvEStats{}, false
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	u, ok := s.byUID[uid]
 	if !ok {
+		s.mu.Unlock()
 		return PvEStats{}, false
 	}
 	var rec *DifficultyRecord
@@ -1403,7 +1475,11 @@ func (s *UserStore) RecordPvEResult(uid int64, difficulty int32, outcome int32) 
 	}
 	u.LastActiveAt = s.nowFunc().UnixMilli()
 	_ = s.persistLocked()
-	return u.PvEStats, true
+	snap := *u
+	s.mu.Unlock()
+
+	_ = s.upsertUserMySQL(snap)
+	return snap.PvEStats, true
 }
 
 // RecordPvPResult 记录指定玩家在真人 PVP 对局中的胜/负/和战绩并持久化。
@@ -1413,10 +1489,9 @@ func (s *UserStore) RecordPvPResult(uid int64, outcome int32) (DifficultyRecord,
 		return DifficultyRecord{}, false
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	u, ok := s.byUID[uid]
 	if !ok {
+		s.mu.Unlock()
 		return DifficultyRecord{}, false
 	}
 	switch {
@@ -1429,7 +1504,11 @@ func (s *UserStore) RecordPvPResult(uid int64, outcome int32) (DifficultyRecord,
 	}
 	u.LastActiveAt = s.nowFunc().UnixMilli()
 	_ = s.persistLocked()
-	return u.PvPStats, true
+	snap := *u
+	s.mu.Unlock()
+
+	_ = s.upsertUserMySQL(snap)
+	return snap.PvPStats, true
 }
 
 // IncrementEscapeCount 为指定玩家累加一次对局逃跑次数并持久化（仅后端记录，不对外暴露）。
@@ -1438,16 +1517,19 @@ func (s *UserStore) IncrementEscapeCount(uid int64) (int, bool) {
 		return 0, false
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	u, ok := s.byUID[uid]
 	if !ok {
+		s.mu.Unlock()
 		return 0, false
 	}
 	u.EscapeCount++
 	u.LastActiveAt = s.nowFunc().UnixMilli()
 	_ = s.persistLocked()
-	return u.EscapeCount, true
+	snap := *u
+	s.mu.Unlock()
+
+	_ = s.upsertUserMySQL(snap)
+	return snap.EscapeCount, true
 }
 
 var renameResetZone = time.FixedZone("CST", 8*3600)
@@ -1497,17 +1579,21 @@ func (s *UserStore) GrantRenameCredit(uid int64, delta int) (int, error) {
 		return 0, ErrInvalidRenameCredit
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	u, ok := s.byUID[uid]
 	if !ok {
+		s.mu.Unlock()
 		return 0, ErrUserNotFound
 	}
 	now := s.nowFunc()
 	u.ExtraRenameCredits += delta
 	u.LastActiveAt = now.UnixMilli()
 	_ = s.persistLocked()
-	return s.remainingRenamesLocked(u, now), nil
+	snap := *u
+	rem := s.remainingRenamesLocked(u, now)
+	s.mu.Unlock()
+
+	_ = s.upsertUserMySQL(snap)
+	return rem, nil
 }
 
 // validateAvatarID 校验头像标识：支持安全的预设国风头像 ID 或
@@ -1587,10 +1673,9 @@ func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (U
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	u, ok := s.byUID[uid]
 	if !ok {
+		s.mu.Unlock()
 		return User{}, 0, ErrUserNotFound
 	}
 
@@ -1604,16 +1689,21 @@ func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (U
 	if trimmedNick != "" && trimmedNick != u.Nickname {
 		runeLen := utf8.RuneCountInString(trimmedNick)
 		if runeLen < MinRenameRunes || runeLen > MaxRenameRunes {
-			return User{}, s.remainingRenamesLocked(u, now), ErrInvalidNickname
+			rem := s.remainingRenamesLocked(u, now)
+			s.mu.Unlock()
+			return User{}, rem, ErrInvalidNickname
 		}
 		if existingUID, taken := s.byNickname[trimmedNick]; taken && existingUID != uid {
-			return User{}, s.remainingRenamesLocked(u, now), ErrNicknameTaken
+			rem := s.remainingRenamesLocked(u, now)
+			s.mu.Unlock()
+			return User{}, rem, ErrNicknameTaken
 		}
 		if !u.RenameUsedThisWeek {
 			u.RenameUsedThisWeek = true
 		} else if u.ExtraRenameCredits > 0 {
 			u.ExtraRenameCredits--
 		} else {
+			s.mu.Unlock()
 			return User{}, 0, ErrRenameLimitExceeded
 		}
 		if curUID, exists := s.byNickname[u.Nickname]; exists && curUID == uid {
@@ -1629,6 +1719,10 @@ func (s *UserStore) UpdateProfile(uid int64, newNickname, newAvatarID string) (U
 
 	u.LastActiveAt = now.UnixMilli()
 	_ = s.persistLocked()
+	snap := *u
+	rem := s.remainingRenamesLocked(u, now)
+	s.mu.Unlock()
 
-	return *u, s.remainingRenamesLocked(u, now), nil
+	_ = s.upsertUserMySQL(snap)
+	return snap, rem, nil
 }

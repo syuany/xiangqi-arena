@@ -69,21 +69,25 @@ func wireInfra(cfg config.Config, logger *zap.Logger) *infraDeps {
 		}
 	}
 
-	// 2. 探测并连接 MySQL（商城钱包、库存、幂等订单、对局结算）
-	var shopRepo shop.Repository
+	// 2. 探测并连接 MySQL（用户档案、对局结算、商城钱包、库存、幂等订单）
+	var (
+		mysqlDB  *sql.DB
+		shopRepo shop.Repository
+	)
 	if cfg.MySQLDSN != "" {
 		db, err := sql.Open("mysql", cfg.MySQLDSN)
 		if err == nil {
 			db.SetMaxOpenConns(50)
-			db.SetMaxIdleConns(10)
+			db.SetMaxIdleConns(25)
 			db.SetConnMaxLifetime(5 * time.Minute)
 			pingCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			err = db.PingContext(pingCtx)
 			cancel()
 			if err == nil {
+				mysqlDB = db
 				shopRepo = shop.NewMySQLRepository(db)
 				deps.closers = append(deps.closers, db.Close)
-				logger.Info("connected to MySQL shop repository")
+				logger.Info("connected to MySQL (user store & shop repository)")
 			} else {
 				_ = db.Close()
 			}
@@ -92,13 +96,17 @@ func wireInfra(cfg config.Config, logger *zap.Logger) *infraDeps {
 			if requireInfra {
 				logger.Fatal("MySQL required (REQUIRE_INFRA=1) but ping failed", zap.Error(err))
 			}
-			logger.Warn("MySQL unavailable; falling back to local file/memory shop repository",
+			logger.Warn("MySQL unavailable; falling back to local file/memory user & shop repository",
 				zap.Error(err),
 			)
 		}
 	}
 
-	// 3. 初始化 UserStore 与商城降级仓储
+	// 3. 初始化 UserStore（优先 MySQL 单行持久化，无 MySQL 时回退 JSON/内存）与商城降级仓储
+	var userOpts []lobby.UserStoreOption
+	if mysqlDB != nil {
+		userOpts = append(userOpts, lobby.WithMySQL(mysqlDB))
+	}
 	if cfg.DataDir != "" {
 		if mkErr := os.MkdirAll(cfg.DataDir, 0o755); mkErr != nil {
 			logger.Fatal("failed to create DATA_DIR",
@@ -107,7 +115,8 @@ func wireInfra(cfg config.Config, logger *zap.Logger) *infraDeps {
 			)
 		}
 		usersFile := filepath.Join(cfg.DataDir, "users.json")
-		deps.userStore = lobby.NewUserStore(lobby.WithStateFile(usersFile))
+		userOpts = append(userOpts, lobby.WithStateFile(usersFile))
+		deps.userStore = lobby.NewUserStore(userOpts...)
 		if loadErr := deps.userStore.LoadErr(); loadErr != nil {
 			logger.Fatal("failed to load persisted user store",
 				zap.String("users_file", usersFile),
@@ -126,7 +135,10 @@ func wireInfra(cfg config.Config, logger *zap.Logger) *infraDeps {
 			shopRepo = fileRepo
 		}
 	} else {
-		deps.userStore = lobby.NewUserStore()
+		deps.userStore = lobby.NewUserStore(userOpts...)
+		if loadErr := deps.userStore.LoadErr(); loadErr != nil {
+			logger.Fatal("failed to initialize user store", zap.Error(loadErr))
+		}
 		if shopRepo == nil {
 			shopRepo = shop.NewMemoryRepository()
 		}
