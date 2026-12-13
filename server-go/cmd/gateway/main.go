@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"os"
 	"os/signal"
 	"path"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -62,16 +64,24 @@ func main() {
 			pikafishBin = rpc.DefaultPikafishBinary()
 		}
 		if pikafishBin != "" {
-			pikaClient, err := rpc.NewPikafishAIClient(pikafishBin)
+			var poolOpts []rpc.AIWorkerPoolOption
+			if cfg.AIQueueSize > 0 {
+				poolOpts = append(poolOpts, rpc.WithPoolQueueSize(cfg.AIQueueSize))
+			}
+			pikaPool, err := rpc.NewPikafishPool(pikafishBin, cfg.AIWorkers, nil, poolOpts...)
 			if err != nil {
-				logger.Warn("failed to start Pikafish AI; falling back to built-in bot strategy",
+				logger.Warn("failed to start Pikafish AI pool; falling back to built-in bot strategy",
 					zap.String("pikafish_bin", pikafishBin),
 					zap.Error(err),
 				)
 			} else {
-				logger.Info("AI engine enabled", zap.String("target", pikaClient.Target()))
-				aiBackend = pikaClient
-				aiClosers = append(aiClosers, pikaClient.Close)
+				logger.Info("AI worker pool enabled",
+					zap.String("target", pikaPool.Target()),
+					zap.Int("workers", pikaPool.Stats().Workers),
+					zap.Int("max_queue", pikaPool.Stats().MaxQueue),
+				)
+				aiBackend = pikaPool
+				aiClosers = append(aiClosers, pikaPool.Close)
 			}
 		} else {
 			logger.Info("PikaJieQi binary not found (set PIKAFISH_BIN or run scripts/build_pikafish_jieqi.sh); using built-in fallback")
@@ -89,6 +99,8 @@ func main() {
 			zap.Error(err),
 		)
 	}
+	replayRecorder.EnableAsyncPersist()
+	defer func() { _ = replayRecorder.Close() }()
 
 	fallback := time.Duration(cfg.BotFallbackMs) * time.Millisecond
 	if fallback <= 0 {
@@ -206,13 +218,26 @@ func main() {
 	}
 }
 
-// newStaticFileHandler wraps http.FileServer with tiered Cache-Control headers:
+// newStaticFileHandler wraps http.FileServer with tiered Cache-Control headers
+// and SPA history fallback (e.g. /room/123456 -> /index.html):
 // HTML/version.json never cache, Vite hashed bundles and content-hash versioned
 // (?v=...) skin/sound/avatar assets cache immutably, while unversioned fixed-path
 // assets fall back to ETag/Last-Modified revalidation (no-cache).
 func newStaticFileHandler(staticDir string) http.Handler {
 	fs := http.FileServer(http.Dir(staticDir))
+	indexPath := filepath.Join(staticDir, "index.html")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleaned := path.Clean("/" + strings.TrimPrefix(r.URL.Path, "/"))
+		if cleaned != "/" && path.Ext(cleaned) == "" {
+			fullPath := filepath.Join(staticDir, filepath.FromSlash(strings.TrimPrefix(cleaned, "/")))
+			if _, err := os.Stat(fullPath); os.IsNotExist(err) {
+				if _, idxErr := os.Stat(indexPath); idxErr == nil {
+					applyStaticCacheHeaders(w.Header(), &url.URL{Path: "/index.html"})
+					http.ServeFile(w, r, indexPath)
+					return
+				}
+			}
+		}
 		applyStaticCacheHeaders(w.Header(), r.URL)
 		fs.ServeHTTP(w, r)
 	})
