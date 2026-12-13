@@ -4,15 +4,21 @@ services:
     container_name: xiangqi-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: root_dev_password
-      MYSQL_DATABASE: xiangqi_arena
-      MYSQL_USER: xiangqi
-      MYSQL_PASSWORD: xiangqi_dev
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_dev_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-xiangqi_arena}
+      MYSQL_USER: ${MYSQL_USER:-xiangqi}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-xiangqi_dev}
     ports:
-      - "3306:3306"
+      - "127.0.0.1:3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       - ./sql/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+      - ./sql/002_user_store.sql:/docker-entrypoint-initdb.d/002_user_store.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u${MYSQL_USER:-xiangqi}", "-p${MYSQL_PASSWORD:-xiangqi_dev}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
   redis:
     image: redis:7-alpine
@@ -20,37 +26,107 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  battle:
+    build:
+      context: ..
+      dockerfile: deploy/docker/battle.Dockerfile
+    image: xiangqi-arena-battle:latest
+    container_name: xiangqi-battle
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/docker/gateway.Dockerfile
+    image: xiangqi-arena-gateway:latest
+    container_name: xiangqi-gateway
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      battle:
+        condition: service_started
+    environment:
+      GATEWAY_ADDR: ":8080"
+      BATTLE_BACKEND: "grpc"
+      BATTLE_GRPC_ADDR: "battle:50051"
+      AI_BACKEND: "pikafish"
+      PIKAFISH_BIN: "/usr/local/bin/PikaJieQi"
+      AI_WORKERS: "${AI_WORKERS:-0}"
+      AI_QUEUE_SIZE: "${AI_QUEUE_SIZE:-0}"
+      STATIC_DIR: "/srv/web-client/dist"
+      DATA_DIR: "/var/lib/xiangqi/data"
+      REPLAY_DIR: "/var/lib/xiangqi/replays"
+      DEV_ACCOUNTS: "${DEV_ACCOUNTS:-dev}"
+      GIFT_CODE: "${GIFT_CODE:-XIANGQI2026MILLION}"
+      JWT_SECRET: "${JWT_SECRET:-dev-change-me-in-prod}"
+      MYSQL_DSN: "${MYSQL_USER:-xiangqi}:${MYSQL_PASSWORD:-xiangqi_dev}@tcp(mysql:3306)/${MYSQL_DATABASE:-xiangqi_arena}?parseTime=true&charset=utf8mb4"
+      REDIS_ADDR: "redis:6379"
+    volumes:
+      - ../data:/var/lib/xiangqi/data
+      - ../replays:/var/lib/xiangqi/replays
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      start_period: 15s
+      retries: 5
 
   nginx:
     image: nginx:1.27-alpine
     container_name: xiangqi-nginx
     restart: unless-stopped
-    network_mode: host
+    depends_on:
+      gateway:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-80}:80"
     volumes:
-      - ./nginx/xiangqi-arena.conf:/etc/nginx/conf.d/default.conf:ro
-      - ../web-client:/srv/web-client:ro
+      - ./nginx/xiangqi-arena.docker.conf:/etc/nginx/conf.d/default.conf:ro
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
 
   prometheus:
     image: prom/prometheus:latest
     container_name: xiangqi-prometheus
     restart: unless-stopped
+    profiles: ["monitoring"]
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
-      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/prometheus.docker.yml:/etc/prometheus/prometheus.yml:ro
 
   grafana:
     image: grafana/grafana:latest
     container_name: xiangqi-grafana
     restart: unless-stopped
+    profiles: ["monitoring"]
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: admin_dev_password
+      GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:-admin_dev_password}
     volumes:
       - grafana_data:/var/lib/grafana
     depends_on:

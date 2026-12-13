@@ -1,4 +1,4 @@
-.PHONY: help proto fmt lint build-go build-cpp test-cpp test-go infra-up infra-down clean
+.PHONY: help proto fmt lint build-go build-cpp test-cpp test-go infra-up infra-down docker-up docker-down docker-update-gateway docker-update-battle clean
 
 BUILD_TYPE ?= Debug
 ENABLE_GRPC ?= ON
@@ -14,9 +14,13 @@ help:
 	@echo "  make build-cpp    Configure & build C++20 engine & battle server"
 	@echo "  make test-cpp     Build & run C++ unit tests (with ASan in Debug)"
 	@echo "  make test-go      Run Go unit tests with race detector"
-	@echo "  make infra-up     Start MySQL, Redis, Prometheus, Grafana via Docker Compose"
-	@echo "  make infra-down   Stop Docker Compose services"
-	@echo "  make clean        Remove build artifacts"
+	@echo "  make infra-up              Start MySQL, Redis, Prometheus, Grafana via Docker Compose"
+	@echo "  make infra-down            Stop Docker Compose services"
+	@echo "  make docker-up             One-line full-stack Docker build & deploy (MySQL+Redis+Battle+Gateway+Nginx)"
+	@echo "  make docker-down           Stop full-stack Docker Compose deployment"
+	@echo "  make docker-update-gateway Rebuild & hot-replace only Go Gateway + Web Frontend"
+	@echo "  make docker-update-battle  Rebuild & hot-replace only C++20 Battle Server"
+	@echo "  make clean                 Remove build artifacts"
 
 proto:
 	./scripts/gen_proto.sh
@@ -48,10 +52,22 @@ test-cpp: build-cpp
 	ctest --test-dir server-cpp/build --output-on-failure
 
 infra-up:
-	docker compose -f deploy/docker-compose.yml up -d mysql redis prometheus grafana
+	docker compose -f deploy/docker-compose.yml --profile monitoring up -d mysql redis prometheus grafana
 
 infra-down:
-	docker compose -f deploy/docker-compose.yml down
+	docker compose -f deploy/docker-compose.yml --profile monitoring down
+
+docker-up:
+	docker compose -f deploy/docker-compose.yml up -d --build
+
+docker-down:
+	docker compose -f deploy/docker-compose.yml --profile monitoring down
+
+docker-update-gateway:
+	docker compose -f deploy/docker-compose.yml up -d --build --no-deps gateway
+
+docker-update-battle:
+	docker compose -f deploy/docker-compose.yml up -d --build --no-deps battle
 
 clean:
 	rm -rf server-go/bin server-cpp/build
