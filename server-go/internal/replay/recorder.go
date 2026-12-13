@@ -144,6 +144,94 @@ type Recorder struct {
 	writeMu sync.Mutex
 	mu      sync.RWMutex
 	records map[string]*GameRecord
+
+	async        bool
+	asyncMu      sync.Mutex
+	asyncPending map[string]*GameRecord
+	asyncNotify  chan struct{}
+	asyncStop    chan struct{}
+	asyncDone    chan struct{}
+	closeOnce    sync.Once
+}
+
+// EnableAsyncPersist offloads disk persistence to a coalescing background worker
+// so StartGame/RecordMove/FinishGame never block hot game paths on disk I/O.
+// Call Close() during graceful shutdown to flush all pending records.
+func (r *Recorder) EnableAsyncPersist() {
+	if r.dir == "" {
+		return
+	}
+	r.asyncMu.Lock()
+	if r.async {
+		r.asyncMu.Unlock()
+		return
+	}
+	r.async = true
+	r.asyncPending = make(map[string]*GameRecord)
+	r.asyncNotify = make(chan struct{}, 1)
+	r.asyncStop = make(chan struct{})
+	r.asyncDone = make(chan struct{})
+	r.asyncMu.Unlock()
+
+	go r.asyncPersistLoop()
+}
+
+// Close flushes all pending asynchronous replay writes and stops the background worker.
+func (r *Recorder) Close() error {
+	r.asyncMu.Lock()
+	isAsync := r.async
+	r.asyncMu.Unlock()
+	if !isAsync {
+		return nil
+	}
+	r.closeOnce.Do(func() {
+		close(r.asyncStop)
+	})
+	<-r.asyncDone
+	return nil
+}
+
+func (r *Recorder) asyncPersistLoop() {
+	defer close(r.asyncDone)
+	flush := func() {
+		r.asyncMu.Lock()
+		batch := r.asyncPending
+		r.asyncPending = make(map[string]*GameRecord)
+		r.asyncMu.Unlock()
+		for _, snap := range batch {
+			_ = r.persist(snap)
+		}
+	}
+	for {
+		select {
+		case <-r.asyncNotify:
+			flush()
+		case <-r.asyncStop:
+			flush()
+			return
+		}
+	}
+}
+
+func (r *Recorder) enqueueOrPersist(snapshot *GameRecord) error {
+	if r.dir == "" || snapshot == nil {
+		return nil
+	}
+	r.asyncMu.Lock()
+	if r.async {
+		r.asyncPending[snapshot.MatchID] = snapshot
+		select {
+		case r.asyncNotify <- struct{}{}:
+		default:
+		}
+		r.asyncMu.Unlock()
+		return nil
+	}
+	r.asyncMu.Unlock()
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	return r.persist(snapshot)
 }
 
 // NewRecorder creates a Recorder. When dir is non-empty, the directory is
@@ -188,9 +276,6 @@ func (r *Recorder) StartGame(p StartGameParams) error {
 		initialFEN = rpc.PikafishStartFEN
 	}
 
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-
 	r.mu.Lock()
 	rec, exists := r.records[p.MatchID]
 	if !exists {
@@ -224,7 +309,7 @@ func (r *Recorder) StartGame(p StartGameParams) error {
 	snapshot := cloneRecord(rec)
 	r.mu.Unlock()
 
-	return r.persist(snapshot)
+	return r.enqueueOrPersist(snapshot)
 }
 
 // RecordMove appends a ply entry to the specified match and persists if enabled.
@@ -240,9 +325,6 @@ func (r *Recorder) RecordMove(matchID string, p MoveParams) error {
 	if elapsed < 0 {
 		elapsed = 0
 	}
-
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
 
 	r.mu.Lock()
 	rec, ok := r.records[matchID]
@@ -272,7 +354,7 @@ func (r *Recorder) RecordMove(matchID string, p MoveParams) error {
 	snapshot := cloneRecord(rec)
 	r.mu.Unlock()
 
-	return r.persist(snapshot)
+	return r.enqueueOrPersist(snapshot)
 }
 
 // PopMoves removes up to count most recent ply entries from matchID (e.g. after
@@ -284,9 +366,6 @@ func (r *Recorder) PopMoves(matchID string, count int) error {
 	if count <= 0 {
 		return nil
 	}
-
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
 
 	r.mu.Lock()
 	rec, ok := r.records[matchID]
@@ -302,7 +381,7 @@ func (r *Recorder) PopMoves(matchID string, count int) error {
 	snapshot := cloneRecord(rec)
 	r.mu.Unlock()
 
-	return r.persist(snapshot)
+	return r.enqueueOrPersist(snapshot)
 }
 
 // FinishGame records the final game outcome and persists the completed record.
@@ -314,9 +393,6 @@ func (r *Recorder) FinishGame(matchID string, p FinishGameParams) error {
 	if finishedAt <= 0 {
 		finishedAt = time.Now().UnixMilli()
 	}
-
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
 
 	r.mu.Lock()
 	rec, ok := r.records[matchID]
@@ -332,7 +408,7 @@ func (r *Recorder) FinishGame(matchID string, p FinishGameParams) error {
 	snapshot := cloneRecord(rec)
 	r.mu.Unlock()
 
-	return r.persist(snapshot)
+	return r.enqueueOrPersist(snapshot)
 }
 
 // Get returns a defensive copy of the GameRecord for matchID, if present.
