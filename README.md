@@ -36,6 +36,7 @@ cd web-client && npm install && npm run dev
 ## 文档导航
 
 - [系统架构设计](docs/ARCHITECTURE.md)
+- [部署、服务器迁移与集群扩容指南](docs/DEPLOYMENT_AND_SCALING.md)
 - [运维与手动维护指南](docs/MAINTENANCE.md)
 - [里程碑与路线图](docs/ROADMAP.md)
 - [Google 代码规范落地指南](docs/STYLE_ADOPTION.md)
