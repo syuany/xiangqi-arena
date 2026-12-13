@@ -14,6 +14,7 @@ namespace xiangqi {
 namespace {
 
 constexpr std::chrono::milliseconds kFinishedRoomTtl = std::chrono::minutes(5);
+constexpr std::chrono::seconds kPruneInterval = std::chrono::seconds(30);
 
 }  // namespace
 
@@ -64,13 +65,18 @@ std::shared_ptr<Room> RoomManager::CreateRoom(
   std::shared_ptr<Room> room;
   {
     std::unique_lock<std::shared_mutex> lock(mu_);
-    for (auto it = rooms_.begin(); it != rooms_.end();) {
-      if (it->first != room_id && it->second &&
-          it->second->IsFinishedOlderThan(kFinishedRoomTtl)) {
-        expired_rooms.push_back(std::move(it->second));
-        it = rooms_.erase(it);
-      } else {
-        ++it;
+    const auto now = std::chrono::steady_clock::now();
+    if (last_prune_at_ == std::chrono::steady_clock::time_point{} ||
+        now - last_prune_at_ >= kPruneInterval) {
+      last_prune_at_ = now;
+      for (auto it = rooms_.begin(); it != rooms_.end();) {
+        if (it->first != room_id && it->second &&
+            it->second->IsFinishedOlderThan(kFinishedRoomTtl)) {
+          expired_rooms.push_back(std::move(it->second));
+          it = rooms_.erase(it);
+        } else {
+          ++it;
+        }
       }
     }
     cb_copy = event_cb_;

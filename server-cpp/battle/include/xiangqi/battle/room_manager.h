@@ -47,6 +47,7 @@ class RoomManager {
   mutable std::shared_mutex mu_;
   RoomEventCallback event_cb_;
   std::unordered_map<std::string, std::shared_ptr<Room>> rooms_;
+  std::chrono::steady_clock::time_point last_prune_at_{};
 };
 
 }  // namespace xiangqi
