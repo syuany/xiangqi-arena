@@ -233,6 +233,7 @@ func (s *Server) runBotLoop(ctx context.Context, runner *botRunner, roomID strin
 				Difficulty:    difficulty,
 				TimeBudgetMs:  budgetMs,
 				WorkerThreads: workers,
+				Priority:      rpc.AIPriorityRealtime,
 			})
 			aiCancel()
 			if aiErr == nil && aiRes != nil {

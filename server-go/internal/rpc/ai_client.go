@@ -1,6 +1,26 @@
 package rpc
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrAIQueueFull is returned by pooled AI backends when the bounded priority
+// queue is saturated and load shedding rejects or evicts a lower-priority task.
+var ErrAIQueueFull = errors.New("ai worker queue is full")
+
+// AIPriority models Lichess fishnet-style scheduling tiers so live PvE games
+// never starve behind background replay analysis.
+type AIPriority int32
+
+const (
+	// AIPriorityAnalysis is used for post-game replay analysis (lowest priority).
+	AIPriorityAnalysis AIPriority = 1
+	// AIPriorityHint is used for interactive hints and draw evaluations.
+	AIPriorityHint AIPriority = 2
+	// AIPriorityRealtime is used for live PvE opponent moves (highest priority).
+	AIPriorityRealtime AIPriority = 3
+)
 
 // AIDifficulty represents the search strength tier of the Jieqi AI engine.
 type AIDifficulty int32
@@ -22,6 +42,7 @@ type AIMoveRequest struct {
 	Difficulty    AIDifficulty
 	TimeBudgetMs  int32
 	WorkerThreads int32
+	Priority      AIPriority
 }
 
 // AIMoveResult holds the best legal move and search telemetry returned by the AI.

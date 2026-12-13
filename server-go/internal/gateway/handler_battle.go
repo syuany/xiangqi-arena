@@ -374,6 +374,7 @@ func (s *Server) handleHint(ctx context.Context, sess Session, seq uint64, paylo
 				Difficulty:    rpc.AIDifficultyMedium,
 				TimeBudgetMs:  budgetMs,
 				WorkerThreads: 2,
+				Priority:      rpc.AIPriorityHint,
 			})
 			aiCancel()
 			if aiErr == nil && aiRes != nil {
@@ -538,6 +539,7 @@ func (s *Server) handleDrawOffer(ctx context.Context, sess Session, seq uint64, 
 				Difficulty:    binding.aiDifficulty,
 				TimeBudgetMs:  budgetMs,
 				WorkerThreads: 2,
+				Priority:      rpc.AIPriorityHint,
 			})
 			aiCancel()
 			if aiErr == nil && aiRes != nil && aiRes.WinrateEstimate >= 0 && aiRes.WinrateEstimate <= 1 {
@@ -1319,6 +1321,7 @@ func (s *Server) handleAnalyze(_ context.Context, sess Session, seq uint64, payl
 				Difficulty:    rpc.AIDifficultyMedium,
 				TimeBudgetMs:  budgetMs,
 				WorkerThreads: 2,
+				Priority:      rpc.AIPriorityAnalysis,
 			})
 			aiCancel()
 			if aiErr == nil && aiRes != nil {
