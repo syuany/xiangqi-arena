@@ -17,7 +17,7 @@ const emit = defineEmits<{
     <div class="home-aurora-ribs" aria-hidden="true" />
     <div class="home-flagship">
       <div class="home-center-hero">
-        <h1 class="home-flagship-title">Xiangqi Arena</h1>
+        <h1 class="home-flagship-title">QiArena</h1>
         <p class="home-flagship-slogan">多棋类在线对弈平台</p>
 
         <div class="home-modes-grid">

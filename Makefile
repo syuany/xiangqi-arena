@@ -6,7 +6,7 @@ ENABLE_GRPC ?= ON
 CPP_FILES := $(shell find server-cpp/common server-cpp/engine server-cpp/battle server-cpp/tests -type f \( -name '*.h' -o -name '*.cc' \))
 
 help:
-	@echo "Xiangqi Arena - Build, Format & Dev Commands (Linux / WSL)"
+	@echo "QiArena - Build, Format & Dev Commands (Linux / WSL)"
 	@echo "  make proto        Generate Go & C++ Protobuf/gRPC stubs from proto/"
 	@echo "  make fmt          Auto-format C++ (clang-format -style=Google) & Go (gofmt -s)"
 	@echo "  make lint         Verify C++ format, Go format/vet, and TypeScript types"

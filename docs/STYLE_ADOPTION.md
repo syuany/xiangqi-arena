@@ -1,4 +1,4 @@
-# Google 代码规范落地指南（Xiangqi Arena）
+# Google 代码规范落地指南（QiArena）
 
 本项目已将 Google 官方开源代码规范与工程实践完整下载至 [`docs/styleguide/`](styleguide/)，并结合本项目 C++20 / Go / TypeScript / Shell / Protobuf 混合技术栈完成了落地重构与裁剪说明。
 

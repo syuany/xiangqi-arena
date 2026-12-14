@@ -1,4 +1,4 @@
-# Xiangqi Arena 里程碑与路线图
+# QiArena 里程碑与路线图
 
 ## 已完成里程碑
 

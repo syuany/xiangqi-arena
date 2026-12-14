@@ -80,7 +80,7 @@ defineExpose({
         title="返回首页"
         @click="emit('go-home')"
       >
-        Xiangqi Arena
+        QiArena
       </button>
 
       <nav class="mode-nav" aria-label="玩法导航">
